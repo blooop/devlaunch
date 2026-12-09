@@ -1299,7 +1299,7 @@ impl PixiCache {
 ///
 /// A sum rather than an `Option<PathBuf>` for [`PixiCache`]'s reason: each way of
 /// not binding names a different state, and both a missing directory and an
-/// unparseable name are worth reporting through [`crate::clients::claude::resolve_token`]'s
+/// unparsable name are worth reporting through [`crate::clients::claude::resolve_token`]'s
 /// own refusals rather than through this type -- this type only decides what
 /// `up` can bind, and a launch that cannot bind still has to survive.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -10121,6 +10121,8 @@ mod tests {
             &PixiCache::NotADirectory {
                 source: PathBuf::from("/nope"),
             },
+            &ClaudeProfileMount::NotAsked,
+            false,
             &[],
         );
 
