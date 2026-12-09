@@ -14,7 +14,7 @@ use devlaunch_core::clients::devpod::{
     AddFailed, EnsureProviderFailed, ListingUnreadable, NotAListing, NotAProviderListing, NotRun,
     ProviderListUnreadable, Workspace,
 };
-use devlaunch_core::clients::devpod_home::RepointFailure;
+use devlaunch_core::clients::devpod_home::{Damage, DamagedRecord, RepointFailure};
 use devlaunch_core::clients::gh::{
     GhEvent, GhUnavailable, PullRequestHead, PullRequestState, PullRequestUnavailable,
 };
@@ -1275,6 +1275,10 @@ fn lifecycle_notice(notice: &LifecycleNotice) -> Option<String> {
         } => format!(
             "Could not remove Docker volume {name} of {workspace_id} ({reason}). Remove it \
              with: docker volume rm {name}"
+        ),
+        LifecycleNotice::WorkspaceVolumeInUse { workspace_id, name } => format!(
+            "Kept Docker volume {name} of {workspace_id}: another container still uses it. \
+             Find it with: docker ps -a --filter volume={name}"
         ),
         LifecycleNotice::WorkspaceVolumesNotRead {
             workspace_id,
@@ -3215,6 +3219,48 @@ fn not_adopted(because: &NotAdopted) -> String {
     }
 }
 
+/// dl's one line about a devpod record devpod cannot load (devlaunch#705).
+///
+/// It names the workspace, what is wrong with its record, and the way out.
+/// devpod's own warning says none of the last, and repeats on every call, which
+/// is why dl drops it and says this once. The way out is removing the directory,
+/// because devpod 0.26.1 cannot: `devpod delete --force <id>` answers that the
+/// workspace is not found and leaves the record where it is (measured). The path
+/// is quoted with the crate's one quoter, so a pasted line removes one directory.
+pub(crate) fn damaged_devpod_record(record: &DamagedRecord) -> String {
+    let what = match &record.damage {
+        Damage::Empty => "is empty".to_owned(),
+        Damage::NotJson { reason } => format!("is not JSON ({reason})"),
+        Damage::NotAnObject { kind } => {
+            format!("holds a JSON {}, not an object", json_kind_word(*kind))
+        }
+    };
+    let dir = record
+        .path
+        .parent()
+        .unwrap_or(&record.path)
+        .display()
+        .to_string();
+    format!(
+        "dl: devpod's record of workspace {} {what}, so devpod cannot load it and warns \
+         about it on every call. 'devpod delete' cannot remove it; clear it with: rm -r {}",
+        record.workspace_id,
+        shell::quote(&dir)
+    )
+}
+
+/// A JSON kind as a sentence names it, with its article's noun.
+fn json_kind_word(kind: JsonKind) -> &'static str {
+    match kind {
+        JsonKind::Null => "null",
+        JsonKind::Bool => "boolean",
+        JsonKind::Number => "number",
+        JsonKind::String => "string",
+        JsonKind::Array => "array",
+        JsonKind::Object => "object",
+    }
+}
+
 /// Why one devpod record could not be re-pointed.
 pub(crate) fn repoint_failure(failure: &RepointFailure) -> String {
     match failure {
@@ -4244,24 +4290,44 @@ pub(crate) fn startup_reason(refused: &StartupError) -> String {
 /// failures cost the workspace its tools and not its session, and Python says
 /// nothing about most of them at the default level. The two that speak are the
 /// setup stages, each at the level the stage itself declares
-/// ([`FailureLevel`]) — and both of those levels print, because
-/// `basicConfig(level=INFO)` prints an info as well as a warning.
+/// ([`FailureLevel`]). Both levels print, because `basicConfig(level=INFO)` prints
+/// an info as well as a warning, but they do not read alike: a warning names a
+/// stage that failed, and an info failure is said in words that do not read as a
+/// fault (#704).
 pub(crate) fn provision_event(event: &ProvisionEvent) -> Option<String> {
     Some(match event {
-        // tools.py:926/934. `loudness` is info for the hostname stage and warning
-        // for the rest — `sudo hostname` cannot succeed without CAP_SYS_ADMIN,
-        // which Docker drops by default, so failure is the majority case there and
-        // a warning on most cold launches would erode what a warning means. Both
-        // reach stderr as the bare message, so the field is read and not rendered.
+        // tools.py:926/934. `loudness` is info for the hostname, session-name and
+        // title stages and warning for the rest. `sudo hostname` cannot succeed
+        // without CAP_SYS_ADMIN, which Docker drops by default, so failure is the
+        // majority case there (#167), and the bare "stage exited 1" read as a fault
+        // to everyone who saw it on a cold launch (#704). The other two are info
+        // because their failure costs a duller name, not because it is common, so
+        // their line says only that nothing else is affected. A warning keeps the
+        // bare sentence.
         ProvisionEvent::StageFailed {
             workspace,
             stage,
             status,
-            loudness,
-        } => {
-            let _: &FailureLevel = loudness;
-            format!("{workspace}: the {stage} setup stage exited {status}.")
-        }
+            loudness: FailureLevel::Info,
+        } if *stage == "hostname" => format!(
+            "{workspace}: did not set the hostname (exit {status}; setting it usually needs \
+             CAP_SYS_ADMIN, which Docker drops by default), so the prompt keeps the \
+             container's own hostname. Nothing else is affected."
+        ),
+        ProvisionEvent::StageFailed {
+            workspace,
+            stage,
+            status,
+            loudness: FailureLevel::Info,
+        } => format!(
+            "{workspace}: the {stage} setup stage exited {status}; nothing else is affected."
+        ),
+        ProvisionEvent::StageFailed {
+            workspace,
+            stage,
+            status,
+            loudness: FailureLevel::Warning,
+        } => format!("{workspace}: the {stage} setup stage exited {status}."),
         ProvisionEvent::StageNotReported {
             workspace,
             stage,
@@ -4429,6 +4495,44 @@ mod tests {
 
     use super::*;
 
+    /// The notice's `rm -r` is meant to be pasted, so a devpod home with a space
+    /// in its path must come out as one shell word that names one directory.
+    #[test]
+    fn a_damaged_record_under_a_path_with_a_space_is_cleared_with_one_quoted_word() {
+        let line = damaged_devpod_record(&DamagedRecord {
+            workspace_id: "broken-ws".to_owned(),
+            path: PathBuf::from("/home/a user/.devpod/contexts/default/workspaces/broken-ws")
+                .join("workspace.json"),
+            damage: Damage::Empty,
+        });
+        assert!(
+            line.ends_with(
+                "clear it with: rm -r '/home/a user/.devpod/contexts/default/workspaces/broken-ws'"
+            ),
+            "{line}"
+        );
+    }
+
+    /// A record that parses but holds no object is JSON, so "not JSON" would send
+    /// someone looking for a syntax error that is not there.
+    #[test]
+    fn a_damaged_record_that_is_json_but_no_object_says_so() {
+        let line = damaged_devpod_record(&DamagedRecord {
+            workspace_id: "broken-ws".to_owned(),
+            path: PathBuf::from("/h/.devpod/contexts/default/workspaces/broken-ws/workspace.json"),
+            damage: Damage::NotAnObject {
+                kind: JsonKind::Array,
+            },
+        });
+        assert!(
+            line.starts_with(
+                "dl: devpod's record of workspace broken-ws holds a JSON array, not an object, \
+                 so devpod cannot load it"
+            ),
+            "{line}"
+        );
+    }
+
     /// A profile row, with only the fields the columns read.
     fn profile(
         name: &str,
@@ -4442,6 +4546,7 @@ mod tests {
             state,
             account,
             shares_account_with: shares_with.iter().map(|n| (*n).to_owned()).collect(),
+            usage_snapshot: None,
         }
     }
 
@@ -4673,6 +4778,119 @@ mod tests {
         // a listing that found nothing, which is a different claim.
         assert!(claude_profile_lines(&[]).is_empty());
         assert!(no_claude_profiles().contains("no profiles to list"));
+    }
+
+    // ---------------------------------------------------------- --json's document
+
+    /// The table's three account-column readings, agreed with `--json`'s.
+    ///
+    /// `claude_profiles::json_document` and `claude_profile_lines` both read
+    /// `ProfileSummary` and neither re-derives the other's answer, but the *words*
+    /// each picks (`"not logged in"` here, `"not-logged-in"` there; `"unknown"`
+    /// here, `account: null` there) are a second hand-maintained copy of the same
+    /// three facts, per this repo's standing rule about those. This is the diff
+    /// that keeps them from drifting: for every `(state, account)` pair the table
+    /// distinguishes, the JSON row is asserted to say the same thing in its own
+    /// words.
+    #[test]
+    fn the_json_document_agrees_with_the_table_on_every_state_the_columns_distinguish() {
+        let cases = [
+            // authed, with an account the state file names
+            (
+                profile(
+                    "work",
+                    claude_profiles::ProfileState::Authed,
+                    Some(account(Some("me@example.com"), None, None)),
+                    &[],
+                ),
+                "authed",
+                true,
+            ),
+            // authed, but the state file named nobody -- the table's "unknown"
+            (
+                profile("odd", claude_profiles::ProfileState::Authed, None, &[]),
+                "authed",
+                false,
+            ),
+            // never logged in -- the table's "-"
+            (
+                profile(
+                    "fresh",
+                    claude_profiles::ProfileState::NoCredential,
+                    None,
+                    &[],
+                ),
+                "not-logged-in",
+                false,
+            ),
+        ];
+        for (row, expected_state, has_account) in cases {
+            let table = claude_profile_lines(std::slice::from_ref(&row));
+            let json = claude_profiles::json_document(std::slice::from_ref(&row));
+            let wire_state = json[0]["state"].as_str().expect("a state string");
+            assert_eq!(wire_state, expected_state, "{}: {table:#?}", row.name);
+            assert_eq!(
+                json[0]["account"].is_null(),
+                !has_account,
+                "{}: {table:#?}",
+                row.name
+            );
+            match (wire_state, has_account) {
+                ("authed", true) => assert!(table[1].contains("authed") && !table[1].contains('-')),
+                ("authed", false) => assert!(table[1].contains("unknown"), "{table:#?}"),
+                ("not-logged-in", false) => {
+                    assert!(table[1].contains("not logged in"), "{table:#?}")
+                }
+                other => panic!("an untested combination: {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn the_json_document_names_the_account_and_the_shared_group() {
+        let json = claude_profiles::json_document(&[profile(
+            "work",
+            claude_profiles::ProfileState::Authed,
+            Some(account(Some("me@example.com"), Some("Acme"), Some("max"))),
+            &["spare"],
+        )]);
+        let row = &json[0];
+        assert_eq!(row["name"], "work");
+        assert_eq!(row["default"], false);
+        assert_eq!(row["account"]["email"], "me@example.com");
+        assert_eq!(row["account"]["organization"], "Acme");
+        assert_eq!(row["account"]["seatTier"], "max");
+        assert_eq!(row["sharesAccountWith"], serde_json::json!(["spare"]));
+        // No accountUuid on the wire: `shares_account_with` already carries what a
+        // caller would use it for.
+        assert!(row["account"].get("accountUuid").is_none());
+    }
+
+    #[test]
+    fn the_default_row_says_so_in_json_without_a_directory_of_its_own() {
+        // `default` is pushed into the listing whether or not its directory
+        // exists (see `claude_profiles::summarise`), so a JSON consumer needs a
+        // way to tell it apart from a name `read_dir` actually found -- rather
+        // than hard-coding the string `"default"` a second time.
+        let json = claude_profiles::json_document(&[
+            profile(
+                claude_profiles::DEFAULT_PROFILE,
+                claude_profiles::ProfileState::NoCredential,
+                None,
+                &[],
+            ),
+            profile("work", claude_profiles::ProfileState::Authed, None, &[]),
+        ]);
+        assert_eq!(json[0]["default"], true);
+        assert_eq!(json[1]["default"], false);
+    }
+
+    #[test]
+    fn an_empty_listing_is_an_empty_json_array() {
+        // Unlike the table, which says why on stderr and prints nothing: a parser
+        // reading stdout wants a value every time, and `[]` already says "no
+        // profiles" without a sentinel to special-case.
+        assert_eq!(claude_profiles::json_document(&[]), serde_json::json!([]));
     }
 
     /// The three sentences a refused `--claude-profile` produces.
@@ -6220,6 +6438,17 @@ mod tests {
                  Remove it with: docker volume rm ws-pixi"
             )
         );
+        let volume_in_use = lifecycle_notice(&LifecycleNotice::WorkspaceVolumeInUse {
+            workspace_id: "ws".to_owned(),
+            name: "dc_bazel-output".to_owned(),
+        });
+        assert_eq!(
+            volume_in_use.as_deref(),
+            Some(
+                "Kept Docker volume dc_bazel-output of ws: another container still uses it. \
+                 Find it with: docker ps -a --filter volume=dc_bazel-output"
+            )
+        );
         let volumes_unread = lifecycle_notice(&LifecycleNotice::WorkspaceVolumesNotRead {
             workspace_id: "ws".to_owned(),
             reason: "docker ps failed (Code(1)): daemon down".to_owned(),
@@ -6389,6 +6618,44 @@ mod tests {
                 workspace: "ws".to_owned(),
             }),
             None
+        );
+    }
+
+    #[test]
+    fn a_stage_whose_failure_is_its_usual_outcome_does_not_read_as_a_fault() {
+        // #704: the hostname stage fails on most cold launches, and is marked info
+        // for that reason (#167). A warning-level stage keeps the bare sentence.
+        assert_eq!(
+            provision_event(&ProvisionEvent::StageFailed {
+                workspace: "ws".to_owned(),
+                stage: "hostname",
+                status: 1,
+                loudness: FailureLevel::Info,
+            }),
+            Some(
+                "ws: did not set the hostname (exit 1; setting it usually needs CAP_SYS_ADMIN, \
+                 which Docker drops by default), so the prompt keeps the container's own \
+                 hostname. Nothing else is affected."
+                    .to_owned()
+            )
+        );
+        assert_eq!(
+            provision_event(&ProvisionEvent::StageFailed {
+                workspace: "ws".to_owned(),
+                stage: "session-name",
+                status: 2,
+                loudness: FailureLevel::Info,
+            }),
+            Some("ws: the session-name setup stage exited 2; nothing else is affected.".to_owned())
+        );
+        assert_eq!(
+            provision_event(&ProvisionEvent::StageFailed {
+                workspace: "ws".to_owned(),
+                stage: "zellij",
+                status: 1,
+                loudness: FailureLevel::Warning,
+            }),
+            Some("ws: the zellij setup stage exited 1.".to_owned())
         );
     }
 

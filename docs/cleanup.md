@@ -68,16 +68,42 @@ hold:
 - **No container that is left uses it.** dl asks Docker after the workspace's own
   containers are gone, so a volume another workspace still mounts stays.
 - **It is the workspace's own.** Compose made it for the workspace's project under
-  compose's default name, `<project>_<volume>`, or its name holds the workspace id or
-  devpod's uid as a whole part, as `<id>-pixi` does.
+  compose's default name, `<project>_<volume>`, or its name holds one of devpod's uids
+  for the workspace as a whole part, as `dind-var-lib-docker-<uid>` does. A name that
+  holds the workspace id as a whole part, as `<id>-pixi` does, counts only when a
+  container of devpod's current uid mounts it and dl read devpod's create result for
+  that uid: only that result says which names the config spells literally.
+
+A compose volume is also found by its label, not only by what mounts it. A volume compose
+made for one of the workspace's projects under the default name `<project>_<volume>` is
+the workspace's own even when no container is left to mount it, as when `dl --ls` shows
+the workspace `NotFound`. The workspace's projects are devpod's current uid for it, every
+older uid dl kept from an earlier `up` (devpod makes a record again under a new uid, and
+the old project's volumes keep the old one), and the project of each leftover container
+the delete removes that devpod made for this workspace. dl keeps the older uids by
+workspace id alone, so when two devpod contexts hold the same id, dl reads none of them:
+an older uid may be the other context's workspace. A leftover project somebody
+started by hand in the clone is named after its folder, and `<folder>_<volume>` is shared
+by every folder of that name, so its volumes stay. A volume of the workspace's own that stays because another container
+still uses it is named on stderr, with the command that finds that container.
 
 Two kinds of volume are shared on purpose and always stay: a name the devcontainer config
 spells literally, with no `${...}` in it (`team-tracker-pixi`), and a volume compose made
 under an explicit `name:`, which compose labels with a name other than `<project>_<volume>`.
-A volume compose did not make, such as one marked `external: true`, has no compose label:
-it stays only when its name holds neither the workspace id nor devpod's uid. Each volume removed is named on stderr. A volume Docker will not
+A volume the compose files mark `external: true` (or `external: { name: ... }`) stays as
+well. Compose did not make it, so it has no compose label, and dl reads the compose files
+instead: the ones each container names in its `com.docker.compose.project.config_files`
+label, and the files those name in `include:`, resolved the way compose resolves them.
+`extends:` brings in one service and no top-level volume, so dl does not follow it. If dl
+cannot read or parse one of those files, or a file names an external volume or an
+included path with a `$VAR` or `${...}` variable, the delete removes none of these volumes
+and says why on stderr.
+Keeping a volume can be undone; deleting a shared one cannot. A volume created before
+compose ran, and not marked external, has no compose label: it stays only when its name
+holds neither the workspace id nor devpod's uid. Each volume removed is named on stderr. A volume Docker will not
 remove is a line, never a failed delete. A delete that the guard refuses, that devpod
-refuses, or a `kill` whose `devpod delete` times out, removes no volume. `stop`, `up`, `recreate` and `--refresh-stale` never
+refuses, or a `kill` whose `devpod delete` times out, removes no volume, except the
+compose volumes of leftover containers the delete itself removed. `stop`, `up`, `recreate` and `--refresh-stale` never
 run this, so the caches a recreate keeps stay.
 
 ### The volumes of a workspace devpod has already forgotten
@@ -1095,6 +1121,24 @@ answers it is:
 | `{"nothingToLose": true}` | Everything in the clone exists on a remote too. Deleting it costs nothing. |
 | `{"wouldLose": "<what>"}` | Uncommitted changes (untracked files included), commits no remote has, or both. |
 | `{"couldNotTell": "<why>"}` | `git` could not read the clone as a repository: a half-removed `.git`, an interrupted delete. The files are still there and nothing has established that they exist anywhere else. |
+
+Two kinds of untracked file do not count, because devpod writes them and nobody else
+does ([#707](https://github.com/blooop/devlaunch/issues/707)):
+
+- the `.devcontainer.json` devpod saves for its fallback image in a repository with no
+  devcontainer config, while it holds only `{"image": "..."}`;
+- the build files devpod writes for a config with features into `.devpod-internal/` in
+  the build context: `.devcontainer/` by default, the clone root for
+  `"context": ".."`, the config's own folder for a config in a subfolder. devpod removes
+  the folder when the build ends, so it stays only after an interrupted build. An
+  untracked `.devcontainer/` or `.devcontainer/<name>/` that git reports whole does not
+  count either when all it holds is that `.devpod-internal/`.
+
+The `.devpod-internal` rule is narrow on purpose. It covers only a folder (not a file)
+at the clone root, in `.devcontainer/`, or in `.devcontainer/<name>/`, which are the
+places devpod writes it. A `.devpod-internal` anywhere else is your work, and `rm`
+refuses. A rule that is too narrow makes `rm` refuse and `--force` gets past it; a rule
+that is too wide deletes your files.
 
 The commits half of that answer is asked of **every ref in the clone**, not of the
 branch it happens to have checked out. Commit on `wip`, switch back to `main`, and

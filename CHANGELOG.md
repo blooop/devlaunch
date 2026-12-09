@@ -19,6 +19,177 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   leading or trailing dash is now dropped (`-odd` is `odd`), as devpod drops it. A folder
   whose name leaves no letter or digit, such as `___`, is refused before devpod runs.
 
+## [0.66.0] - 2026-12-09
+
+### Added
+
+- **`dl --claude-profiles --json` prints the profiles as JSON.** Each profile has its
+  `name`, whether it is the `default`, its `state` (`authed` or `not-logged-in`), its
+  `account`, the profiles it `sharesAccountWith`, and its `usageSnapshot`, so a tool can
+  read what a machine has without parsing the table
+  ([#650](https://github.com/blooop/devlaunch/pull/650)).
+
+### Fixed
+
+- **The placeholder agent socket gets a directory of its own.** On a host with no ssh
+  agent, `dl` put the placeholder `SSH_AUTH_SOCK` straight in its cache root, and
+  devpod chowns the whole directory of that socket after each `up`. An entry in the
+  cache that the container user could not chown failed the launch. The placeholder
+  now sits in a private directory that holds only the socket
+  ([#648](https://github.com/blooop/devlaunch/pull/648)).
+- **The check for unpushed work no longer asks git once per branch and remote ref.**
+  The check for unpushed work compared each local branch with each remote ref in a
+  separate `git rev-list`, so its cost grew with the square of the branches. It now
+  asks once per branch, with the same answer. On a kinisi_ros clone with 36 branches
+  that check fell from 146 `git` spawns and 20 s to 8 spawns and 0.5 s
+  ([#720](https://github.com/blooop/devlaunch/pull/720)).
+- **The squash rule no longer merges pairs that cannot pass.** It merged every
+  point of a branch into every remote ref it compares with, and on a kinisi_ros clone
+  one `dl --ls` row made 824 merges, none of which could pass. One `git rev-parse` of
+  the merge bases and one `git diff-tree` of the changed paths now rule those pairs out
+  first, and any failure of either merges every pair as before. On that clone the rule
+  fell from 18–20 s to 4–6 s, with the same answer
+  ([#721](https://github.com/blooop/devlaunch/pull/721)).
+
+## [0.65.0] - 2026-11-21
+
+### Added
+
+- **`dl` and `dla` keep an event log.** Each launch, session end, `stop`, `kill`, `rm`
+  and `prune` appends one JSON line to `$XDG_STATE_HOME/devlaunch/events.jsonl`
+  (`~/.local/state/devlaunch/events.jsonl` by default), with the start's seconds,
+  whether it was cold, and its stages. `dla` adds `aid_start` and `aid_end` lines.
+  `DEVLAUNCH_EVENTS=0` turns it off. A line that cannot be written never fails the
+  command. See [The event log](docs/performance.md#the-event-log)
+  ([#723](https://github.com/blooop/devlaunch/pull/723)).
+
+## [0.64.3] - 2026-11-18
+
+### Fixed
+
+- **`rm` and `kill` remove a workspace's compose volumes when its containers are gone.**
+  A workspace whose containers were already gone (`NotFound` in `dl --ls`) left its
+  `<uid>_bazel-output` and every other compose volume behind. `kill` now finds a compose
+  workspace's running containers by devpod's uid instead of by the workspace id. See
+  [Every other volume only the workspace used](docs/cleanup.md#every-other-volume-only-the-workspace-used)
+  for which volumes go. A volume that only the workspace id names now stays unless a
+  container of the current uid mounts it
+  ([#719](https://github.com/blooop/devlaunch/pull/719)).
+
+## [0.64.2] - 2026-10-31
+
+### Fixed
+
+- **Ctrl-C works at the shell again after a session that ends without cleaning up.**
+  Claude Code switches on xterm `modifyOtherKeys` and focus reports in the container.
+  When the session ended without its own reset reaching the terminal, both stayed on:
+  Ctrl-C reached bash as `ESC[27;5;99~`, so it typed `;5;99~` into the line instead of
+  cancelling it, and focus changes printed `^[[I` and `^[[O`. The restore `dl` writes
+  after every session now also turns off both modes
+  ([#718](https://github.com/blooop/devlaunch/pull/718)).
+
+## [0.64.1] - 2026-10-30
+
+### Added
+
+- **`docs/herdr.md` lists what `dl` and `dla` do in a herdr pane.** One page names each
+  herdr feature (the tab name, the pane shell, the editor split, restores, the in-container
+  report, `dl rmt`), what each one needs, and links to the detail in `docs/cli.md` and
+  `docs/workspace-tools.md`. The README gains a short herdr section that points at it
+  ([#717](https://github.com/blooop/devlaunch/pull/717)).
+
+### Fixed
+
+- **`dl --help` names `dl rmt`.** The help showed `rme` and never `rmt`. It now has a
+  `dl rmt` line in its examples and a paragraph that says what `rmt` does and when it
+  refuses ([#717](https://github.com/blooop/devlaunch/pull/717)).
+
+## [0.64.0] - 2026-10-25
+
+### Added
+
+- **`docs/dl-ready-repos.md` says how to convert a repository so `dl` opens it fast and
+  clean.** The target devcontainer shape, the tips and the blockers from the October 2026
+  sweep across blooop's repositories, with links to the dl fixes for the blockers dl had.
+
+### Changed
+
+- **The dev container image is Ubuntu 26.04 with pixi 0.83.0.** It builds `FROM
+  mcr.microsoft.com/devcontainers/base:3-ubuntu26.04` (was `ubuntu-24.04`, a tag Microsoft
+  stopped rebuilding in 2025) and pins pixi v0.83.0 (was v0.77.0), the pixi that now writes
+  `pixi.lock`. Five lifecycle tests that need a stale `origin/*` ref now set it themselves:
+  git 2.56, which the 26.04 image ships, moves the tracking ref on a push to the URL
+  `origin` names, and git 2.51 did not.
+
+### Fixed
+
+- **dl names a devpod record that devpod cannot load, once, instead of letting devpod
+  repeat its warning on every call.** An empty or garbled `workspace.json` under
+  devpod's home made devpod print `could not load workspace: workspace=<id>, ...` up to
+  four times on each `dl` call, and dl never said which record it was or how to clear
+  it. dl now prints one line on stderr that names the workspace and gives the
+  `rm -r <dir>` that clears it (`devpod delete --force` cannot: devpod answers that the
+  workspace is not found). It then drops devpod's matching lines from the `up`, the
+  `delete` and the session it forwards. The line shows on `--ls`, the picker and every
+  workspace verb (#705).
+
+  `devlaunch_runner::SpawnSpec` gains a public field, `quiet_lines`: lines a
+  `Runner::watched` run hands to its callback but does not echo. An out-of-tree
+  `Runner` that builds a `SpawnSpec` by struct literal must now name it, or end the
+  literal with `..Default::default()`; one built with `SpawnSpec::new` or `From`
+  needs nothing. One row of `devlaunch-runner/public-api.txt` moves.
+
+- **`dl rm` no longer counts the files devpod writes into a clone as work.** A
+  repository with no devcontainer config gets devpod's fallback saved as an untracked
+  `.devcontainer.json`, and an interrupted build of a config with features leaves
+  devpod's build files under `.devpod-internal/` in its build context (`.devcontainer/`
+  by default, the clone root for `"context": ".."`, the config's own folder for a
+  config in a subfolder). Either one made `rm` refuse the workspace without `--force`,
+  and `--ls --json` reported it as `wouldLose`. Both are now left out
+  of the check, the `.devcontainer.json` only while it holds devpod's one `image` key,
+  and `.devpod-internal` only as a folder at the clone root, in `.devcontainer/` or in
+  `.devcontainer/<name>/`, where devpod writes it. A `.devpod-internal` anywhere else
+  is still work ([#707](https://github.com/blooop/devlaunch/issues/707)).
+
+- **`[worktree] fallback_image` reaches devpod, and defaults to the shared image.** The
+  key in `config.toml` was parsed and read by nothing, so a repository with no
+  devcontainer config always opened on devpod's own `mcr.microsoft.com/devcontainers/base:ubuntu`.
+  A create now passes `devpod up --fallback-image`, with
+  `ghcr.io/blooop/python_template/devcontainer:latest` when the file sets nothing
+  ([#706](https://github.com/blooop/devlaunch/issues/706)).
+
+- **The dev container builds again on Ubuntu 26.04.** The docker-in-docker feature now sets
+  `"moby": false` and installs Docker CE from Docker's apt repo. Its default, Microsoft's
+  moby packages, has no `resolute` builds, and the feature stopped every build with
+  "The 'moby' option is not supported on ubuntu 'resolute'".
+
+- **A hostname that cannot be set no longer reads as a failed launch step.** `sudo
+  hostname` needs CAP_SYS_ADMIN, which Docker drops by default, so on most cold launches
+  dl printed `<id>: the hostname setup stage exited 1.`, as loud as a real stage failure.
+  dl now says `<id>: did not set the hostname (exit 1; setting it usually needs
+  CAP_SYS_ADMIN, which Docker drops by default), so the prompt keeps the container's own
+  hostname. Nothing else is affected.` A failure of the session-name or title stage, the
+  other two info-level stages, now also says that nothing else is affected (#704).
+
+- **The devcontainer image no longer trusts the compromised emSign ECC Root CA - G3.**
+  The base image's `ca-certificates` (20260601 on 26.04) still trusts the root whose
+  intermediates had their private keys cracked in October 2026 (CVE-2026-111943). The
+  image now upgrades `ca-certificates`, and the build fails if G3 is still there.
+
+## [0.63.2] - 2026-10-23
+
+### Fixed
+
+- **A delete keeps a volume that compose marks `external`.** Since 0.63.1, `rm`, `rme`,
+  `kill` and `--rm` removed a mounted volume whose name holds the workspace id or devpod's
+  uid as a whole part. A volume a compose file marks `external: true` (or
+  `external: { name: }`) has no compose label, so a shared external volume such as
+  `<id>-cache` went too. dl now reads the compose files that the containers name in their
+  `com.docker.compose.project.config_files` label, and the files they `include:`, and keeps
+  each external volume. If one of those files cannot be read or parsed, or names an
+  external volume or an included path with a `$VAR` or `${...}` variable, the delete
+  removes none of the volumes it read off the containers and says why.
+
 ## [0.63.1] - 2026-10-22
 
 ### Fixed

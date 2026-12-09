@@ -349,6 +349,23 @@ impl Verb {
         }
     }
 
+    /// Whether this verb brings the workspace up and ends there, with no session
+    /// after it: its launch is ready when it has finished, not when a session
+    /// starts. Exhaustive, so a new verb has to answer.
+    pub(crate) fn ready_without_a_session(&self) -> bool {
+        match self {
+            Verb::Up | Verb::Code | Verb::Dotfiles => true,
+            Verb::Attach { .. }
+            | Verb::Run(..)
+            | Verb::Recreate
+            | Verb::Restart
+            | Verb::Reset
+            | Verb::Stop
+            | Verb::Kill
+            | Verb::Remove { .. } => false,
+        }
+    }
+
     /// What this verb asks of the calling shell once it is done.
     ///
     /// Only `rme` asks for anything, and the question is asked of the *verb* rather
@@ -397,8 +414,11 @@ pub(crate) enum Command {
     },
     /// `dl --repos` — the known `owner/repo` strings, for completion.
     Repos,
-    /// `dl --claude-profiles` — the Claude logins `--claude-profile` can name.
-    ClaudeProfiles,
+    /// `dl --claude-profiles [--json]` — the Claude logins `--claude-profile`
+    /// can name.
+    ClaudeProfiles {
+        output: ListOutput,
+    },
     /// `dl --completion-data` — the whole completion cache, as one JSON line.
     CompletionData,
     /// `dl --update-cache [--force]` — the silent background refresh.
@@ -621,11 +641,21 @@ pub(crate) struct Cli {
     command: Vec<String>,
 
     /// List every workspace on this machine.
-    #[arg(long, group = "what")]
+    #[arg(long, group = "what", group = "json_capable")]
     ls: bool,
-    /// With `--ls`: the machine-readable listing, for tools that decide which
-    /// workspaces to clean up.
-    #[arg(long, requires = "ls")]
+    /// With `--ls` or `--claude-profiles`: the machine-readable listing — the
+    /// workspaces to clean up, or the logins `--claude-profile` can actually
+    /// name, for a caller (corral) that would otherwise have to trust its own
+    /// copy of that list.
+    ///
+    /// `requires = "json_capable"` rather than `requires = "ls"`: `json_capable`
+    /// is the group `ls` and `claude_profiles` both carry below, and a group in
+    /// `requires` is satisfied by *any* member being present — clap's own
+    /// resolution, not a rule this file re-implements. So `--json` alone is
+    /// still refused (`json_and_size_are_only_meaningful_with_ls`), and so is
+    /// `--json` on every other command in `global_command`'s `what` group,
+    /// exactly as it was when the requirement named `ls` alone.
+    #[arg(long, requires = "json_capable")]
     json: bool,
     /// With `--ls`: what deleting each workspace's clone would free. Off by
     /// default — it walks every file in the clone.
@@ -687,8 +717,9 @@ pub(crate) struct Cli {
     autorm: bool,
 
     /// List the Claude logins `--claude-profile` can name, and the account each is
-    /// signed in as. Reads them; never writes.
-    #[arg(long = "claude-profiles", group = "what")]
+    /// signed in as. Reads them; never writes. `--json` names the same rows
+    /// machine-readably.
+    #[arg(long = "claude-profiles", group = "what", group = "json_capable")]
     claude_profiles: bool,
 
     /// The known `owner/repo` strings, one per line (for shell completion).
@@ -748,6 +779,7 @@ const GRAMMAR: &str = "Examples:
   dl blooop/devlaunch --rm           Open it, and delete it when the shell exits
   dl --ls --json                     Every workspace, machine-readable
   dl --refresh-stale                 Recreate the stale workspaces left idle
+  dl rmt                             Delete the workspace this herdr tab names
 
 Workspace commands (dl <workspace> <verb>, or dl <verb> <workspace>):
   up                                 Start it without attaching
@@ -833,6 +865,13 @@ usually replaced by it, so $(dl <ws> rme) closes your terminal too, while the sa
 line with a redirection leaves a subshell to take the signal. dl prints the pid it
 signalled rather than guessing. A nohup is refused outright, since disarming SIGHUP
 is how a run outlives its terminal in the first place.
+
+rmt is rme with the herdr tab as its workspace, and it takes no workspace name. A
+launch in a herdr pane renames the tab after the workspace, repo@branch, and the name
+stays after the session ends. dl rmt asks herdr for that name, prints the workspace it
+resolves to, and then deletes it and closes the tab as rme does, with the same guard
+and the same --force. Outside a herdr tab, or for a tab name that matches no workspace
+or two, it refuses and deletes nothing.
 
 --stop is retired, and --autorm is what --rm is now called. Both are still recognised
 and say so.";
@@ -1083,7 +1122,13 @@ fn global_command(cli: &Cli, chosen: Chosen) -> Result<Command, GrammarError> {
         Chosen::RefreshStale => Command::RefreshStale,
         Chosen::Version => Command::Version,
         Chosen::Repos => Command::Repos,
-        Chosen::ClaudeProfiles => Command::ClaudeProfiles,
+        Chosen::ClaudeProfiles => Command::ClaudeProfiles {
+            output: if cli.json {
+                ListOutput::Json
+            } else {
+                ListOutput::Table
+            },
+        },
         Chosen::CompletionData => Command::CompletionData,
         Chosen::UpdateCache => Command::UpdateCache { force: cli.force },
         Chosen::HerdrShell => Command::HerdrShell,
@@ -2136,7 +2181,12 @@ mod tests {
         // A global command, so it takes no workspace and no modifier: the two flags
         // read alike and mean opposite things, one naming a login to use and one
         // asking which exist.
-        assert_eq!(parse(&["--claude-profiles"]), Ok(Command::ClaudeProfiles));
+        assert_eq!(
+            parse(&["--claude-profiles"]),
+            Ok(Command::ClaudeProfiles {
+                output: ListOutput::Table
+            })
+        );
         assert_eq!(
             parse(&["--claude-profiles", "--claude-profile", "work"]),
             Err(GrammarError::ClaudeProfileNotAllowed {
@@ -2147,6 +2197,21 @@ mod tests {
             parse(&["--claude-profiles", "ws"]),
             Err(GrammarError::TargetNotAllowed { .. })
         ));
+    }
+
+    #[test]
+    fn claude_profiles_takes_json_the_way_ls_does() {
+        // `--json` used to require `--ls` by name; it now requires either half
+        // of the `json_capable` group, and this is the other half. Refused
+        // combinations (`--json` alone, `--json` on an unrelated command) are
+        // `json_and_size_are_only_meaningful_with_ls` and
+        // `json_still_requires_ls_or_claude_profiles_and_nothing_else`.
+        assert_eq!(
+            parse(&["--claude-profiles", "--json"]),
+            Ok(Command::ClaudeProfiles {
+                output: ListOutput::Json
+            })
+        );
     }
 
     #[test]
@@ -2281,6 +2346,25 @@ mod tests {
         assert_eq!(
             refused(&["--size"]),
             clap::error::ErrorKind::MissingRequiredArgument
+        );
+    }
+
+    /// `--json` now accepts either half of the `json_capable` group, but that is
+    /// an *or* between two named flags, not a widening to every command: a command
+    /// outside `json_capable` altogether still refuses `--json` at the same clap
+    /// level, `MissingRequiredArgument`, because neither `ls` nor `claude_profiles`
+    /// is on the line. `--size` is untouched by this change and keeps naming `ls`
+    /// alone; it is not asked here because `ls` and `claude_profiles` are already
+    /// mutually exclusive (clap's `what` group), and clap treats a required arg
+    /// that a *present* one conflicts with as satisfied-by-conflict rather than
+    /// missing -- `--claude-profiles --size` was accepted before this change too,
+    /// for that reason, and still is.
+    #[test]
+    fn json_still_requires_ls_or_claude_profiles_and_nothing_else() {
+        assert_eq!(
+            refused(&["--repos", "--json"]),
+            clap::error::ErrorKind::MissingRequiredArgument,
+            "--repos is not in json_capable, so --json is still unmet"
         );
     }
 

@@ -25,7 +25,7 @@
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use devlaunch_test_support::KeepingCoverage;
 
@@ -101,6 +101,7 @@ impl World {
         let root = self.root.display().to_string();
         let mut command = Command::new(env!("CARGO_BIN_EXE_dl"));
         child_hears_sighup(&mut command);
+        let descendants = Descendants::of(&mut command);
         let mut child = command
             .args(args)
             .env_clear()
@@ -125,6 +126,7 @@ impl World {
             .stderr(Stdio::piped())
             .spawn()
             .expect("the dl binary runs");
+        let descendants = descendants.spawned();
         child
             .stdin
             .take()
@@ -132,6 +134,8 @@ impl World {
             .write_all(stdin.as_bytes())
             .expect("stdin is writable");
         let output = child.wait_with_output().expect("dl finishes");
+        descendants.wait();
+        self.refresh_child_only_listed();
         Run::of(&output, &self.root)
     }
 
@@ -192,6 +196,7 @@ impl World {
         deaf_to_sighup();
         let mut command = Command::new("/bin/sh");
         child_hears_sighup(&mut command);
+        let descendants = Descendants::of(&mut command);
         let output = command
             .arg("-c")
             .arg(script)
@@ -214,6 +219,8 @@ impl World {
             .stderr(Stdio::piped())
             .output()
             .expect("/bin/sh runs");
+        descendants.spawned().wait();
+        self.refresh_child_only_listed();
         Hung::of(&output, &self.root)
     }
 
@@ -251,6 +258,15 @@ impl World {
         self.root.join(relative)
     }
 
+    /// Every line of the event log at the XDG default under this world's `HOME`.
+    fn events(&self) -> Vec<serde_json::Value> {
+        std::fs::read_to_string(self.path("home/.local/state/devlaunch/events.jsonl"))
+            .unwrap_or_default()
+            .lines()
+            .map(|line| serde_json::from_str(line).expect("each line is one JSON object"))
+            .collect()
+    }
+
     fn read(&self, relative: &str) -> String {
         std::fs::read_to_string(self.path(relative)).unwrap_or_default()
     }
@@ -275,7 +291,7 @@ impl World {
 
     /// Run one git command in a clone the fixture built, as [`World::commit_in`]
     /// does: the fixture's identity, and none of this machine's config.
-    fn git_in(&self, clone: &str, args: &[&str]) {
+    fn git_in(&self, clone: &str, args: &[&str]) -> String {
         let done = Command::new("git")
             .args(args)
             .current_dir(self.path(clone))
@@ -294,6 +310,36 @@ impl World {
             "git {args:?} in {clone}: {}",
             String::from_utf8_lossy(&done.stderr)
         );
+        String::from_utf8_lossy(&done.stdout).trim().to_owned()
+    }
+
+    /// `git push <url> <refspec>` in *clone*, with `refs/remotes/origin/*` put
+    /// back the way they were before it.
+    ///
+    /// The stale tracking refs are the trap a push-by-URL test sets, so the
+    /// fixture sets them itself. git 2.51 left them alone on a push by URL; git
+    /// 2.56 moves them when the URL is the one `origin` names.
+    fn push_by_url_leaving_tracking_refs_stale(&self, clone: &str, url: &str, refspec: &str) {
+        let tracking = || {
+            self.git_in(
+                clone,
+                &[
+                    "for-each-ref",
+                    "--format=%(refname) %(objectname)",
+                    "refs/remotes/origin/",
+                ],
+            )
+        };
+        let before = tracking();
+        self.git_in(clone, &["push", "-q", url, refspec]);
+        for line in tracking().lines() {
+            let (name, _) = line.split_once(' ').expect("a ref and its object");
+            self.git_in(clone, &["update-ref", "-d", name]);
+        }
+        for line in before.lines() {
+            let (name, object) = line.split_once(' ').expect("a ref and its object");
+            self.git_in(clone, &["update-ref", name, object]);
+        }
     }
 
     /// Put a `git` first on the run's PATH that refuses `pack-refs` and is the
@@ -390,6 +436,9 @@ impl World {
                         "ps --all --quiet --no-trunc --filter label=com.docker.compose.project=",
                     )
                     && !call.starts_with("inspect --type container --format ")
+                    // The compose volume labels, read with the mounts: a volume
+                    // of the workspace's project no container is left to mount.
+                    && !call.starts_with("volume ls --filter label=com.docker.compose.project ")
             })
             .collect()
     }
@@ -427,9 +476,32 @@ impl World {
             .expect("the fake gh is executable");
     }
 
-    /// The devpod calls made so far, in order, as `devpod <argv>` lines.
+    /// The devpod calls the command itself made, in order, as `devpod <argv>`
+    /// lines. The refresh child's are in [`Self::refresh_child_calls`], so they
+    /// cannot race the end of a golden.
     fn devpod_calls(&self) -> Vec<String> {
-        self.read("shim-log.jsonl")
+        self.calls_in("shim-log.jsonl")
+    }
+
+    /// What the detached `--update-cache` child asked devpod, which
+    /// `lifecycle_scenario.py`'s wrapper logs apart from the command's own calls.
+    fn refresh_child_calls(&self) -> Vec<String> {
+        self.calls_in("shim-log-refresh.jsonl")
+    }
+
+    /// Goldens read only `devpod_calls`, so every run must fail a refresh child that did more than list.
+    fn refresh_child_only_listed(&self) {
+        let calls = self.refresh_child_calls();
+        assert!(
+            calls
+                .iter()
+                .all(|call| call.split(' ').nth(1) == Some("list")),
+            "the refresh child asked devpod for more than list: {calls:?}"
+        );
+    }
+
+    fn calls_in(&self, log: &str) -> Vec<String> {
+        self.read(log)
             .lines()
             .map(|line| {
                 let call: serde_json::Value = serde_json::from_str(line).expect("a log line");
@@ -443,22 +515,88 @@ impl World {
             })
             .collect()
     }
+}
 
-    /// Wait for `relative` to appear, for as long as a detached child could
-    /// reasonably take. Answers whether it did.
-    ///
-    /// The one thing a *detached* child can be observed by from out here: nothing
-    /// waits on it, so its arrival is the assertion. Polling rather than sleeping
-    /// so a machine that is quick pays nothing.
-    fn appears(&self, relative: &str) -> bool {
-        let deadline = Instant::now() + Duration::from_secs(20);
-        while Instant::now() < deadline {
-            if self.exists(relative) {
-                return true;
-            }
-            std::thread::sleep(Duration::from_millis(50));
+/// Every process one run started, `dl` and whatever outlives it, watched as one.
+///
+/// `stop`, `delete` and the read-side commands start a detached
+/// `dl --update-cache` child that nothing waits for, and that child asks the fake
+/// devpod for `list`. So the end of `dl` is not the end of the run: a test that
+/// read the cache or the refresh log as soon as `dl` exited raced the child. When
+/// the child logged to the goldens' file, a golden that ends in the stop sometimes
+/// ended in its `devpod list --output json` instead — rarely on a quiet machine,
+/// often under coverage on a busy runner.
+///
+/// The child is in a session of its own with all three stdio streams on
+/// `/dev/null`, so neither a pid nor a pipe on stdio reaches it. An inherited
+/// descriptor does: the write end of a pipe is handed to the run without
+/// close-on-exec, `dl` passes it to everything it starts (std's `Command` closes
+/// nothing it was not told to), and the read end sees end-of-file only once the
+/// last process that holds it has exited.
+///
+/// This value is the armed state: it holds the write end until [`Self::spawned`]
+/// consumes it. Only the [`Spawned`] it returns can be waited on.
+struct Descendants {
+    reader: std::io::PipeReader,
+    writer: std::io::PipeWriter,
+}
+
+/// The spawn has returned and this process's write end is gone.
+struct Spawned {
+    reader: std::io::PipeReader,
+}
+
+impl Descendants {
+    /// Hand the write end to whatever `command` starts.
+    fn of(command: &mut Command) -> Self {
+        use std::os::fd::AsRawFd as _;
+        use std::os::unix::process::CommandExt as _;
+
+        // Close-on-exec in this process, so the children other tests start
+        // concurrently never hold it; cleared in this child alone.
+        let (reader, writer) = std::io::pipe().expect("a pipe");
+        let fd = writer.as_raw_fd();
+        // SAFETY: `fcntl` is async-signal-safe and allocates nothing, which is the
+        // bar for a `pre_exec` closure. `fd` is open in the child: `fork` copied it,
+        // and `writer` lives in the returned value until `spawned` consumes it.
+        unsafe {
+            command.pre_exec(move || {
+                if libc::fcntl(fd, libc::F_SETFD, 0) == -1 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
         }
-        false
+        Descendants { reader, writer }
+    }
+
+    /// The spawn has returned: drop this process's write end, so the children's
+    /// copies are the only ones left.
+    fn spawned(self) -> Spawned {
+        let Descendants { reader, writer } = self;
+        drop(writer);
+        Spawned { reader }
+    }
+}
+
+impl Spawned {
+    /// Wait for every process that holds the write end to exit.
+    ///
+    /// A deadline rather than an unbounded read, so a process that never exits
+    /// fails this one test by name instead of holding the whole run.
+    fn wait(self) {
+        use std::io::Read as _;
+
+        let mut reader = self.reader;
+        let (done, finished) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut sink = Vec::new();
+            let _ = reader.read_to_end(&mut sink);
+            let _ = done.send(());
+        });
+        finished
+            .recv_timeout(Duration::from_secs(60))
+            .expect("a process the run started was still running a minute after dl exited");
     }
 }
 
@@ -705,6 +843,45 @@ fn a_stop_addresses_the_workspace_and_says_nothing() {
             "devpod stop someones-project",
         ]
     );
+    // The event log has the stop, and how it ended.
+    let log = std::fs::read_to_string(world.root.join("home/.local/state/devlaunch/events.jsonl"))
+        .expect("the stop is logged");
+    let lines: Vec<serde_json::Value> = log
+        .lines()
+        .map(|line| serde_json::from_str(line).expect("one JSON object"))
+        .collect();
+    assert_eq!(lines.len(), 1, "{log}");
+    assert_eq!(lines[0]["ev"], "stop");
+    assert_eq!(lines[0]["ws"], "someones-project");
+    assert_eq!(lines[0]["exit"], 0);
+}
+
+#[test]
+fn a_kill_rm_or_rme_logs_one_line_named_for_what_it_did() {
+    for (verb, ev) in [("kill", "kill"), ("rm", "remove"), ("rme", "remove")] {
+        let world = World::base();
+
+        world.dl(&["devlaunch-main-legacy", verb]).exited(0);
+
+        let lines = world.events();
+        assert_eq!(lines.len(), 1, "dl <ws> {verb}: {lines:?}");
+        assert_eq!(lines[0]["ev"], ev, "dl <ws> {verb}: {lines:?}");
+        assert_eq!(lines[0]["ws"], "devlaunch-main-legacy", "{lines:?}");
+        assert_eq!(lines[0]["exit"], 0, "{lines:?}");
+    }
+}
+
+#[test]
+fn a_prune_logs_one_line_that_names_no_workspace() {
+    let world = World::base();
+
+    world.dl(&["--prune", "-y"]).exited(0);
+
+    let lines = world.events();
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert_eq!(lines[0]["ev"], "prune", "{lines:?}");
+    assert_eq!(lines[0]["ws"], serde_json::Value::Null, "{lines:?}");
+    assert_eq!(lines[0]["exit"], 0, "{lines:?}");
 }
 
 #[test]
@@ -1347,7 +1524,8 @@ fn a_delete_with_nothing_recorded_to_name_removes_nothing() {
 /// The leftover-container listing, as the fake docker logs its argv.
 const LEFTOVER_LISTING: &str = "ps --all --no-trunc --filter label=com.docker.compose.project \
      --format {{.ID}}\t{{.Names}}\t{{.Label \"com.docker.compose.project.working_dir\"}}\t\
-     {{.Label \"com.docker.compose.project.config_files\"}}";
+     {{.Label \"com.docker.compose.project.config_files\"}}\t\
+     {{.Label \"com.docker.compose.project\"}}";
 
 /// devpod's delete finds a workspace's containers by the uid of the record it is
 /// deleting, so containers an older record left (or a forced delete gave up on)
@@ -1459,6 +1637,20 @@ fn a_refused_delete_that_keeps_the_record_leaves_the_containers() {
         world.docker_calls_after_the_mount_reads(),
         Vec::<String>::new()
     );
+}
+
+#[test]
+fn a_refused_rm_logs_its_removal_with_the_status_it_ended_on() {
+    let world = World::with(&["--devcontainer-volumes"]);
+    leave_containers_behind(&world);
+    world.devpod_answers(&["delete"], 3, "devpod: cannot read devcontainer.json\n");
+
+    world.dl(&["devlaunch-main-legacy", "rm"]).exited(3);
+
+    let lines = world.events();
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert_eq!(lines[0]["ev"], "remove", "{lines:?}");
+    assert_eq!(lines[0]["exit"], 3, "{lines:?}");
 }
 
 /// A local folder opened as its own workspace can sit inside another
@@ -1578,7 +1770,7 @@ fn a_commit_pushed_by_url_does_not_stop_rm() {
     let world = World::with(&["--unpushed"]);
     let clone = "cache/devlaunch/repos/blooop/devlaunch/devlaunch-unpushed-committed";
     let origin = world.path("origin.git").display().to_string();
-    world.git_in(clone, &["push", "-q", &origin, "HEAD:refs/heads/unpushed"]);
+    world.push_by_url_leaving_tracking_refs_stale(clone, &origin, "HEAD:refs/heads/unpushed");
 
     let run = world.dl(&["devlaunch-unpushed-committed", "rm"]);
 
@@ -2294,24 +2486,51 @@ fn an_rme_devpod_would_not_finish_leaves_the_shell_up_too() {
 fn a_command_that_changed_the_workspace_list_refreshes_the_completions_behind_it() {
     // The Python `test_dl`'s refresh classes, spawn half: the child is this build, run as
     // `<program> --update-cache --force`, detached — so what can be observed from
-    // out here is that a completion cache appears without this process waiting for
-    // one, and that the child asked devpod for the list.
+    // out here is that a completion cache exists once the run is over (the run
+    // waits for the child too), and that the child asked devpod for the list.
     let world = World::base();
     assert!(!world.exists("cache/devlaunch/completions.json"));
     world.dl(&["someones-project", "stop"]).exited(0);
     assert!(
-        world.appears("cache/devlaunch/completions.json"),
+        world.exists("cache/devlaunch/completions.json"),
         "no detached refresh wrote a completion cache"
     );
     assert!(
         world
-            .devpod_calls()
+            .refresh_child_calls()
             .iter()
-            .filter(|call| call.starts_with("devpod list"))
-            .count()
-            >= 1,
+            .any(|call| call.starts_with("devpod list")),
         "the refresh child never asked devpod anything: {:?}",
+        world.refresh_child_calls()
+    );
+}
+
+#[test]
+fn a_run_is_over_only_when_the_refresh_child_it_started_is_over() {
+    // The harness's own promise, which every devpod-call golden in this file leans
+    // on. `stop` and `delete` start a detached `--update-cache --force` child, and
+    // that child asks the same fake devpod for `list`. A golden whose last call is
+    // the stop used to end, now and then, in the child's `devpod list` instead:
+    // the child logged to the same file, and a run handed back as soon as `dl`
+    // itself exited, while the child could still be running. So the child's calls
+    // are logged apart, and no polling here: the cache the child writes is already
+    // there when the run is.
+    let world = World::base();
+    world.dl(&["someones-project", "stop"]).exited(0);
+    assert!(
+        world.exists("cache/devlaunch/completions.json"),
+        "the run came back before the refresh child had written its cache"
+    );
+    assert_eq!(
+        world.devpod_calls().last().map(String::as_str),
+        Some("devpod stop someones-project"),
+        "the command's own calls end in something it did not ask: {:?}",
         world.devpod_calls()
+    );
+    assert_eq!(
+        world.refresh_child_calls(),
+        ["devpod list --output json"],
+        "the refresh child's calls are not logged apart"
     );
 }
 
@@ -2322,7 +2541,7 @@ fn a_read_only_command_warms_the_cache_on_the_way_in() {
     let world = World::base();
     world.dl(&["--ls"]).exited(0);
     assert!(
-        world.appears("cache/devlaunch/completions.json"),
+        world.exists("cache/devlaunch/completions.json"),
         "no startup refresh wrote a completion cache"
     );
 }

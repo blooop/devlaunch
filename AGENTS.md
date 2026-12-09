@@ -189,7 +189,8 @@ Four rules follow from that, and all of them are about the hash:
   leg passing it would race for a tag whose value decides whether a cache serves
   layers. arm64 publishes `latest-arm64`.
 - **The hash covers the recipe, not what the recipe pulls.** The base image tag,
-  the `docker-in-docker` major and the `claude-shim` the local feature installs
+  the `ca-certificates` the Dockerfile upgrades from the apt mirror, the
+  `docker-in-docker` major and the `claude-shim` the local feature installs
   all float, so one `.devcontainer/` tree can publish two different images. That
   is deliberate: **do not pin `claude-shim` here.** It carries no `claude` — the
   binary is downloaded on first run — a pin freezes it harder than no pin does,
@@ -219,6 +220,9 @@ dl <owner/repo>@<branch>        # create or start, once
 dl <ws> -- <cmd>                # run: stdout and exit status are the command's
 dl <ws> rm                      # teardown; refuses on unpushed work
 ```
+
+To convert a repository so `dl` opens it fast and clean, follow
+[docs/dl-ready-repos.md](docs/dl-ready-repos.md).
 
 [docs/agents-using-dl.md](docs/agents-using-dl.md) is the contract behind those:
 what each `--ls --json` field means, why `unsaved` is not a boolean, how a
@@ -255,8 +259,8 @@ globbing or expansion.
 
 - **README orients, `docs/` explains.** The README is deliberately short: what
   `dl` is, the quickstart, the command tables, and one environment-variable
-  table. Depth lives in `docs/` (`cli.md`, `workspaces.md`, `workspace-tools.md`,
-  `cleanup.md`, `performance.md`, `development.md`, `agents-using-dl.md`) and is linked from the README's
+  table. Depth lives in `docs/` (`cli.md`, `workspaces.md`, `workspace-tools.md`, `herdr.md`,
+  `cleanup.md`, `performance.md`, `development.md`, `agents-using-dl.md`, `dl-ready-repos.md`) and is linked from the README's
   Docs table. A new paragraph of design rationale belongs in the docs page for its
   topic, not in the README. Adding a flag still means naming it in the README,
   because `test/test_readme_cli_doc.py` requires every flag `dl --help` offers to

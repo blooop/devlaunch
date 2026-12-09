@@ -25,6 +25,7 @@ use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use crate::clients::compose_files::ComposeFiles;
 use crate::domain::workspace_state::NonEmpty;
 use crate::runner::{CapturedText, Exit, Invocation, OsFailure, Outcome, Runner, SpawnSpec};
 
@@ -203,6 +204,9 @@ pub(crate) struct ComposeContainer {
     pub(crate) working_dir: Option<PathBuf>,
     /// `com.docker.compose.project.config_files`, split on its commas.
     pub(crate) config_files: Vec<PathBuf>,
+    /// `com.docker.compose.project`: the project compose made it for, which names
+    /// the compose volumes the project made (`<project>_<volume>`).
+    pub(crate) project: Option<String>,
 }
 
 impl ComposeContainer {
@@ -228,7 +232,8 @@ pub(crate) enum Unlisted {
 /// line per container.
 const COMPOSE_FORMAT: &str = "{{.ID}}\t{{.Names}}\t\
 {{.Label \"com.docker.compose.project.working_dir\"}}\t\
-{{.Label \"com.docker.compose.project.config_files\"}}";
+{{.Label \"com.docker.compose.project.config_files\"}}\t\
+{{.Label \"com.docker.compose.project\"}}";
 
 /// Every container on this machine that a compose project made, running or not.
 pub(crate) fn compose_containers(runner: &dyn Runner) -> Result<Vec<ComposeContainer>, Unlisted> {
@@ -305,19 +310,27 @@ fn ids_from(stdout: String) -> Result<Vec<String>, Unlisted> {
         .collect())
 }
 
-/// The compose project one container is in, and the named volumes it mounts.
+/// The compose project one container is in, the compose files it came from, and
+/// the named volumes it mounts.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct ContainerMounts {
     /// `com.docker.compose.project`, when the container has one.
     pub(crate) project: Option<String>,
+    /// The compose files compose started the container from, and its project
+    /// directory. No files for a container compose did not start.
+    pub(crate) compose: ComposeFiles,
     /// The names of the mounts of `Type` `volume`. Binds are not named here.
     pub(crate) volumes: Vec<String>,
 }
 
-/// The `--format` [`container_mounts`] reads back: the compose project, then each
-/// named volume, tab-separated, one line per container. docker prints
-/// `<no value>` for a label the container does not carry.
+/// The `--format` [`container_mounts`] reads back: the compose project, the
+/// compose files (comma-separated, as compose writes the label), the project
+/// directory, then each named
+/// volume, tab-separated, one line per container. docker prints `<no value>` for
+/// a label the container does not carry.
 const MOUNTS_FORMAT: &str = "{{index .Config.Labels \"com.docker.compose.project\"}}\t\
+{{index .Config.Labels \"com.docker.compose.project.config_files\"}}\t\
+{{index .Config.Labels \"com.docker.compose.project.working_dir\"}}\t\
 {{range .Mounts}}{{if eq .Type \"volume\"}}{{.Name}}\t{{end}}{{end}}";
 
 /// What these containers mount, in one `docker inspect`.
@@ -335,19 +348,81 @@ pub(crate) fn container_mounts(
         .filter(|line| !line.trim().is_empty())
         .map(|line| {
             let mut fields = line.split('\t');
-            let project = fields
-                .next()
-                .map(str::trim)
-                .filter(|p| !p.is_empty() && *p != "<no value>")
-                .map(str::to_owned);
+            let label = |field: Option<&str>| {
+                field
+                    .map(str::trim)
+                    .filter(|p| !p.is_empty() && *p != "<no value>")
+                    .map(str::to_owned)
+            };
+            let project = label(fields.next());
+            let config_files = label(fields.next())
+                .map(|files| {
+                    files
+                        .split(',')
+                        .filter(|f| !f.is_empty())
+                        .map(PathBuf::from)
+                        .collect()
+                })
+                .unwrap_or_default();
+            let working_dir = label(fields.next()).map(PathBuf::from);
             let volumes = fields
                 .map(str::trim)
                 .filter(|v| !v.is_empty())
                 .map(str::to_owned)
                 .collect();
-            ContainerMounts { project, volumes }
+            ContainerMounts {
+                project,
+                compose: ComposeFiles {
+                    working_dir,
+                    files: config_files,
+                },
+                volumes,
+            }
         })
         .collect())
+}
+
+/// What docker prints for these containers under [`MOUNTS_FORMAT`], one line
+/// each, so a test can script `docker inspect` from the values it means.
+#[cfg(test)]
+pub(crate) fn inspect_output(containers: &[ContainerMounts]) -> String {
+    const NONE: &str = "<no value>";
+    containers
+        .iter()
+        .map(|container| {
+            let files = container
+                .compose
+                .files
+                .iter()
+                .map(|file| file.display().to_string())
+                .collect::<Vec<_>>()
+                .join(",");
+            let working_dir = container
+                .compose
+                .working_dir
+                .as_ref()
+                .map(|dir| dir.display().to_string());
+            let volumes: Vec<&str> = container.volumes.iter().map(String::as_str).collect();
+            tests::render_inspect(
+                MOUNTS_FORMAT,
+                &[
+                    (
+                        "com.docker.compose.project",
+                        container.project.as_deref().unwrap_or(NONE),
+                    ),
+                    (
+                        "com.docker.compose.project.config_files",
+                        if files.is_empty() { NONE } else { &files },
+                    ),
+                    (
+                        "com.docker.compose.project.working_dir",
+                        working_dir.as_deref().unwrap_or(NONE),
+                    ),
+                ],
+                &volumes,
+            )
+        })
+        .collect()
 }
 
 /// One volume compose made: its name, the project that made it, and compose's
@@ -476,11 +551,17 @@ fn compose_container(line: &str) -> Option<ComposeContainer> {
         .filter(|file| !file.is_empty())
         .map(PathBuf::from)
         .collect();
+    let project = fields
+        .next()
+        .map(str::trim)
+        .filter(|project| !project.is_empty())
+        .map(str::to_owned);
     Some(ComposeContainer {
         id: id.to_owned(),
         name: name.to_owned(),
         working_dir,
         config_files,
+        project,
     })
 }
 
@@ -708,6 +789,139 @@ mod tests {
     use devlaunch_test_support::{FakeRunner, Response};
 
     use super::*;
+
+    #[test]
+    fn a_containers_mounts_carry_its_project_and_compose_files() {
+        let fake = FakeRunner::new();
+        fake.script(
+            ["docker", "inspect"],
+            Response::stdout(
+                "p\t/a/compose.yml,/b/override.yml\t/a\tv1\tv2\t\n<no value>\t<no value>\t<no value>\tv3\t\n",
+            ),
+        );
+        let ids = NonEmpty::of(["aaa".to_owned(), "bbb".to_owned()]).expect("two ids");
+
+        let mounts = container_mounts(&fake, &ids).expect("an answer");
+
+        assert_eq!(
+            mounts,
+            [
+                ContainerMounts {
+                    project: Some("p".to_owned()),
+                    compose: ComposeFiles {
+                        working_dir: Some("/a".into()),
+                        files: vec!["/a/compose.yml".into(), "/b/override.yml".into()],
+                    },
+                    volumes: vec!["v1".to_owned(), "v2".to_owned()],
+                },
+                ContainerMounts {
+                    project: None,
+                    compose: ComposeFiles {
+                        working_dir: None,
+                        files: Vec::new(),
+                    },
+                    volumes: vec!["v3".to_owned()],
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn inspect_output_renders_the_line_docker_prints() {
+        assert_eq!(
+            inspect_output(&[
+                ContainerMounts {
+                    project: Some("p".to_owned()),
+                    compose: ComposeFiles {
+                        working_dir: Some("/a".into()),
+                        files: vec!["/a/compose.yml".into(), "/b/override.yml".into()],
+                    },
+                    volumes: vec!["v1".to_owned(), "v2".to_owned()],
+                },
+                ContainerMounts {
+                    project: None,
+                    compose: ComposeFiles {
+                        working_dir: None,
+                        files: Vec::new(),
+                    },
+                    volumes: vec!["v3".to_owned()],
+                },
+            ]),
+            "p\t/a/compose.yml,/b/override.yml\t/a\tv1\tv2\t\n<no value>\t<no value>\t<no value>\tv3\t\n"
+        );
+    }
+
+    /// What docker would print for `format` and one container with these labels
+    /// and named volumes: each `{{index .Config.Labels "KEY"}}` becomes that
+    /// label, and the `{{range .Mounts}}` body repeats once per volume.
+    pub(super) fn render_inspect(
+        format: &str,
+        labels: &[(&str, &str)],
+        volumes: &[&str],
+    ) -> String {
+        let mut out = format.to_owned();
+        for (key, value) in labels {
+            out = out.replace(&format!("{{{{index .Config.Labels \"{key}\"}}}}"), value);
+        }
+        let (head, rest) = out
+            .split_once("{{range .Mounts}}")
+            .expect("the format ranges over the mounts");
+        let (body, tail) = rest
+            .rsplit_once("{{end}}{{end}}")
+            .expect("the mounts range closes");
+        let body = body.replace("{{if eq .Type \"volume\"}}", "");
+        let mounts: String = volumes
+            .iter()
+            .map(|name| body.replace("{{.Name}}", name))
+            .collect();
+        let rendered = format!("{head}{mounts}{tail}\n");
+        assert!(
+            !rendered.contains("{{"),
+            "an action the stand-in does not know: {rendered:?}"
+        );
+        rendered
+    }
+
+    #[test]
+    fn the_inspect_format_prints_the_fields_in_the_order_the_parser_reads() {
+        let asked = FakeRunner::new();
+        asked.script(["docker", "inspect"], Response::stdout(""));
+        let ids = NonEmpty::of(["aaa".to_owned()]).expect("one id");
+        let _ = container_mounts(&asked, &ids);
+        let argv = asked.argvs().pop().expect("one inspect");
+        let format = argv
+            .iter()
+            .skip_while(|arg| *arg != "--format")
+            .nth(1)
+            .expect("a --format");
+
+        let printed = render_inspect(
+            format,
+            &[
+                ("com.docker.compose.project", "proj"),
+                (
+                    "com.docker.compose.project.config_files",
+                    "/a/compose.yml,/b/override.yml",
+                ),
+                ("com.docker.compose.project.working_dir", "/a"),
+            ],
+            &["v1", "v2"],
+        );
+        let docker = FakeRunner::new();
+        docker.script(["docker", "inspect"], Response::stdout(printed));
+
+        assert_eq!(
+            container_mounts(&docker, &ids).expect("an answer"),
+            [ContainerMounts {
+                project: Some("proj".to_owned()),
+                compose: ComposeFiles {
+                    working_dir: Some("/a".into()),
+                    files: vec!["/a/compose.yml".into(), "/b/override.yml".into()],
+                },
+                volumes: vec!["v1".to_owned(), "v2".to_owned()],
+            }]
+        );
+    }
 
     #[test]
     fn a_compose_projects_containers_are_asked_for_by_label() {

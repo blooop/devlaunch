@@ -19,7 +19,7 @@ one argument instead of a clone, a config file and a build command.
 [![GitHub pull-requests merged](https://badgen.net/github/merged-prs/blooop/devlaunch)](https://github.com/blooop/devlaunch/pulls?q=is%3Amerged)
 [![GitHub release](https://img.shields.io/github/release/blooop/devlaunch.svg)](https://GitHub.com/blooop/devlaunch/releases/)
 [![PyPI](https://img.shields.io/pypi/v/devlaunch)](https://pypi.org/project/devlaunch/)
-[![Conda](https://img.shields.io/badge/conda-v0.63.1-brightgreen?logo=anaconda)](https://prefix.dev/channels/blooop/packages/devlaunch)
+[![Conda](https://img.shields.io/badge/conda-v0.66.0-brightgreen?logo=anaconda)](https://prefix.dev/channels/blooop/packages/devlaunch)
 [![License](https://img.shields.io/github/license/blooop/devlaunch)](https://opensource.org/license/mit/)
 [![Platform](https://img.shields.io/badge/platform-linux--64-blue)](https://github.com/blooop/devlaunch/releases)
 [![Pixi Badge](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/prefix-dev/pixi/main/assets/badge/v0.json)](https://pixi.sh)
@@ -27,7 +27,7 @@ one argument instead of a clone, a config file and a build command.
 ## Contents
 
 [Quickstart](#quickstart) · [Install](#install) · [Usage](#usage) · [Commands](#commands) ·
-[dla](#dla-an-agent-instead-of-a-shell) · [What every workspace gets](#what-every-workspace-gets) ·
+[dla](#dla-an-agent-instead-of-a-shell) · [herdr](#herdr) · [What every workspace gets](#what-every-workspace-gets) ·
 [Cleaning up](#cleaning-up) · [Environment variables](#environment-variables) ·
 [Docs](#docs) · [Development](#development)
 
@@ -332,6 +332,7 @@ instead. [docs/cli.md](docs/cli.md) has the full `--rm` contract, including whic
 | `--herdr-workspace ID` | Target a workspace when using `--herdr-env` |
 | `dl --refresh` | Rebuild the completion cache now |
 | `dl --claude-profiles` | List the Claude logins `--claude-profile` can name, and the account each is signed in as |
+| `dl --claude-profiles --json` | The same, machine-readable, for a caller (such as corral) asking this host what it actually has rather than trusting its own copy of the list |
 | `dl --version` | Print the version |
 | `dl --herdr-shell` | The shell a new [herdr](https://herdr.dev) pane opens: inside the workspace its tab holds, or on this host |
 | `dl --help`, `-h` | Print help |
@@ -350,7 +351,7 @@ clone, and [docs/cleanup.md](docs/cleanup.md) says what it carries one past and 
 
 ```bash
 $ dl --version
-dl 0.63.1
+dl 0.66.0
 ```
 
 `--devcontainer <variant|path>` picks a non-default `devcontainer.json`. A bare name means
@@ -370,7 +371,14 @@ holding the `.credentials.json` that a `claude` login writes. Each is a `CLAUDE_
 own, which is what makes the logins independent. `dl` reads that layout rather than inventing one,
 so profiles you already have work with no re-login, and it never writes there: creating and
 deleting them stays with whatever made the directory. By hand it is
-`CLAUDE_CONFIG_DIR=~/.claude-profiles/work claude`, then log in.
+`CLAUDE_CONFIG_DIR=~/.claude-profiles/work claude`, then log in. `dl --claude-profiles --json`
+answers the same question machine-readably, so a tool that names a profile can check this host
+actually has it before asking for it. Each authed row also carries `usageSnapshot`: the exact
+bytes of a `usage-snapshot.json` sitting beside the credential, or `null` when there is none, so a
+gateway can read a profile's usage over the same round trip instead of a second one. The key is
+always present, even when its value is `null`, because a missing key and a `null` value mean
+different things: missing says this `dl` predates the field, `null` says it looked and found
+nothing.
 
 `--claude-profile default` means the login you would get anyway, so a recalled line has a way to
 say "not the profile I used last time".
@@ -468,6 +476,23 @@ herdr how to reopen the session, and a herdr restart or a reboot brings the pane
 its own conversation. See
 [docs/workspace-tools.md](docs/workspace-tools.md#coming-back-after-herdr-restarts).
 
+## herdr
+
+In a [herdr](https://herdr.dev) pane, `dl` and `dla` name the tab after the workspace, tell
+herdr which agent runs, and let a herdr restart bring a `dla` session back. Install the pane
+shell once with `dl --herdr-setup`, so a split in a devlaunch tab opens in its container. When
+you are finished, `dl rmt` in the tab deletes its workspace (see the `rmt` paragraph under
+[Workspace commands](#workspace-commands)).
+
+```bash
+dla blooop/devlaunch@fix/42   # the tab becomes devlaunch@fix/42
+# ... the agent finishes, you exit it ...
+dl rmt                        # deletes that workspace, hangs up the shell
+```
+
+[docs/herdr.md](docs/herdr.md) lists every herdr feature, what each one needs, and links to the
+detail.
+
 ## What every workspace gets
 
 `dl` launches arbitrary repos, so none of this can depend on the image, and no repo has to add
@@ -549,14 +574,16 @@ Images are yours: `docker system df` is what shows those.
 | `NVIM_SPLIT=1` | In Herdr, open `$VISUAL`, then `$EDITOR`, or `nvim` in a vertical split beside an agent launched with `dla` or `dl`. Off by default. The agent pane keeps focus. Requires the pane shell installed by `dl --herdr-setup`. See [docs/workspace-tools.md](docs/workspace-tools.md) |
 | `HERDR_AGENT=<agent>` | Written, not read: a `dla` launch that starts an agent, or a `dl <ws> -- <agent>` whose command is one, names it here so a session manager can see it. See [docs/workspace-tools.md](docs/workspace-tools.md) |
 | `DEVLAUNCH_TIMING=1\|json` | Write a timing summary to stderr. See [docs/performance.md](docs/performance.md) |
+| `DEVLAUNCH_EVENTS=0` | Do not append to the event log, `$XDG_STATE_HOME/devlaunch/events.jsonl` (`~/.local/state` without it). On by default: one JSON line per launch, stop, kill, remove and prune. See [docs/performance.md](docs/performance.md#the-event-log) |
 | `DEVPOD_SSH_CONFIG=<path>` | devpod's own, honoured rather than set: it is where `devpod up` publishes host aliases, so it is where `dl` looks for them. See [docs/cli.md](docs/cli.md) |
 | `CLAUDE_CONFIG_DIR=<path>` | Claude Code's own, honoured rather than set: it is where the host keeps its Claude configuration, so it is where `dl` reads the login to forward. It replaces `~/.claude` rather than being tried before it, exactly as Claude Code treats it. See [docs/workspace-tools.md](docs/workspace-tools.md) |
 | `DEVLAUNCH_CLAUDE_PROFILES_DIR=<path>` | Where `--claude-profile` looks, and it wins over the row below. For scoping a scratch run away from real credentials |
 | `CLAUDE_PROFILES_DIR=<path>` | Honoured rather than set: the profile directory `claude-as` manages. Defaults to `~/.claude-profiles`. Nothing `dl` deletes reaches it |
 
 Every switch here reads the same values: anything but empty, `0`, `false` or `no` counts as
-set. On a "no" variable that means turn it off; on an opt-in one it means turn it on. Eight
-rows are not switches and do not follow it: `DEVLAUNCH_AID_AGENT`, `DEVPOD_SSH_CONFIG`,
+set. On a "no" variable that means turn it off; on an opt-in one it means turn it on. Nine
+rows are not switches and do not follow it: `DEVLAUNCH_EVENTS` is on unless it is `0`,
+`false`, `no` or `off`, so an empty value keeps the log on, `DEVLAUNCH_AID_AGENT`, `DEVPOD_SSH_CONFIG`,
 `CLAUDE_CONFIG_DIR`, `DEVLAUNCH_CLAUDE_PROFILES_DIR` and `CLAUDE_PROFILES_DIR` take a value, `DEVLAUNCH_TIMING` counts only empty and `0` as off, so `false` and `no`
 turn it on, `DEVLAUNCH_AID_REMOTE_CONTROL` takes `1`/`true`/`on`/`yes` or
 `0`/`false`/`off`/`no` and refuses anything else rather than guessing, and `HERDR_AGENT` is
@@ -574,10 +601,12 @@ re-decides a mount.
 |---|---|
 | [docs/cli.md](docs/cli.md) | The selector, which commands get a terminal, the `--rm` contract, `dla`'s Remote Control default, retired spellings, devpod exit codes |
 | [docs/workspaces.md](docs/workspaces.md) | How workspace ids are derived, and how fresh a launch is |
+| [docs/herdr.md](docs/herdr.md) | What `dl` and `dla` do in a herdr pane: the tab name, the pane shell, restores, `dl rmt` |
 | [docs/workspace-tools.md](docs/workspace-tools.md) | GitHub auth, `gh` and `claude`, zellij, terminal titles, the pixi cache |
 | [docs/cleanup.md](docs/cleanup.md) | `--prune`, `--purge`, `--reconcile`, and what a workspace costs on disk |
 | [docs/performance.md](docs/performance.md) | Where a launch's seconds go, and the trend on `main` |
 | [docs/devcontainer-projects.md](docs/devcontainer-projects.md) | Projects with demanding devcontainers |
+| [docs/dl-ready-repos.md](docs/dl-ready-repos.md) | Converting a repository so `dl` opens it fast and clean: the target devcontainer shape, tips, known blockers |
 | [docs/agents-using-dl.md](docs/agents-using-dl.md) | Running `dl` from a script or an agent: the subprocess contract, `--ls --json`, and what one branch per agent buys |
 | [docs/development.md](docs/development.md) | Building, testing, CI guards, the prebuilt image |
 

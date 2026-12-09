@@ -272,8 +272,8 @@ one of devpod's ssh-config context options names a different one. Set
 ### Getting the terminal back when a session dies badly
 
 A terminal is not only a stream. A full screen program switches modes on in the
-emulator for its own use, the kitty keyboard protocol, bracketed paste, mouse
-reporting, the alternate screen, and is expected to switch them off again on the
+emulator for its own use, the kitty keyboard protocol, xterm `modifyOtherKeys`,
+focus reports, bracketed paste, mouse reporting, the alternate screen, and is expected to switch them off again on the
 way out. One that is killed never gets the chance, and those modes live in your
 terminal rather than in the connection, so nothing between the program and the
 glass undoes them.
@@ -285,22 +285,28 @@ broken: ssh restores the tty settings on its way out, so the shell still echoes
 and still edits lines, and yet Ctrl-C does nothing and ordinary keys print things
 like `9;133u` at the prompt. Those are kitty keyboard protocol key reports, still
 switched on. Ctrl-C is one of them, arriving as an escape sequence instead of as
-the byte that raises SIGINT.
+the byte that raises SIGINT. Claude Code also switches on xterm `modifyOtherKeys`
+and focus reports. With those left on, Ctrl-C at the prompt types `;5;99~` into
+the line instead of cancelling it, so the next Enter runs that line, and each
+focus change prints `^[[I` or `^[[O`.
 
 `dl` is the last process holding that terminal, so `dl` repairs it. Every session
 ends with a short restore written to the terminal, over either transport, and the
 interrupt handler writes the same thing before it exits. It goes out after a
 clean session too, because ssh's exit status does not say whether the far end
 cleaned up after itself. That costs nothing: every sequence in it is chosen for
-doing nothing when the mode it names is already off. The one obvious candidate
+doing nothing when the mode it names is already off. `ESC [ > 4 m` is a reset,
+not an off: it puts `modifyOtherKeys` back to your terminal's configured value.
+The one obvious candidate
 that is not, `ESC [ ? 1049 l`, is left out on purpose, because it restores the
 cursor as well as the screen and would scramble the display on every ordinary
 exit.
 
 Nothing is written when `dl`'s own output is not a terminal, so `dl <ws> -- ls >
 files.txt` keeps its output free of escape sequences. If you are ever left with a
-wrecked terminal some other way, `printf '\033[<u'` undoes this particular one
-and `reset` undoes everything.
+wrecked terminal some other way, `printf '\033[<u'` undoes the kitty keyboard
+protocol, `printf '\033[>4m\033[?1004l'` undoes `modifyOtherKeys` and focus
+reports, and `reset` undoes everything.
 
 ### `--rm`: the throwaway workspace
 
@@ -1252,6 +1258,35 @@ Shell completion is the deliberate exception. `dl --install`, `dl --refresh` and
 `dl --completion-data` log the failure and carry on with the repos and branches
 they can still discover on local disk, so an unreachable devpod costs you
 workspace-name completion and nothing more.
+
+### A devpod record that devpod cannot load
+
+devpod keeps one `workspace.json` per workspace under
+`~/.devpod/contexts/<context>/workspaces/<id>/`. When that file is empty or is not
+JSON, which is what a devpod write cut short by a full disk leaves, or is JSON but not
+an object (`null` aside, which devpod reads as an empty record), devpod skips the
+workspace and logs `could not load workspace: workspace=<id>, error=...` every time
+it loads its workspaces. Every `up`, `ssh` and `list` does that, so the line used to
+come back several times on every `dl` call.
+
+`dl` now finds such a record itself. On `--ls`, the picker, every workspace verb and
+`rmt`, it prints one line on stderr that names the workspace, says what is wrong with
+the record, and gives the command that clears it:
+
+```
+dl: devpod's record of workspace devlaunch-resume-6omv is empty, so devpod cannot load it and warns about it on every call. 'devpod delete' cannot remove it; clear it with: rm -r /home/you/.devpod/contexts/default/workspaces/devlaunch-resume-6omv
+```
+
+It then drops devpod's own line about that workspace from the `up`, the `delete`
+and the session it forwards. The way out is `rm -r`, because devpod cannot clear
+the record: devpod 0.26.1 answers `devpod delete --force <id>` with `workspace
+<id> not found` and leaves the file in place. `dl <id> kill` ends in that same
+delete, so it cannot clear the record either. `dl --ls` still leaves the workspace
+out of its table and its JSON, as devpod does: the stderr line is where you see it.
+
+devpod's line can still come through on two calls that `dl` hands your terminal
+directly rather than reading: the tool install a container with no tools gets on its
+first launch, and `stop`.
 
 ### An `up` that dies with `inject agent … exit status 126`
 
