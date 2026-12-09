@@ -48,6 +48,14 @@ const VERBS: [(&str, VerbWord); 10] = [
     ("dotfiles", VerbWord::Dotfiles),
 ];
 
+/// The word that removes the workspace this herdr tab is named after.
+///
+/// Reserved like a verb, so it can never be read as a workspace name, but not in
+/// [`VERBS`]: every verb there takes a workspace or opens the selector, and this
+/// takes neither. The tab it is typed in is the workspace, which is the point of
+/// it: the shell that asks is in the tab whose session has just closed.
+pub(crate) const REMOVE_THIS_TAB: &str = "rmt";
+
 /// Words that were verbs once and are not any more.
 ///
 /// **Recognised rather than forgotten, and that is the whole point of the table.**
@@ -205,9 +213,9 @@ pub(crate) enum RmOnExit {
 /// What becomes of the shell that asked, once the removal is over.
 ///
 /// A named pair rather than a bool, and it rides on [`Verb::Remove`] rather than
-/// beside it, because there is exactly one verb it is defined for: `rme` is `rm`
-/// and then the shell, and every other verb hands the shell back the way it found
-/// it.
+/// beside it, because it is defined for the removal alone: `rme` is `rm` and then
+/// the shell, `rmt` ends the same way, and every other verb hands the shell back
+/// the way it found it.
 ///
 /// **This is a third thing, and not a third spelling of the two above.**
 /// [`Verb::Remove`] deletes the workspace now, [`RmOnExit`] deletes it when a
@@ -219,9 +227,9 @@ pub(crate) enum RmOnExit {
 pub(crate) enum AfterRemoval {
     /// `rm`: nothing. `dl` exits and the shell it was called from carries on.
     LeaveTheShell,
-    /// `rme`: SIGHUP to the process that started `dl`, so an interactive shell
-    /// ends and the terminal it was sitting in goes with it. Only after a removal
-    /// that worked; see [`crate::hangup`], which owns both halves of that.
+    /// `rme`, and `rmt` through the dispatcher: SIGHUP to the process that
+    /// started `dl`, so an interactive shell ends and the terminal it was sitting
+    /// in goes with it. Only after a removal that worked; see [`crate::hangup`], which owns both halves of that.
     HangUpTheShell,
 }
 
@@ -341,6 +349,23 @@ impl Verb {
         }
     }
 
+    /// Whether this verb brings the workspace up and ends there, with no session
+    /// after it: its launch is ready when it has finished, not when a session
+    /// starts. Exhaustive, so a new verb has to answer.
+    pub(crate) fn ready_without_a_session(&self) -> bool {
+        match self {
+            Verb::Up | Verb::Code | Verb::Dotfiles => true,
+            Verb::Attach { .. }
+            | Verb::Run(..)
+            | Verb::Recreate
+            | Verb::Restart
+            | Verb::Reset
+            | Verb::Stop
+            | Verb::Kill
+            | Verb::Remove { .. } => false,
+        }
+    }
+
     /// What this verb asks of the calling shell once it is done.
     ///
     /// Only `rme` asks for anything, and the question is asked of the *verb* rather
@@ -420,6 +445,8 @@ pub(crate) enum Command {
     Purge {
         yes: bool,
     },
+    /// `dl --refresh-stale` — recreate each stale workspace that is safe to.
+    RefreshStale,
     /// `dl --herdr-shell`, and the `dl-herdr-shell` name that means the same.
     HerdrShell,
     HerdrShellReady {
@@ -437,6 +464,11 @@ pub(crate) enum Command {
         verb: Verb,
         devcontainer: Option<DevcontainerPath>,
         claude_profile: Option<String>,
+    },
+    /// `dl rmt [--force]`: remove the workspace this herdr tab is named after,
+    /// with the guard `rm` has. `force` is `rm --force`'s.
+    RemoveThisTab {
+        force: bool,
     },
     /// A workspace, and what to do with it.
     Workspace {
@@ -499,6 +531,9 @@ pub(crate) enum GrammarError {
     RetiredVerb(RetiredWord),
     /// A flag that was a command in an earlier build and is not one now.
     RetiredFlag(RetiredFlag),
+    /// `rmt` beside a workspace name. The tab names the workspace, so a second
+    /// name is one too many.
+    TabTakesNoWorkspace,
     /// A global command was given a workspace to act on.
     TargetNotAllowed { command: &'static str },
     /// A modifier that means nothing for the command it was given to.
@@ -644,6 +679,12 @@ pub(crate) struct Cli {
     /// Remove devlaunch's workspaces and caches.
     #[arg(long, group = "what")]
     purge: bool,
+    /// Recreate each workspace that runs an older image than its reference, when
+    /// its agents are idle and nothing builds in it, and start its agents
+    /// again. Skips the others and says why. Attaches nothing, so it can run after
+    /// a pull.
+    #[arg(long = "refresh-stale", group = "what")]
+    refresh_stale: bool,
     /// Print the version.
     #[arg(long, group = "what")]
     version: bool,
@@ -737,6 +778,8 @@ const GRAMMAR: &str = "Examples:
   dl stop blooop-devlaunch-main-1a2b Stop it by workspace id
   dl blooop/devlaunch --rm           Open it, and delete it when the shell exits
   dl --ls --json                     Every workspace, machine-readable
+  dl --refresh-stale                 Recreate the stale workspaces left idle
+  dl rmt                             Delete the workspace this herdr tab names
 
 Workspace commands (dl <workspace> <verb>, or dl <verb> <workspace>):
   up                                 Start it without attaching
@@ -823,6 +866,13 @@ line with a redirection leaves a subshell to take the signal. dl prints the pid 
 signalled rather than guessing. A nohup is refused outright, since disarming SIGHUP
 is how a run outlives its terminal in the first place.
 
+rmt is rme with the herdr tab as its workspace, and it takes no workspace name. A
+launch in a herdr pane renames the tab after the workspace, repo@branch, and the name
+stays after the session ends. dl rmt asks herdr for that name, prints the workspace it
+resolves to, and then deletes it and closes the tab as rme does, with the same guard
+and the same --force. Outside a herdr tab, or for a tab name that matches no workspace
+or two, it refuses and deletes nothing.
+
 --stop is retired, and --autorm is what --rm is now called. Both are still recognised
 and say so.";
 
@@ -870,6 +920,7 @@ enum Chosen {
     Prune,
     Reconcile,
     Purge,
+    RefreshStale,
     Version,
     Repos,
     ClaudeProfiles,
@@ -893,6 +944,7 @@ impl Cli {
             (self.prune, Chosen::Prune),
             (self.reconcile, Chosen::Reconcile),
             (self.purge, Chosen::Purge),
+            (self.refresh_stale, Chosen::RefreshStale),
             (self.version, Chosen::Version),
             (self.repos, Chosen::Repos),
             (self.claude_profiles, Chosen::ClaudeProfiles),
@@ -965,7 +1017,7 @@ enum ForcePlace {
 /// `dl <flag> ws --force rm` read the verb-slot `--force` as trailing and
 /// force-deleted `ws` where `dl ws --force rm` refuses. No spelling of `<flag>`
 /// existed, but only because five unrelated rules each happened to refuse or strip
-/// one first, and `aid` hands dl every leading `-` word it is given without knowing
+/// one first, and `dla` hands dl every leading `-` word it is given without knowing
 /// what any of them mean. A slot is a place a *word* goes, so counting words is the
 /// rule and counting tokens was a coincidence that held.
 fn force_placement(argv: &[String]) -> Option<ForcePlace> {
@@ -1067,6 +1119,7 @@ fn global_command(cli: &Cli, chosen: Chosen) -> Result<Command, GrammarError> {
         },
         Chosen::Reconcile => Command::Reconcile { yes: cli.yes },
         Chosen::Purge => Command::Purge { yes: cli.yes },
+        Chosen::RefreshStale => Command::RefreshStale,
         Chosen::Version => Command::Version,
         Chosen::Repos => Command::Repos,
         Chosen::ClaudeProfiles => Command::ClaudeProfiles {
@@ -1099,6 +1152,7 @@ fn flag_of(chosen: Chosen) -> &'static str {
         Chosen::Prune => "--prune",
         Chosen::Reconcile => "--reconcile",
         Chosen::Purge => "--purge",
+        Chosen::RefreshStale => "--refresh-stale",
         Chosen::Version => "--version",
         Chosen::Repos => "--repos",
         Chosen::ClaudeProfiles => "--claude-profiles",
@@ -1168,6 +1222,9 @@ fn workspace_command(cli: Cli, argv: &[String]) -> Result<Command, GrammarError>
                     claude_profile,
                 });
             }
+            // `dl rmt --force`: the one word that takes no workspace, so the slot
+            // after it is where its modifier goes.
+            ForcePlace::VerbSlot { target } if target == REMOVE_THIS_TAB => {}
             ForcePlace::VerbSlot { target } => {
                 // A *retired* verb in the workspace slot earns the retirement's
                 // sentence instead. `dl prune --force` was the remove verb with
@@ -1187,6 +1244,9 @@ fn workspace_command(cli: Cli, argv: &[String]) -> Result<Command, GrammarError>
             // called `--force`.
             ForcePlace::Trailing => {}
         }
+    }
+    if cli.words.iter().any(|word| word == REMOVE_THIS_TAB) {
+        return remove_this_tab(&cli, devcontainer.is_some(), claude_profile.is_some());
     }
     let rm = rm_on_exit_of(&cli);
     let run = NonEmpty::of(cli.command.iter().cloned()).map(|words| Verb::Run(words, rm));
@@ -1269,6 +1329,41 @@ fn workspace_command(cli: Cli, argv: &[String]) -> Result<Command, GrammarError>
             claude_profile,
         },
     })
+}
+
+/// `dl rmt`, and every modifier a line holding it may not carry.
+///
+/// Read before the verb table, so `rmt` beside any other word is refused rather
+/// than taken as a workspace called `rmt`.
+fn remove_this_tab(
+    cli: &Cli,
+    devcontainer: bool,
+    claude_profile: bool,
+) -> Result<Command, GrammarError> {
+    if cli.words.len() > 1 {
+        return Err(GrammarError::TabTakesNoWorkspace);
+    }
+    if !cli.command.is_empty() {
+        return Err(GrammarError::CommandNotAllowed {
+            verb: REMOVE_THIS_TAB,
+        });
+    }
+    if cli.rm {
+        return Err(GrammarError::RmNotAllowed {
+            command: REMOVE_THIS_TAB,
+        });
+    }
+    if devcontainer {
+        return Err(GrammarError::DevcontainerNotAllowed {
+            command: REMOVE_THIS_TAB,
+        });
+    }
+    if claude_profile {
+        return Err(GrammarError::ClaudeProfileNotAllowed {
+            command: REMOVE_THIS_TAB,
+        });
+    }
+    Ok(Command::RemoveThisTab { force: cli.force })
 }
 
 /// Whether this line asked for the workspace to go when the session does.
@@ -1500,6 +1595,50 @@ mod tests {
         assert_eq!(
             parse(&["ws", "rm", "--force"]),
             Ok(workspace("ws", remove(true)))
+        );
+    }
+
+    // ============================================================ rmt: rm, this tab
+
+    #[test]
+    fn rmt_takes_the_tab_as_its_workspace_and_force_after_it() {
+        assert_eq!(parse(&["rmt"]), Ok(Command::RemoveThisTab { force: false }));
+        assert_eq!(
+            parse(&["rmt", "--force"]),
+            Ok(Command::RemoveThisTab { force: true })
+        );
+    }
+
+    #[test]
+    fn rmt_beside_a_workspace_is_refused_rather_than_read_as_one() {
+        // `rmt` is reserved in both positions, so neither word becomes a workspace
+        // called `rmt`, and a second name is one too many.
+        for line in [&["rmt", "ws"], &["ws", "rmt"], &["rmt", "rm"]] {
+            assert_eq!(
+                parse(line),
+                Err(GrammarError::TabTakesNoWorkspace),
+                "{line:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn rmt_refuses_the_modifiers_that_mean_nothing_for_it() {
+        assert_eq!(
+            parse(&["rmt", "--rm"]),
+            Err(GrammarError::RmNotAllowed { command: "rmt" })
+        );
+        assert_eq!(
+            parse(&["rmt", "--", "make"]),
+            Err(GrammarError::CommandNotAllowed { verb: "rmt" })
+        );
+        assert_eq!(
+            parse(&["rmt", "--devcontainer", "robot"]),
+            Err(GrammarError::DevcontainerNotAllowed { command: "rmt" })
+        );
+        assert_eq!(
+            parse(&["rmt", "--claude-profile", "p"]),
+            Err(GrammarError::ClaudeProfileNotAllowed { command: "rmt" })
         );
     }
 
@@ -1863,6 +2002,35 @@ mod tests {
             parse(&["--reconcile", "--yes"]),
             Ok(Command::Reconcile { yes: true })
         );
+    }
+
+    /// devlaunch#673. Unattended, so there is no question for `-y` to answer, and
+    /// it acts on every stale workspace, so there is no workspace to name.
+    #[test]
+    fn refresh_stale_is_a_global_command_with_no_modifiers() {
+        assert_eq!(parse(&["--refresh-stale"]), Ok(Command::RefreshStale));
+        assert_eq!(
+            parse(&["--refresh-stale", "ws"]),
+            Err(GrammarError::TargetNotAllowed {
+                command: "--refresh-stale"
+            })
+        );
+        assert_eq!(
+            parse(&["--refresh-stale", "-y"]),
+            Err(GrammarError::ModifierNotAllowed {
+                modifier: "--yes",
+                command: "--refresh-stale"
+            })
+        );
+        assert_eq!(
+            parse(&["--refresh-stale", "--force"]),
+            Err(GrammarError::ModifierNotAllowed {
+                modifier: "--force",
+                command: "--refresh-stale"
+            })
+        );
+        // Its own flag, not `--refresh` with a word after it.
+        assert_eq!(parse(&["--refresh"]), Ok(Command::Refresh));
     }
 
     #[test]
@@ -2235,7 +2403,7 @@ mod tests {
     #[test]
     fn a_word_the_grammar_cannot_read_is_still_refused_beside_the_flag() {
         // The line row 30 taught `--rm` to rescue, and row 32 hands back: an
-        // `aid`-style line recalled with the flag typed at the end. `--rm` no
+        // `dla`-style line recalled with the flag typed at the end. `--rm` no
         // longer overrides anything, so the two words that are not a verb are
         // what they were before — a refusal that names the word and how to run it.
         assert_eq!(
@@ -2420,7 +2588,7 @@ mod tests {
     /// point rather than a weakness in the test: it was true only because
     /// `--json`/`--size` need `--ls`, `--yes` and the retired spellings and the
     /// `--rm` pair are each refused above, and `--devcontainer` is skipped by hand.
-    /// Five unrelated rules are not an invariant, and `aid` hands dl every leading
+    /// Five unrelated rules are not an invariant, and `dla` hands dl every leading
     /// `-` word it is given.
     #[test]
     fn a_flag_before_the_words_does_not_move_the_slots() {
@@ -2434,18 +2602,18 @@ mod tests {
         );
     }
 
-    /// `aid` emits the pair *leading*, which is the one spelling no dl test wrote
-    /// out and the one aid actually produces.
+    /// `dla` emits the pair *leading*, which is the one spelling no dl test wrote
+    /// out and the one dla actually produces.
     ///
-    /// aid pushes every leading `-` word into the options it puts ahead of the spec,
-    /// without knowing what any of them mean, so `aid --rm --force <ws> <prompt>`
-    /// reaches dl as `--rm --force <ws> -- <agent command>`. Nothing on aid's side
+    /// dla pushes every leading `-` word into the options it puts ahead of the spec,
+    /// without knowing what any of them mean, so `dla --rm --force <ws> <prompt>`
+    /// reaches dl as `--rm --force <ws> -- <agent command>`. Nothing on dla's side
     /// decides that is safe: what makes it safe is that the pair is answered here
-    /// before the placement of `--force` is read at all. `rust/aid`'s
+    /// before the placement of `--force` is read at all. `rust/dla`'s
     /// `a_leading_pair_reaches_dl_as_the_pair_it_is` pins the other half, that this
-    /// really is the line aid emits.
+    /// really is the line dla emits.
     #[test]
-    fn the_pair_aid_emits_is_refused_ahead_of_where_force_sits() {
+    fn the_pair_dla_emits_is_refused_ahead_of_where_force_sits() {
         assert_eq!(
             parse(&["--rm", "--force", "ws", "--", "claude -p 'fix it'"]),
             Err(GrammarError::RmForced)
@@ -2582,7 +2750,7 @@ mod tests {
             );
             // The pair, over the same space: refused by name from every ordering,
             // ahead of the verb and ahead of the placement reading. This is where
-            // `aid --rm --force <ws> <prompt>` lands, which aid emits as a *leading*
+            // `dla --rm --force <ws> <prompt>` lands, which dla emits as a *leading*
             // pair (`a_leading_pair_reaches_dl_as_the_pair_it_is` is its half).
             if line.contains(&"--rm") && line.contains(&"--force") {
                 assert_eq!(

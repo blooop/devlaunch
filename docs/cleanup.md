@@ -24,8 +24,8 @@ workspaces](#cleaning-up-workspaces)), and **the named Docker volumes that
 workspace's devcontainer created**. Every path that removes a workspace does all three:
 `dl <ws> rm`, `dl <ws> rme`, `dl <ws> --rm`, and `--purge`.
 
-Two volumes per workspace, both named from what devpod recorded substituting into
-the devcontainer:
+Two of them are named from what devpod recorded substituting into the
+devcontainer:
 
 | volume | declared by |
 | --- | --- |
@@ -41,11 +41,11 @@ removes the container and never a volume, and Docker never garbage-collects a
 Three things about how the removal behaves, all of them so that a delete cannot
 be made worse by it:
 
-- **The names are read from devpod's own record, never guessed from a pattern.**
-  devpod writes down what it substituted, and that is the only thing consulted. A
-  workspace devpod never finished creating has no such record, so nothing is named
-  and no `docker` command runs at all, rather than one carrying a made-up name,
-  which would be somebody else's disk.
+- **These two names are read from devpod's own record, never guessed.** devpod
+  writes down what it substituted, and that is the only thing consulted. A
+  workspace devpod never finished creating has no such record, so neither is
+  named, rather than a made-up name, which would be somebody else's disk. Every
+  other volume is one a workspace container mounts, [below](#every-other-volume-only-the-workspace-used).
 - **It is best-effort, and cannot fail a delete.** The workspace is gone either
   way; reporting failure would send you looking for a workspace that is not there.
   A volume Docker will not release, one another container still holds, say, is a
@@ -54,6 +54,57 @@ be made worse by it:
 - **Images are still yours.** See [the disk neither command
   frees](#the-disk-neither-command-frees). That boundary is about images now, and
   deliberately stays there.
+
+#### Every other volume only the workspace used
+
+The two templates above are not the whole list. A repository can declare any named
+volume: a compose named volume over a build cache, or a pixi volume it spells its own
+way. So `rm`, `rme`, `kill` and `--rm` also read, before `devpod delete`, the named
+volumes that every container of the workspace mounts: the dev container (by devpod's
+`dev.containers.id` label) and its compose sidecars (by the compose project devpod names
+after the same uid). After the delete, each such volume is removed when both of these
+hold:
+
+- **No container that is left uses it.** dl asks Docker after the workspace's own
+  containers are gone, so a volume another workspace still mounts stays.
+- **It is the workspace's own.** Compose made it for the workspace's project under
+  compose's default name, `<project>_<volume>`, or its name holds one of devpod's uids
+  for the workspace as a whole part, as `dind-var-lib-docker-<uid>` does. A name that
+  holds the workspace id as a whole part, as `<id>-pixi` does, counts only when a
+  container of devpod's current uid mounts it and dl read devpod's create result for
+  that uid: only that result says which names the config spells literally.
+
+A compose volume is also found by its label, not only by what mounts it. A volume compose
+made for one of the workspace's projects under the default name `<project>_<volume>` is
+the workspace's own even when no container is left to mount it, as when `dl --ls` shows
+the workspace `NotFound`. The workspace's projects are devpod's current uid for it, every
+older uid dl kept from an earlier `up` (devpod makes a record again under a new uid, and
+the old project's volumes keep the old one), and the project of each leftover container
+the delete removes that devpod made for this workspace. dl keeps the older uids by
+workspace id alone, so when two devpod contexts hold the same id, dl reads none of them:
+an older uid may be the other context's workspace. A leftover project somebody
+started by hand in the clone is named after its folder, and `<folder>_<volume>` is shared
+by every folder of that name, so its volumes stay. A volume of the workspace's own that stays because another container
+still uses it is named on stderr, with the command that finds that container.
+
+Two kinds of volume are shared on purpose and always stay: a name the devcontainer config
+spells literally, with no `${...}` in it (`team-tracker-pixi`), and a volume compose made
+under an explicit `name:`, which compose labels with a name other than `<project>_<volume>`.
+A volume the compose files mark `external: true` (or `external: { name: ... }`) stays as
+well. Compose did not make it, so it has no compose label, and dl reads the compose files
+instead: the ones each container names in its `com.docker.compose.project.config_files`
+label, and the files those name in `include:`, resolved the way compose resolves them.
+`extends:` brings in one service and no top-level volume, so dl does not follow it. If dl
+cannot read or parse one of those files, or a file names an external volume or an
+included path with a `$VAR` or `${...}` variable, the delete removes none of these volumes
+and says why on stderr.
+Keeping a volume can be undone; deleting a shared one cannot. A volume created before
+compose ran, and not marked external, has no compose label: it stays only when its name
+holds neither the workspace id nor devpod's uid. Each volume removed is named on stderr. A volume Docker will not
+remove is a line, never a failed delete. A delete that the guard refuses, that devpod
+refuses, or a `kill` whose `devpod delete` times out, removes no volume, except the
+compose volumes of leftover containers the delete itself removed. `stop`, `up`, `recreate` and `--refresh-stale` never
+run this, so the caches a recreate keeps stay.
 
 ### The volumes of a workspace devpod has already forgotten
 
@@ -96,6 +147,47 @@ none, which is what makes the scratch convention safe here by construction. And 
 records died before any of this existed, no route reaches them that is not the
 pattern above, and they stay. See [the disk neither command
 frees](#the-disk-neither-command-frees).
+
+### Containers a forgotten workspace left running
+
+`devpod delete` finds a workspace's container by one label,
+`dev.containers.id=<uid>`, and runs `compose down` only when it finds it. Two
+ordinary events leave a compose project running after devpod has dropped its
+record:
+
+- A forced delete (`devpod delete --force`, which `dl <ws> kill` runs) whose
+  `compose down` failed. A compose file that no longer interpolates is enough, for
+  example a required variable from a `.env` that the `initializeCommand` wrote and
+  that is gone from the clone. devpod logs the error and drops the record anyway.
+- A record made again under a new uid. A `devpod up` over the leftovers makes a
+  new record, then fails because a compose file that pins `container_name:` cannot
+  make a second container with that name. The next `devpod delete` looks for the
+  new uid, finds no container, and reports success. The leftovers stay up.
+
+So `dl <ws> rm` (and `kill`), once devpod holds no record of the workspace in any
+context, removes every container whose compose labels
+(`com.docker.compose.project.working_dir`, `com.docker.compose.project.config_files`)
+name a path inside devpod's own directory for that workspace id
+(`<devpod home>/agent/contexts/<context>/workspaces/<id>`, where devpod writes its
+compose override) or inside the clone dl made for it. A launch does the same
+before its `devpod up` for a workspace devpod has no record of, so the new compose
+project does not trip over the old names. Each removal is named on stderr:
+
+```
+Removed containers <id> left behind: <name>, <name>
+```
+
+A workspace devpod still holds is left alone (a record dl cannot read counts as
+held), and so is a container that names
+only a local folder opened with `dl ./folder`: that folder is yours, and a compose
+project you started in it by hand is not a leftover. Names are never matched.
+
+When any doubt remains, the container stays. A container is left when one of
+its labels names devpod's directory for a *different* workspace id, or a path
+inside a folder that devpod holds as another workspace's source and that sits
+in the clone (a local folder opened with `dl ./folder` can sit inside a clone).
+When devpod's records cannot be read, a container that names only the clone
+stays too.
 
 ### What a delete says while it does it
 
@@ -1029,6 +1121,24 @@ answers it is:
 | `{"nothingToLose": true}` | Everything in the clone exists on a remote too. Deleting it costs nothing. |
 | `{"wouldLose": "<what>"}` | Uncommitted changes (untracked files included), commits no remote has, or both. |
 | `{"couldNotTell": "<why>"}` | `git` could not read the clone as a repository: a half-removed `.git`, an interrupted delete. The files are still there and nothing has established that they exist anywhere else. |
+
+Two kinds of untracked file do not count, because devpod writes them and nobody else
+does ([#707](https://github.com/blooop/devlaunch/issues/707)):
+
+- the `.devcontainer.json` devpod saves for its fallback image in a repository with no
+  devcontainer config, while it holds only `{"image": "..."}`;
+- the build files devpod writes for a config with features into `.devpod-internal/` in
+  the build context: `.devcontainer/` by default, the clone root for
+  `"context": ".."`, the config's own folder for a config in a subfolder. devpod removes
+  the folder when the build ends, so it stays only after an interrupted build. An
+  untracked `.devcontainer/` or `.devcontainer/<name>/` that git reports whole does not
+  count either when all it holds is that `.devpod-internal/`.
+
+The `.devpod-internal` rule is narrow on purpose. It covers only a folder (not a file)
+at the clone root, in `.devcontainer/`, or in `.devcontainer/<name>/`, which are the
+places devpod writes it. A `.devpod-internal` anywhere else is your work, and `rm`
+refuses. A rule that is too narrow makes `rm` refuse and `--force` gets past it; a rule
+that is too wide deletes your files.
 
 The commits half of that answer is asked of **every ref in the clone**, not of the
 branch it happens to have checked out. Commit on `wip`, switch back to `main`, and

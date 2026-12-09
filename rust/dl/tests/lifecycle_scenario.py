@@ -16,11 +16,13 @@ fixture:
                                                   [--orphan] [--unplaceable]
                                                   [--unwritable] [--no-cache]
                                                   [--no-workspaces]
-                                                  [--devcontainer-volumes]
+                                                  [--devcontainer-volumes] [--fork]
 
 The base world, under the root it is given:
 
-- `bin/devpod` — the fake devpod, a two-line shell wrapper around the shim.
+- `bin/devpod` — the fake devpod, a short shell wrapper around the shim. A call
+  from the `--update-cache` child goes to `shim-log-refresh.jsonl` instead of
+  `DEVPOD_SHIM_LOG`, so the main log is only what the command asked devpod.
 - `bin/docker` — a fake docker that logs its argv to `docker-log` and exits 0.
   In every world, not just the one that asserts about it: `bin` is first on the
   test's PATH, and without it a delete would reach the real docker on whatever
@@ -94,6 +96,11 @@ UNWRITABLE_LEAF = "devlaunch-gone-locked"
 # --unpushed: a recorded clone holding a commit no remote has.
 UNPUSHED_LEAF = "devlaunch-unpushed-committed"
 UNPUSHED_WS = "devlaunch-unpushed-committed"
+
+# --fork: a second owner's `devlaunch@main`, so one tab label names two workspaces
+# devpod lists.
+FORK_LEAF = "devlaunch-main-someone"
+FORK_WS = "devlaunch-main-someone"
 
 # --tagged-release: a recorded clone that is clean and fully pushed, holding a tag
 # the remote carries on a branch the remote no longer has. Nothing in it is
@@ -185,6 +192,22 @@ def _clone(root, origin, path, branch, dirty=False):
     return path
 
 
+# The detached `dl --update-cache` child that a stop or a delete starts asks devpod
+# for `list` too, after the command that started it may already have exited. Its
+# calls go to a log of their own, `shim-log-refresh.jsonl`, so `shim-log.jsonl`
+# holds what the command itself asked devpod and nothing that races it. The
+# wrapper's parent is whichever process ran `devpod`, and its argv is NUL-separated
+# in `/proc/<pid>/cmdline`. A run with no `DEVPOD_SHIM_LOG` logs nothing, and the
+# wrapper leaves it that way rather than log to `-refresh.jsonl` in the cwd.
+REFRESH_CHILD_LOG = (
+    'if [ -n "$DEVPOD_SHIM_LOG" ] '
+    "&& grep -qxz -- --update-cache /proc/$PPID/cmdline 2>/dev/null; then\n"
+    '  DEVPOD_SHIM_LOG="${DEVPOD_SHIM_LOG%.jsonl}-refresh.jsonl"\n'
+    "  export DEVPOD_SHIM_LOG\n"
+    "fi\n"
+)
+
+
 def build(root: pathlib.Path, shim: pathlib.Path, wanted: set) -> None:
     cache = root / "cache" / "devlaunch"
     repos = cache / "repos"
@@ -192,17 +215,36 @@ def build(root: pathlib.Path, shim: pathlib.Path, wanted: set) -> None:
         path.mkdir(parents=True, exist_ok=True)
 
     devpod = root / "bin" / "devpod"
-    devpod.write_text(f'#!/bin/sh\nexec "{sys.executable}" "{shim}" "$@"\n', encoding="utf-8")
+    if "record-dropping-delete" in wanted:
+        # A delete that also drops devpod's own record of the workspace, the way
+        # real devpod's does, so that what a test sees afterwards is a devpod
+        # holding no record for the id. The shim keeps its state in its own file
+        # and never touches `contexts/`.
+        devpod.write_text(
+            f'#!/bin/sh\n{REFRESH_CHILD_LOG}"{sys.executable}" "{shim}" "$@"\nstatus=$?\n'
+            'if [ "$1" = delete ] && [ "$status" = 0 ]; then\n'
+            '  rm -rf "$DEVPOD_HOME/contexts/default/workspaces/$2"\n'
+            "fi\n"
+            'exit "$status"\n',
+            encoding="utf-8",
+        )
+    else:
+        devpod.write_text(
+            f'#!/bin/sh\n{REFRESH_CHILD_LOG}exec "{sys.executable}" "{shim}" "$@"\n',
+            encoding="utf-8",
+        )
     devpod.chmod(0o755)
 
     # A fake docker, in *every* world and not only the one that asserts about it:
     # `bin` comes first on the test's PATH, so without this a delete would reach
     # whatever docker the machine running the suite has and remove volumes on it.
     # It logs one line per call and exits 0, which is what a removal that worked
-    # looks like.
+    # looks like. A `ps` prints `docker-ps` when a test has written one, which is
+    # how a test puts leftover containers on the machine; otherwise nothing.
     docker = root / "bin" / "docker"
     docker.write_text(
-        f'#!/bin/sh\necho "$@" >> "{root / "docker-log"}"\n',
+        f'#!/bin/sh\necho "$@" >> "{root / "docker-log"}"\n'
+        f'if [ "$1" = ps ] && [ -f "{root / "docker-ps"}" ]; then cat "{root / "docker-ps"}"; fi\n',
         encoding="utf-8",
     )
     docker.chmod(0o755)
@@ -321,6 +363,11 @@ def build(root: pathlib.Path, shim: pathlib.Path, wanted: set) -> None:
         workspaces[UNPUSHED_WS] = _workspace(
             UNPUSHED_WS, {"localFolder": str(held)}, OLDER, "Stopped"
         )
+
+    if "fork" in wanted:
+        fork = _clone(root, origin, repos / "someone" / "devlaunch" / FORK_LEAF, "main")
+        worktrees["someone/devlaunch/main"] = _record("someone", "devlaunch", "main", fork, FORK_WS)
+        workspaces[FORK_WS] = _workspace(FORK_WS, {"localFolder": str(fork)}, OLDER, "Stopped")
 
     if "tagged-release" in wanted:
         # devlaunch#485. The clone tags a release, pushes branch and tag, and then
@@ -566,9 +613,9 @@ if __name__ == "__main__":
             "[--stale-record] [--orphan] [--unplaceable] [--unwritable] "
             "[--no-cache] [--no-workspaces] [--not-a-clone] [--unpushed] "
             "[--stranded-clone] "
-            "[--tagged-release] "
+            "[--tagged-release] [--fork] "
             "[--sealed-cache] [--symlinked-cache] [--v1-cache] "
-            "[--devcontainer-volumes]"
+            "[--devcontainer-volumes] [--record-dropping-delete]"
         )
     flags = {argument.lstrip("-") for argument in sys.argv[3:]}
     unknown = flags - {
@@ -583,11 +630,13 @@ if __name__ == "__main__":
         "stranded-clone",
         "unpushed",
         "tagged-release",
+        "fork",
         "local-tag",
         "sealed-cache",
         "symlinked-cache",
         "v1-cache",
         "devcontainer-volumes",
+        "record-dropping-delete",
     }
     if unknown:
         raise SystemExit(f"lifecycle_scenario.py: unknown fixture(s): {sorted(unknown)}")
