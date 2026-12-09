@@ -34,6 +34,28 @@ pub fn devlaunch_core::flows::lifecycle::Insistence::fmt(&self, &mut core::fmt::
 impl core::marker::Copy for devlaunch_core::flows::lifecycle::Insistence
 impl core::marker::StructuralPartialEq for devlaunch_core::flows::lifecycle::Insistence
 pub enum devlaunch_core::api::LaunchNotice
+pub devlaunch_core::api::LaunchNotice::AgentSessionInThisPane
+pub devlaunch_core::api::LaunchNotice::AgentSessionInThisPane::line: alloc::string::String
+pub devlaunch_core::api::LaunchNotice::AgentSessionLineNotKept
+pub devlaunch_core::api::LaunchNotice::AgentSessionLineNotKept::pane_id: alloc::string::String
+pub devlaunch_core::api::LaunchNotice::AgentSessionLineUnchecked
+pub devlaunch_core::api::LaunchNotice::AgentSessionLineUnchecked::pane_id: alloc::string::String
+pub devlaunch_core::api::LaunchNotice::AgentSessionNotRestarted
+pub devlaunch_core::api::LaunchNotice::AgentSessionNotRestarted::line: alloc::string::String
+pub devlaunch_core::api::LaunchNotice::AgentSessionNotRestarted::pane_id: alloc::string::String
+pub devlaunch_core::api::LaunchNotice::AgentSessionRestarted
+pub devlaunch_core::api::LaunchNotice::AgentSessionRestarted::pane_id: alloc::string::String
+pub devlaunch_core::api::LaunchNotice::AgentSessionUnresumable
+pub devlaunch_core::api::LaunchNotice::AgentSessionUnresumable::agent: alloc::string::String
+pub devlaunch_core::api::LaunchNotice::AgentSessionUnresumable::pane_id: alloc::string::String
+pub devlaunch_core::api::LaunchNotice::AgentSessionUnresumable::workspace_id: alloc::string::String
+pub devlaunch_core::api::LaunchNotice::AgentSessionsHeld
+pub devlaunch_core::api::LaunchNotice::AgentSessionsHeld::panes: alloc::vec::Vec<alloc::string::String>
+pub devlaunch_core::api::LaunchNotice::AgentSessionsHeld::workspace_id: alloc::string::String
+pub devlaunch_core::api::LaunchNotice::AgentSessionsUnanswered
+pub devlaunch_core::api::LaunchNotice::AgentSessionsUnanswered::workspace_id: alloc::string::String
+pub devlaunch_core::api::LaunchNotice::AgentSessionsUnseen
+pub devlaunch_core::api::LaunchNotice::AgentSessionsUnseen::workspace_id: alloc::string::String
 pub devlaunch_core::api::LaunchNotice::AlreadyRunning
 pub devlaunch_core::api::LaunchNotice::AlreadyRunning::workspace_id: alloc::string::String
 pub devlaunch_core::api::LaunchNotice::AlreadyRunningAttaching
@@ -54,6 +76,10 @@ pub devlaunch_core::api::LaunchNotice::CodexStageMissing
 pub devlaunch_core::api::LaunchNotice::CodexStageMissing::workspace_id: alloc::string::String
 pub devlaunch_core::api::LaunchNotice::CreateNeverFinished
 pub devlaunch_core::api::LaunchNotice::CreateNeverFinished::workspace_id: alloc::string::String
+pub devlaunch_core::api::LaunchNotice::DerivedImageKept(devlaunch_core::flows::launch::DerivedImageKept)
+pub devlaunch_core::api::LaunchNotice::DerivedImageRemoved
+pub devlaunch_core::api::LaunchNotice::DerivedImageRemoved::image: alloc::string::String
+pub devlaunch_core::api::LaunchNotice::DerivedImageRemoved::workspace_id: alloc::string::String
 pub devlaunch_core::api::LaunchNotice::DevcontainerIgnoredRunning
 pub devlaunch_core::api::LaunchNotice::DevcontainerIgnoredRunning::spec: alloc::string::String
 pub devlaunch_core::api::LaunchNotice::DevcontainerIgnoredRunning::workspace_id: alloc::string::String
@@ -67,6 +93,16 @@ pub devlaunch_core::api::LaunchNotice::HerdrTab(devlaunch_core::flows::launch::H
 pub devlaunch_core::api::LaunchNotice::LaunchLockUnavailable
 pub devlaunch_core::api::LaunchNotice::LaunchLockUnavailable::reason: alloc::string::String
 pub devlaunch_core::api::LaunchNotice::LaunchLockUnavailable::workspace_id: alloc::string::String
+pub devlaunch_core::api::LaunchNotice::LeftoverContainersNotListed
+pub devlaunch_core::api::LaunchNotice::LeftoverContainersNotListed::reason: alloc::string::String
+pub devlaunch_core::api::LaunchNotice::LeftoverContainersNotListed::workspace_id: alloc::string::String
+pub devlaunch_core::api::LaunchNotice::LeftoverContainersNotRemoved
+pub devlaunch_core::api::LaunchNotice::LeftoverContainersNotRemoved::names: devlaunch_core::domain::workspace_state::NonEmpty<alloc::string::String>
+pub devlaunch_core::api::LaunchNotice::LeftoverContainersNotRemoved::reason: alloc::string::String
+pub devlaunch_core::api::LaunchNotice::LeftoverContainersNotRemoved::workspace_id: alloc::string::String
+pub devlaunch_core::api::LaunchNotice::LeftoverContainersRemoved
+pub devlaunch_core::api::LaunchNotice::LeftoverContainersRemoved::names: devlaunch_core::domain::workspace_state::NonEmpty<alloc::string::String>
+pub devlaunch_core::api::LaunchNotice::LeftoverContainersRemoved::workspace_id: alloc::string::String
 pub devlaunch_core::api::LaunchNotice::Lifecycle(devlaunch_core::flows::lifecycle::LifecycleNotice)
 pub devlaunch_core::api::LaunchNotice::MountSourceEmpty
 pub devlaunch_core::api::LaunchNotice::MountSourceMissing
@@ -124,6 +160,7 @@ pub devlaunch_core::api::LaunchVerb::Attach::command: core::option::Option<devla
 pub devlaunch_core::api::LaunchVerb::Code
 pub devlaunch_core::api::LaunchVerb::Dotfiles
 pub devlaunch_core::api::LaunchVerb::Recreate
+pub devlaunch_core::api::LaunchVerb::RecreateUnattended
 pub devlaunch_core::api::LaunchVerb::Reset
 pub devlaunch_core::api::LaunchVerb::Restart
 pub devlaunch_core::api::LaunchVerb::Up
@@ -150,6 +187,16 @@ pub devlaunch_core::api::LifecycleNotice::CloneNotRemoved::refusal: devlaunch_co
 pub devlaunch_core::api::LifecycleNotice::CloneNotRemoved::workspace_id: alloc::string::String
 pub devlaunch_core::api::LifecycleNotice::CloneRemoved
 pub devlaunch_core::api::LifecycleNotice::CloneRemoved::workspace_id: alloc::string::String
+pub devlaunch_core::api::LifecycleNotice::LeftoverContainersNotListed
+pub devlaunch_core::api::LifecycleNotice::LeftoverContainersNotListed::reason: alloc::string::String
+pub devlaunch_core::api::LifecycleNotice::LeftoverContainersNotListed::workspace_id: alloc::string::String
+pub devlaunch_core::api::LifecycleNotice::LeftoverContainersNotRemoved
+pub devlaunch_core::api::LifecycleNotice::LeftoverContainersNotRemoved::names: devlaunch_core::domain::workspace_state::NonEmpty<alloc::string::String>
+pub devlaunch_core::api::LifecycleNotice::LeftoverContainersNotRemoved::reason: alloc::string::String
+pub devlaunch_core::api::LifecycleNotice::LeftoverContainersNotRemoved::workspace_id: alloc::string::String
+pub devlaunch_core::api::LifecycleNotice::LeftoverContainersRemoved
+pub devlaunch_core::api::LifecycleNotice::LeftoverContainersRemoved::names: devlaunch_core::domain::workspace_state::NonEmpty<alloc::string::String>
+pub devlaunch_core::api::LifecycleNotice::LeftoverContainersRemoved::workspace_id: alloc::string::String
 pub devlaunch_core::api::LifecycleNotice::RecordNotDropped
 pub devlaunch_core::api::LifecycleNotice::RecordNotDropped::path: std::path::PathBuf
 pub devlaunch_core::api::LifecycleNotice::RecordNotDropped::refusal: devlaunch_core::domain::metadata::MetadataError
@@ -161,6 +208,19 @@ pub devlaunch_core::api::LifecycleNotice::VolumesNotRemoved
 pub devlaunch_core::api::LifecycleNotice::VolumesNotRemoved::occasion: devlaunch_core::flows::lifecycle::SweepOccasion
 pub devlaunch_core::api::LifecycleNotice::VolumesNotRemoved::refusal: devlaunch_core::flows::lifecycle::VolumeRefusal
 pub devlaunch_core::api::LifecycleNotice::VolumesNotRemoved::workspace_id: alloc::string::String
+pub devlaunch_core::api::LifecycleNotice::WorkspaceVolumeInUse
+pub devlaunch_core::api::LifecycleNotice::WorkspaceVolumeInUse::name: alloc::string::String
+pub devlaunch_core::api::LifecycleNotice::WorkspaceVolumeInUse::workspace_id: alloc::string::String
+pub devlaunch_core::api::LifecycleNotice::WorkspaceVolumeNotRemoved
+pub devlaunch_core::api::LifecycleNotice::WorkspaceVolumeNotRemoved::name: alloc::string::String
+pub devlaunch_core::api::LifecycleNotice::WorkspaceVolumeNotRemoved::reason: alloc::string::String
+pub devlaunch_core::api::LifecycleNotice::WorkspaceVolumeNotRemoved::workspace_id: alloc::string::String
+pub devlaunch_core::api::LifecycleNotice::WorkspaceVolumesNotRead
+pub devlaunch_core::api::LifecycleNotice::WorkspaceVolumesNotRead::reason: alloc::string::String
+pub devlaunch_core::api::LifecycleNotice::WorkspaceVolumesNotRead::workspace_id: alloc::string::String
+pub devlaunch_core::api::LifecycleNotice::WorkspaceVolumesRemoved
+pub devlaunch_core::api::LifecycleNotice::WorkspaceVolumesRemoved::names: devlaunch_core::domain::workspace_state::NonEmpty<alloc::string::String>
+pub devlaunch_core::api::LifecycleNotice::WorkspaceVolumesRemoved::workspace_id: alloc::string::String
 impl core::clone::Clone for devlaunch_core::flows::lifecycle::LifecycleNotice
 pub fn devlaunch_core::flows::lifecycle::LifecycleNotice::clone(&self) -> devlaunch_core::flows::lifecycle::LifecycleNotice
 impl core::cmp::Eq for devlaunch_core::flows::lifecycle::LifecycleNotice
@@ -591,6 +651,28 @@ impl core::fmt::Debug for devlaunch_core::flows::launch::ColdRefused
 pub fn devlaunch_core::flows::launch::ColdRefused::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 impl core::marker::StructuralPartialEq for devlaunch_core::flows::launch::ColdRefused
 pub enum devlaunch_core::flows::launch::LaunchNotice
+pub devlaunch_core::flows::launch::LaunchNotice::AgentSessionInThisPane
+pub devlaunch_core::flows::launch::LaunchNotice::AgentSessionInThisPane::line: alloc::string::String
+pub devlaunch_core::flows::launch::LaunchNotice::AgentSessionLineNotKept
+pub devlaunch_core::flows::launch::LaunchNotice::AgentSessionLineNotKept::pane_id: alloc::string::String
+pub devlaunch_core::flows::launch::LaunchNotice::AgentSessionLineUnchecked
+pub devlaunch_core::flows::launch::LaunchNotice::AgentSessionLineUnchecked::pane_id: alloc::string::String
+pub devlaunch_core::flows::launch::LaunchNotice::AgentSessionNotRestarted
+pub devlaunch_core::flows::launch::LaunchNotice::AgentSessionNotRestarted::line: alloc::string::String
+pub devlaunch_core::flows::launch::LaunchNotice::AgentSessionNotRestarted::pane_id: alloc::string::String
+pub devlaunch_core::flows::launch::LaunchNotice::AgentSessionRestarted
+pub devlaunch_core::flows::launch::LaunchNotice::AgentSessionRestarted::pane_id: alloc::string::String
+pub devlaunch_core::flows::launch::LaunchNotice::AgentSessionUnresumable
+pub devlaunch_core::flows::launch::LaunchNotice::AgentSessionUnresumable::agent: alloc::string::String
+pub devlaunch_core::flows::launch::LaunchNotice::AgentSessionUnresumable::pane_id: alloc::string::String
+pub devlaunch_core::flows::launch::LaunchNotice::AgentSessionUnresumable::workspace_id: alloc::string::String
+pub devlaunch_core::flows::launch::LaunchNotice::AgentSessionsHeld
+pub devlaunch_core::flows::launch::LaunchNotice::AgentSessionsHeld::panes: alloc::vec::Vec<alloc::string::String>
+pub devlaunch_core::flows::launch::LaunchNotice::AgentSessionsHeld::workspace_id: alloc::string::String
+pub devlaunch_core::flows::launch::LaunchNotice::AgentSessionsUnanswered
+pub devlaunch_core::flows::launch::LaunchNotice::AgentSessionsUnanswered::workspace_id: alloc::string::String
+pub devlaunch_core::flows::launch::LaunchNotice::AgentSessionsUnseen
+pub devlaunch_core::flows::launch::LaunchNotice::AgentSessionsUnseen::workspace_id: alloc::string::String
 pub devlaunch_core::flows::launch::LaunchNotice::AlreadyRunning
 pub devlaunch_core::flows::launch::LaunchNotice::AlreadyRunning::workspace_id: alloc::string::String
 pub devlaunch_core::flows::launch::LaunchNotice::AlreadyRunningAttaching
@@ -611,6 +693,10 @@ pub devlaunch_core::flows::launch::LaunchNotice::CodexStageMissing
 pub devlaunch_core::flows::launch::LaunchNotice::CodexStageMissing::workspace_id: alloc::string::String
 pub devlaunch_core::flows::launch::LaunchNotice::CreateNeverFinished
 pub devlaunch_core::flows::launch::LaunchNotice::CreateNeverFinished::workspace_id: alloc::string::String
+pub devlaunch_core::flows::launch::LaunchNotice::DerivedImageKept(devlaunch_core::flows::launch::DerivedImageKept)
+pub devlaunch_core::flows::launch::LaunchNotice::DerivedImageRemoved
+pub devlaunch_core::flows::launch::LaunchNotice::DerivedImageRemoved::image: alloc::string::String
+pub devlaunch_core::flows::launch::LaunchNotice::DerivedImageRemoved::workspace_id: alloc::string::String
 pub devlaunch_core::flows::launch::LaunchNotice::DevcontainerIgnoredRunning
 pub devlaunch_core::flows::launch::LaunchNotice::DevcontainerIgnoredRunning::spec: alloc::string::String
 pub devlaunch_core::flows::launch::LaunchNotice::DevcontainerIgnoredRunning::workspace_id: alloc::string::String
@@ -624,6 +710,16 @@ pub devlaunch_core::flows::launch::LaunchNotice::HerdrTab(devlaunch_core::flows:
 pub devlaunch_core::flows::launch::LaunchNotice::LaunchLockUnavailable
 pub devlaunch_core::flows::launch::LaunchNotice::LaunchLockUnavailable::reason: alloc::string::String
 pub devlaunch_core::flows::launch::LaunchNotice::LaunchLockUnavailable::workspace_id: alloc::string::String
+pub devlaunch_core::flows::launch::LaunchNotice::LeftoverContainersNotListed
+pub devlaunch_core::flows::launch::LaunchNotice::LeftoverContainersNotListed::reason: alloc::string::String
+pub devlaunch_core::flows::launch::LaunchNotice::LeftoverContainersNotListed::workspace_id: alloc::string::String
+pub devlaunch_core::flows::launch::LaunchNotice::LeftoverContainersNotRemoved
+pub devlaunch_core::flows::launch::LaunchNotice::LeftoverContainersNotRemoved::names: devlaunch_core::domain::workspace_state::NonEmpty<alloc::string::String>
+pub devlaunch_core::flows::launch::LaunchNotice::LeftoverContainersNotRemoved::reason: alloc::string::String
+pub devlaunch_core::flows::launch::LaunchNotice::LeftoverContainersNotRemoved::workspace_id: alloc::string::String
+pub devlaunch_core::flows::launch::LaunchNotice::LeftoverContainersRemoved
+pub devlaunch_core::flows::launch::LaunchNotice::LeftoverContainersRemoved::names: devlaunch_core::domain::workspace_state::NonEmpty<alloc::string::String>
+pub devlaunch_core::flows::launch::LaunchNotice::LeftoverContainersRemoved::workspace_id: alloc::string::String
 pub devlaunch_core::flows::launch::LaunchNotice::Lifecycle(devlaunch_core::flows::lifecycle::LifecycleNotice)
 pub devlaunch_core::flows::launch::LaunchNotice::MountSourceEmpty
 pub devlaunch_core::flows::launch::LaunchNotice::MountSourceMissing
@@ -681,6 +777,7 @@ pub devlaunch_core::flows::launch::LaunchVerb::Attach::command: core::option::Op
 pub devlaunch_core::flows::launch::LaunchVerb::Code
 pub devlaunch_core::flows::launch::LaunchVerb::Dotfiles
 pub devlaunch_core::flows::launch::LaunchVerb::Recreate
+pub devlaunch_core::flows::launch::LaunchVerb::RecreateUnattended
 pub devlaunch_core::flows::launch::LaunchVerb::Reset
 pub devlaunch_core::flows::launch::LaunchVerb::Restart
 pub devlaunch_core::flows::launch::LaunchVerb::Up
@@ -785,6 +882,16 @@ pub devlaunch_core::flows::lifecycle::LifecycleNotice::CloneNotRemoved::refusal:
 pub devlaunch_core::flows::lifecycle::LifecycleNotice::CloneNotRemoved::workspace_id: alloc::string::String
 pub devlaunch_core::flows::lifecycle::LifecycleNotice::CloneRemoved
 pub devlaunch_core::flows::lifecycle::LifecycleNotice::CloneRemoved::workspace_id: alloc::string::String
+pub devlaunch_core::flows::lifecycle::LifecycleNotice::LeftoverContainersNotListed
+pub devlaunch_core::flows::lifecycle::LifecycleNotice::LeftoverContainersNotListed::reason: alloc::string::String
+pub devlaunch_core::flows::lifecycle::LifecycleNotice::LeftoverContainersNotListed::workspace_id: alloc::string::String
+pub devlaunch_core::flows::lifecycle::LifecycleNotice::LeftoverContainersNotRemoved
+pub devlaunch_core::flows::lifecycle::LifecycleNotice::LeftoverContainersNotRemoved::names: devlaunch_core::domain::workspace_state::NonEmpty<alloc::string::String>
+pub devlaunch_core::flows::lifecycle::LifecycleNotice::LeftoverContainersNotRemoved::reason: alloc::string::String
+pub devlaunch_core::flows::lifecycle::LifecycleNotice::LeftoverContainersNotRemoved::workspace_id: alloc::string::String
+pub devlaunch_core::flows::lifecycle::LifecycleNotice::LeftoverContainersRemoved
+pub devlaunch_core::flows::lifecycle::LifecycleNotice::LeftoverContainersRemoved::names: devlaunch_core::domain::workspace_state::NonEmpty<alloc::string::String>
+pub devlaunch_core::flows::lifecycle::LifecycleNotice::LeftoverContainersRemoved::workspace_id: alloc::string::String
 pub devlaunch_core::flows::lifecycle::LifecycleNotice::RecordNotDropped
 pub devlaunch_core::flows::lifecycle::LifecycleNotice::RecordNotDropped::path: std::path::PathBuf
 pub devlaunch_core::flows::lifecycle::LifecycleNotice::RecordNotDropped::refusal: devlaunch_core::domain::metadata::MetadataError
@@ -796,6 +903,19 @@ pub devlaunch_core::flows::lifecycle::LifecycleNotice::VolumesNotRemoved
 pub devlaunch_core::flows::lifecycle::LifecycleNotice::VolumesNotRemoved::occasion: devlaunch_core::flows::lifecycle::SweepOccasion
 pub devlaunch_core::flows::lifecycle::LifecycleNotice::VolumesNotRemoved::refusal: devlaunch_core::flows::lifecycle::VolumeRefusal
 pub devlaunch_core::flows::lifecycle::LifecycleNotice::VolumesNotRemoved::workspace_id: alloc::string::String
+pub devlaunch_core::flows::lifecycle::LifecycleNotice::WorkspaceVolumeInUse
+pub devlaunch_core::flows::lifecycle::LifecycleNotice::WorkspaceVolumeInUse::name: alloc::string::String
+pub devlaunch_core::flows::lifecycle::LifecycleNotice::WorkspaceVolumeInUse::workspace_id: alloc::string::String
+pub devlaunch_core::flows::lifecycle::LifecycleNotice::WorkspaceVolumeNotRemoved
+pub devlaunch_core::flows::lifecycle::LifecycleNotice::WorkspaceVolumeNotRemoved::name: alloc::string::String
+pub devlaunch_core::flows::lifecycle::LifecycleNotice::WorkspaceVolumeNotRemoved::reason: alloc::string::String
+pub devlaunch_core::flows::lifecycle::LifecycleNotice::WorkspaceVolumeNotRemoved::workspace_id: alloc::string::String
+pub devlaunch_core::flows::lifecycle::LifecycleNotice::WorkspaceVolumesNotRead
+pub devlaunch_core::flows::lifecycle::LifecycleNotice::WorkspaceVolumesNotRead::reason: alloc::string::String
+pub devlaunch_core::flows::lifecycle::LifecycleNotice::WorkspaceVolumesNotRead::workspace_id: alloc::string::String
+pub devlaunch_core::flows::lifecycle::LifecycleNotice::WorkspaceVolumesRemoved
+pub devlaunch_core::flows::lifecycle::LifecycleNotice::WorkspaceVolumesRemoved::names: devlaunch_core::domain::workspace_state::NonEmpty<alloc::string::String>
+pub devlaunch_core::flows::lifecycle::LifecycleNotice::WorkspaceVolumesRemoved::workspace_id: alloc::string::String
 impl core::clone::Clone for devlaunch_core::flows::lifecycle::LifecycleNotice
 pub fn devlaunch_core::flows::lifecycle::LifecycleNotice::clone(&self) -> devlaunch_core::flows::lifecycle::LifecycleNotice
 impl core::cmp::Eq for devlaunch_core::flows::lifecycle::LifecycleNotice

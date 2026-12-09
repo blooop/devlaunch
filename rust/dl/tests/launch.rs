@@ -764,6 +764,10 @@ const PIXI: &str = "--mount type=bind,source={ROOT}/cache/devlaunch/pixi,target=
                     devlaunch-pixi --workspace-env PIXI_CACHE_DIR=/var/tmp/devlaunch-pixi \
                     --dotfiles-script-env PIXI_CACHE_DIR=/var/tmp/devlaunch-pixi";
 
+/// The fallback image every create hands devpod when `config.toml` sets none
+/// (devlaunch#706): the image a repository with no devcontainer config opens on.
+const FALLBACK: &str = "--fallback-image ghcr.io/blooop/python_template/devcontainer:latest";
+
 /// The one `devpod up` line out of a call log, byte for byte.
 ///
 /// Byte-exact where the sequences around it are summarised, because this argv *is*
@@ -775,6 +779,41 @@ fn up_argv(world: &World) -> String {
         .find(|call| call.starts_with("devpod up "))
         .unwrap_or_else(|| panic!("no `devpod up` in {calls:?}"));
     up.clone()
+}
+
+/// The `--fallback-image` a create hands devpod, if any.
+fn fallback_image_of(world: &World) -> Option<String> {
+    let up = up_argv(world);
+    let mut words = up.split(' ');
+    words.find(|word| *word == "--fallback-image")?;
+    words.next().map(str::to_owned)
+}
+
+#[test]
+fn a_create_hands_devpod_the_shared_image_for_a_repo_with_no_devcontainer() {
+    // devlaunch#706. With nothing configured, a repo with no devcontainer config
+    // opens on the owner's shared image rather than devpod's own `base:ubuntu`.
+    let world = World::with(&[]);
+
+    world.dl(&["blooop/devlaunch@cold"]).exited(0);
+
+    assert_eq!(
+        fallback_image_of(&world).as_deref(),
+        Some("ghcr.io/blooop/python_template/devcontainer:latest")
+    );
+}
+
+#[test]
+fn a_create_hands_devpod_the_configured_fallback_image() {
+    // `[worktree] fallback_image` in config.toml was parsed and read by nothing.
+    let world = World::with(&[]);
+    let config = world.path("config/devlaunch/config.toml");
+    std::fs::create_dir_all(config.parent().expect("a parent")).expect("the config dir");
+    std::fs::write(&config, "[worktree]\nfallback_image = \"ubuntu:22.04\"\n").expect("the config");
+
+    world.dl(&["blooop/devlaunch@cold"]).exited(0);
+
+    assert_eq!(fallback_image_of(&world).as_deref(), Some("ubuntu:22.04"));
 }
 
 #[test]
@@ -834,7 +873,7 @@ fn a_cold_triple_prepares_a_clone_creates_the_workspace_and_attaches() {
             "devpod context options --output json".to_owned(),
             // The provider guard, which every `up` asks ahead of itself.
             "devpod provider list --output json".to_owned(),
-            "devpod up {ROOT}/cache/devlaunch/r… --id devlaunch-cold-8iyb --ide none \
+            "devpod up {ROOT}/cache/devlaunch/r… --id devlaunch-cold-8iyb --fallback-image ghcr.io/blooop/python_te… --ide none \
              --init-env DEVLAUNCH_WORKSPACE_ID=d… --mount type=bind,source={ROOT}/… \
              --workspace-env PIXI_CACHE_DIR=/var/tmp/… --dotfiles-script-env \
              PIXI_CACHE_DIR=/var/tmp/…"
@@ -853,7 +892,7 @@ fn a_cold_triple_prepares_a_clone_creates_the_workspace_and_attaches() {
         up_argv(&world),
         format!(
             "devpod up {{ROOT}}/cache/devlaunch/repos/blooop/devlaunch/{COLD} --id {COLD} \
-             --ide none --init-env DEVLAUNCH_WORKSPACE_ID={COLD} {PIXI}"
+             {FALLBACK} --ide none --init-env DEVLAUNCH_WORKSPACE_ID={COLD} {PIXI}"
         )
     );
     // The clone and the record the preparation made are the cold path's own trace.
@@ -863,6 +902,79 @@ fn a_cold_triple_prepares_a_clone_creates_the_workspace_and_attaches() {
             .is_dir(),
         "the workspace clone was not created"
     );
+}
+
+/// Every docker call the launch made, each with the number of devpod calls
+/// logged before it.
+fn docker_calls(world: &World) -> Vec<(usize, String)> {
+    std::fs::read_to_string(world.path("docker-log"))
+        .unwrap_or_default()
+        .lines()
+        .map(|line| {
+            let (before, argv) = line.split_once(' ').expect("a count and an argv");
+            (before.parse().expect("a count"), argv.to_owned())
+        })
+        .collect()
+}
+
+/// A cold launch of a workspace devpod holds no record of, over containers an
+/// older one left under the same id: they go before the `devpod up`, which
+/// would otherwise trip over their fixed names, and the launch says so.
+#[test]
+fn a_cold_launch_removes_the_leftovers_of_a_forgotten_workspace_before_the_up() {
+    let world = World::with(&[]);
+    let root = world.root.display().to_string();
+    let clone = format!("{root}/cache/devlaunch/repos/blooop/devlaunch/{COLD}");
+    let agent = format!(
+        "{root}/devpod/agent/contexts/default/workspaces/{COLD}/.docker-compose/\
+         docker-compose.devcontainer.containerFeatures-0.yml"
+    );
+    std::fs::write(
+        world.path("docker-ps"),
+        format!(
+            "aaa\tdev_old\t{clone}/.devcontainer\t{clone}/.devcontainer/a.yml,{agent}\n\
+             ccc\tsomeone_else\t/srv/other\t/srv/other/compose.yml\n"
+        ),
+    )
+    .expect("a docker listing");
+
+    let run = world.dl(&["blooop/devlaunch@cold"]);
+
+    run.exited(0);
+    let calls = docker_calls(&world);
+    let removal = calls
+        .iter()
+        .find(|(_, argv)| argv.starts_with("rm "))
+        .unwrap_or_else(|| panic!("no removal in {calls:?}"));
+    assert_eq!(removal.1, "rm --force aaa");
+    let up = world
+        .raw_calls()
+        .iter()
+        .position(|argv| argv.first().is_some_and(|word| word == "up"))
+        .expect("a devpod up");
+    assert!(removal.0 <= up, "the removal ran after the up: {calls:?}");
+    assert!(
+        run.err
+            .contains(&format!("Removed containers {COLD} left behind: dev_old\n")),
+        "{}",
+        run.err
+    );
+}
+
+/// A workspace devpod holds a record of is devpod's to manage: the launch asks
+/// docker nothing, so an ordinary `up` costs no docker call at all.
+#[test]
+fn a_launch_of_a_workspace_devpod_holds_asks_docker_nothing() {
+    let world = World::with(&[]);
+    let record = world.path(&format!(
+        "devpod/contexts/default/workspaces/{COLD}/workspace.json"
+    ));
+    std::fs::create_dir_all(record.parent().expect("a record directory")).expect("a record dir");
+    std::fs::write(&record, "{}").expect("devpod's record");
+
+    world.dl(&["blooop/devlaunch@cold"]).exited(0);
+
+    assert_eq!(docker_calls(&world), []);
 }
 
 #[test]
@@ -910,7 +1022,7 @@ fn a_path_spec_is_named_lexically_symlinks_and_all() {
     assert_eq!(
         up_argv(&world),
         format!(
-            "devpod up {{ROOT}}/foreign/link --id link --ide none --init-env \
+            "devpod up {{ROOT}}/foreign/link --id link {FALLBACK} --ide none --init-env \
              DEVLAUNCH_WORKSPACE_ID=link {PIXI}"
         )
     );
@@ -1327,7 +1439,7 @@ fn a_path_spec_attach_asks_nothing_and_ups() {
             "devpod context options --output json".to_owned(),
             // The provider guard, which every `up` asks ahead of itself.
             "devpod provider list --output json".to_owned(),
-            "devpod up {ROOT}/cache/devlaunch/r… --id devlaunch-main-3j1t --ide none \
+            "devpod up {ROOT}/cache/devlaunch/r… --id devlaunch-main-3j1t --fallback-image ghcr.io/blooop/python_te… --ide none \
              --init-env DEVLAUNCH_WORKSPACE_ID=d… --mount type=bind,source={ROOT}/… \
              --workspace-env PIXI_CACHE_DIR=/var/tmp/… --dotfiles-script-env \
              PIXI_CACHE_DIR=/var/tmp/…"
@@ -1341,7 +1453,7 @@ fn a_path_spec_attach_asks_nothing_and_ups() {
         up_argv(&world),
         format!(
             "devpod up {{ROOT}}/cache/devlaunch/repos/blooop/devlaunch/{MAIN} --id {MAIN} \
-             --ide none --init-env DEVLAUNCH_WORKSPACE_ID={MAIN} {PIXI}"
+             {FALLBACK} --ide none --init-env DEVLAUNCH_WORKSPACE_ID={MAIN} {PIXI}"
         ),
         "the attach's up carries the launch's identity"
     );
@@ -1365,7 +1477,7 @@ fn a_cold_triple_dotfiles_denies_the_same_id_twice() {
             "devpod context options --output json".to_owned(),
             // The provider guard, which every `up` asks ahead of itself.
             "devpod provider list --output json".to_owned(),
-            "devpod up {ROOT}/cache/devlaunch/r… --id devlaunch-cold-8iyb --ide none \
+            "devpod up {ROOT}/cache/devlaunch/r… --id devlaunch-cold-8iyb --fallback-image ghcr.io/blooop/python_te… --ide none \
              --init-env DEVLAUNCH_WORKSPACE_ID=d… --mount type=bind,source={ROOT}/… \
              --workspace-env PIXI_CACHE_DIR=/var/tmp/… --dotfiles-script-env \
              PIXI_CACHE_DIR=/var/tmp/…"
@@ -1407,7 +1519,7 @@ fn a_path_spec_dotfiles_on_a_stopped_workspace_ups_it_by_id() {
             "devpod context options --output json".to_owned(),
             // The provider guard, which every `up` asks ahead of itself.
             "devpod provider list --output json".to_owned(),
-            "devpod up {ROOT}/cache/devlaunch/r… --id devlaunch-main-3j1t --ide none \
+            "devpod up {ROOT}/cache/devlaunch/r… --id devlaunch-main-3j1t --fallback-image ghcr.io/blooop/python_te… --ide none \
              --init-env DEVLAUNCH_WORKSPACE_ID=d… --mount type=bind,source={ROOT}/… \
              --workspace-env PIXI_CACHE_DIR=/var/tmp/… --dotfiles-script-env \
              PIXI_CACHE_DIR=/var/tmp/…"
@@ -1422,7 +1534,7 @@ fn a_path_spec_dotfiles_on_a_stopped_workspace_ups_it_by_id() {
         up_argv(&world),
         format!(
             "devpod up {{ROOT}}/cache/devlaunch/repos/blooop/devlaunch/{MAIN} --id {MAIN} \
-             --ide none --init-env DEVLAUNCH_WORKSPACE_ID={MAIN} {PIXI}"
+             {FALLBACK} --ide none --init-env DEVLAUNCH_WORKSPACE_ID={MAIN} {PIXI}"
         ),
         "the dotfiles up of a path-spec workspace carries the launch's identity"
     );
@@ -2523,4 +2635,335 @@ fn an_agent_launch_asks_herdr_nothing_until_the_split_is_switched_on() {
         herdr_calls(&world)
     );
     assert!(!split_done(&world).exists());
+}
+
+// ===========================================================================
+// A devpod record devpod cannot load (devlaunch#705)
+// ===========================================================================
+
+/// The workspace whose record is damaged. Not one this world launches: devpod
+/// warns about every record it cannot load, whichever workspace it was asked about.
+const BROKEN: &str = "devlaunch-resume-6omv";
+
+/// devpod's warning about it, the way devpod 0.26.1 prints it in plain mode.
+const LOAD_WARNING: &str = "20:13:25 warn could not load workspace: \
+                            workspace=devlaunch-resume-6omv, error=unexpected end of JSON input \
+                            list.go:137";
+
+/// The same warning under `--log-output json`, measured against devpod 0.26.1.
+const LOAD_WARNING_JSON: &str = r#"{"time":"2026-10-25T20:13:25.948765652Z","message":"could not load workspace: workspace=devlaunch-resume-6omv, error=unexpected end of JSON input","level":"warning"}"#;
+
+/// What dl says instead, once per call.
+const DAMAGED_NOTICE: &str = "dl: devpod's record of workspace devlaunch-resume-6omv is empty, so \
+                              devpod cannot load it and warns about it on every call. 'devpod \
+                              delete' cannot remove it; clear it with: rm -r \
+                              {ROOT}/devpod/contexts/default/workspaces/devlaunch-resume-6omv";
+
+impl World {
+    /// The world `fixtures` builds, plus one empty `workspace.json` under the
+    /// devpod home, and a devpod that warns about it the way devpod does: on
+    /// stderr on every call, in json when asked for json, and on stdout as well
+    /// during an `up`, where devpod's `info` lines go.
+    fn with_a_damaged_record(fixtures: &[&str]) -> Self {
+        let world = Self::with(fixtures);
+        let record = world.path(&format!(
+            "devpod/contexts/default/workspaces/{BROKEN}/workspace.json"
+        ));
+        std::fs::create_dir_all(record.parent().expect("a record directory"))
+            .expect("a record directory");
+        std::fs::write(&record, "").expect("an empty record");
+
+        let devpod = world.path("bin/devpod");
+        let original = std::fs::read_to_string(&devpod).expect("the scenario's devpod");
+        let delegate = original
+            .lines()
+            .find(|line| line.starts_with("exec "))
+            .expect("the delegate exec line")
+            .to_owned();
+        let script = format!(
+            "#!/bin/sh\n\
+             case \" $* \" in\n\
+             \x20 *' --log-output json '*) echo '{LOAD_WARNING_JSON}' >&2 ;;\n\
+             \x20 *) echo '{LOAD_WARNING}' >&2 ;;\n\
+             esac\n\
+             if [ \"$1\" = \"up\" ]; then echo '{LOAD_WARNING}'; fi\n\
+             {delegate}\n"
+        );
+        std::fs::write(&devpod, script).expect("rewrite devpod");
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&devpod, std::fs::Permissions::from_mode(0o755))
+            .expect("keep devpod executable");
+        world
+    }
+}
+
+/// How many of `run`'s stderr lines are dl's notice, and how many are devpod's
+/// warning in any of its shapes.
+fn notices_and_warnings(run: &Run) -> (usize, Vec<&str>) {
+    let notices = run
+        .stderr_lines()
+        .iter()
+        .filter(|line| **line == DAMAGED_NOTICE)
+        .count();
+    let warnings = run
+        .stderr_lines()
+        .into_iter()
+        .filter(|line| line.contains("could not load workspace"))
+        .collect();
+    (notices, warnings)
+}
+
+#[test]
+fn a_warm_command_names_a_damaged_record_once_and_drops_devpods_warning() {
+    // devlaunch#705: a warm `dl <ws> -- cmd` printed devpod's warning on every
+    // call and never said which record it was or how to clear it.
+    let world = World::with_a_damaged_record(&["--warm"]);
+    let run = world.dl(&[MAIN, "--", "true"]);
+    run.exited(0);
+    assert_eq!(
+        notices_and_warnings(&run),
+        (1, vec![]),
+        "stderr: {}",
+        run.err
+    );
+}
+
+#[test]
+fn a_cold_launch_names_a_damaged_record_once_and_drops_devpods_warning_from_the_up() {
+    // The `up` is the call that repeated it most: devpod prints the warning on
+    // both of its streams while it builds, and dl echoes both to stderr.
+    let world = World::with_a_damaged_record(&[]);
+    let run = world.dl(&["blooop/devlaunch@cold", "--", "true"]);
+    run.exited(0);
+    assert!(
+        world
+            .calls()
+            .exact(&world.root)
+            .iter()
+            .any(|call| call.starts_with("devpod up ")),
+        "a cold launch runs an up"
+    );
+    assert_eq!(run.out, "");
+    // One of devpod's lines is left, and it is not the `up`'s: this world's
+    // container has no tools, so the launch installs them over a `devpod ssh`
+    // that inherits dl's stderr (`devpod::run`), a stream dl does not read and so
+    // cannot filter. Pinned so that closing that gap changes this line on purpose.
+    // A container that already has its tools makes no such trip.
+    assert_eq!(
+        notices_and_warnings(&run),
+        (1, vec![LOAD_WARNING]),
+        "stderr: {}",
+        run.err
+    );
+}
+
+#[test]
+fn a_removal_names_a_damaged_record_once_and_drops_devpods_warning_from_the_delete() {
+    // `dl <ws> rm` printed it too: its `devpod delete` is watched, like the `up`.
+    let world = World::with_a_damaged_record(&["--warm"]);
+    let run = world.dl(&[MAIN, "rm", "--force"]);
+    run.exited(0);
+    assert!(
+        world
+            .calls()
+            .exact(&world.root)
+            .iter()
+            .any(|call| call.starts_with("devpod delete ")),
+        "a removal runs a delete"
+    );
+    assert_eq!(
+        notices_and_warnings(&run),
+        (1, vec![]),
+        "stderr: {}",
+        run.err
+    );
+}
+
+// ===========================================================================
+// The event log: one JSON line per launch, under XDG_STATE_HOME
+// ===========================================================================
+
+/// The lines of the event log under `state`, the world's XDG state directory.
+fn events_under(state: &Path) -> Vec<serde_json::Value> {
+    let path = state.join("devlaunch/events.jsonl");
+    let Ok(text) = std::fs::read_to_string(&path) else {
+        return Vec::new();
+    };
+    text.lines()
+        .map(|line| serde_json::from_str(line).expect("each line is one JSON object"))
+        .collect()
+}
+
+/// The event log at the XDG default, `~/.local/state`, with `HOME` the world's.
+fn events(world: &World) -> Vec<serde_json::Value> {
+    events_under(&world.path("home/.local/state"))
+}
+
+#[test]
+fn a_warm_attach_logs_a_warm_launch_and_then_the_end_of_its_session() {
+    let world = World::with(&["--warm"]);
+    world.dl(&["blooop/devlaunch@main"]).exited(0);
+
+    let lines = events(&world);
+    let names: Vec<&str> = lines
+        .iter()
+        .map(|line| line["ev"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, ["launch", "session_end"]);
+    let launch = &lines[0];
+    assert_eq!(launch["ws"], MAIN);
+    assert_eq!(launch["repo"], "blooop/devlaunch");
+    assert_eq!(launch["branch"], "main");
+    assert_eq!(launch["cold"], false);
+    assert!(
+        launch["seconds"].as_f64().is_some_and(|s| s >= 0.0),
+        "{launch}"
+    );
+    assert!(launch["stages"].is_object(), "{launch}");
+    let ts = launch["ts"].as_str().expect("a timestamp");
+    assert!(
+        ts.ends_with('Z') && ts.len() == "2026-11-21T09:30:05.250Z".len(),
+        "{ts}"
+    );
+    assert_eq!(lines[1]["ws"], MAIN);
+    assert_eq!(lines[1]["exit"], 0);
+}
+
+#[test]
+fn a_cold_launch_is_logged_as_cold() {
+    let world = World::with(&[]);
+    world.dl(&["blooop/devlaunch@cold"]).exited(0);
+
+    let lines = events(&world);
+    let launch = lines
+        .iter()
+        .find(|line| line["ev"] == "launch")
+        .expect("a launch line");
+    assert_eq!(launch["ws"], COLD);
+    assert_eq!(launch["cold"], true);
+    assert!(
+        launch["stages"]
+            .as_object()
+            .is_some_and(|stages| !stages.is_empty()),
+        "a cold launch has stages: {launch}"
+    );
+}
+
+#[test]
+fn an_up_logs_one_launch_and_no_session() {
+    let world = World::with(&["--stopped"]);
+    world.dl(&[MAIN, "up"]).exited(0);
+
+    let lines = events(&world);
+    let names: Vec<&str> = lines
+        .iter()
+        .map(|line| line["ev"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, ["launch"]);
+    assert_eq!(lines[0]["verb"], "up");
+}
+
+#[test]
+fn a_code_or_dotfiles_logs_one_launch_and_no_session() {
+    for verb in ["code", "dotfiles"] {
+        let world = World::with(&["--stopped"]);
+        world.dl(&[MAIN, verb]).exited(0);
+
+        let lines = events(&world);
+        let names: Vec<&str> = lines
+            .iter()
+            .map(|line| line["ev"].as_str().unwrap())
+            .collect();
+        assert_eq!(names, ["launch"], "dl <ws> {verb}: {lines:?}");
+        assert_eq!(lines[0]["verb"], verb);
+    }
+}
+
+#[test]
+fn the_event_log_follows_xdg_state_home() {
+    let world = World::with(&["--warm"]);
+    let state = world.path("state");
+    world
+        .dl_with(&[MAIN], &[("XDG_STATE_HOME", &state.display().to_string())])
+        .exited(0);
+
+    assert_eq!(events_under(&state).len(), 2);
+    assert!(events(&world).is_empty(), "nothing under ~/.local/state");
+}
+
+#[test]
+fn devlaunch_events_off_writes_no_log() {
+    let world = World::with(&["--warm"]);
+    world
+        .dl_with(&[MAIN], &[("DEVLAUNCH_EVENTS", "0")])
+        .exited(0);
+
+    assert!(!world.path("home/.local/state/devlaunch").exists());
+}
+
+#[test]
+fn an_event_log_that_cannot_be_written_costs_the_launch_nothing() {
+    let plain = World::with(&["--warm"]);
+    let said = plain.dl(&[MAIN]);
+    said.exited(0);
+
+    let world = World::with(&["--warm"]);
+    let state = world.path("state-is-a-file");
+    std::fs::write(&state, "not a directory\n").expect("a regular file");
+    let run = world.dl_with(&[MAIN], &[("XDG_STATE_HOME", &state.display().to_string())]);
+
+    run.exited(0);
+    assert_eq!(run.stderr_lines(), said.stderr_lines());
+    assert_eq!(
+        std::fs::read_to_string(&state).expect("the file is still there"),
+        "not a directory\n"
+    );
+}
+
+#[test]
+fn a_relative_xdg_state_home_is_ignored_for_the_default() {
+    let world = World::with(&["--warm"]);
+    world
+        .dl_with(&[MAIN], &[("XDG_STATE_HOME", "rel/state")])
+        .exited(0);
+
+    let names: Vec<String> = events(&world)
+        .iter()
+        .map(|line| line["ev"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(names, ["launch", "session_end"]);
+}
+
+#[test]
+fn a_stopped_workspace_started_by_its_up_is_not_a_cold_launch() {
+    let world = World::with(&["--stopped"]);
+    world.dl(&[MAIN]).exited(0);
+
+    let lines = events(&world);
+    let launch = lines
+        .iter()
+        .find(|line| line["ev"] == "launch")
+        .expect("a launch line");
+    assert_eq!(launch["ws"], MAIN, "{launch}");
+    assert_eq!(launch["cold"], false, "{launch}");
+    assert!(
+        launch["stages"]
+            .as_object()
+            .is_some_and(|stages| stages.contains_key("devpod-up")),
+        "{launch}"
+    );
+}
+
+#[test]
+fn an_up_devpod_refuses_logs_no_launch() {
+    for args in [&[MAIN][..], &[MAIN, "up"][..]] {
+        let world = World::with(&["--stopped", "--fail-up"]);
+        world.dl(args).exited(7);
+
+        let lines = events(&world);
+        assert!(
+            lines.iter().all(|line| line["ev"] != "launch"),
+            "dl {args:?}: {lines:?}"
+        );
+    }
 }
