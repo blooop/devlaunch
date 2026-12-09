@@ -114,7 +114,11 @@ use std::fmt;
 ///
 /// What holds the cap here is devpod's 48, which the id itself is measured against.
 /// Nothing breaks at any value up to 48, and the id is a legal hostname at 47.
-pub(crate) const TARGET_LENGTH: usize = 47;
+pub(crate) const TARGET_LENGTH: usize = DEVPOD_ID_LIMIT - 1;
+
+/// devpod's own ceiling on a workspace id: the 48 above, and the length devpod's
+/// `ToID` cuts a path's id to (see [`path_workspace_id`]).
+const DEVPOD_ID_LIMIT: usize = 48;
 
 /// The repo slug is cut to this length when the id would otherwise overflow, and
 /// is never cut below it. It carries no identity — only legibility — so trimming
@@ -334,9 +338,6 @@ pub(crate) fn path_workspace_id(leaf: &str) -> String {
         .collect();
     id.trim_matches('-').to_owned()
 }
-
-/// devpod's own ceiling on a workspace id, which `ToID` cuts to.
-const DEVPOD_ID_LIMIT: usize = 48;
 
 /// Workspace id for a git source that names no ref, e.g. `github.com/owner/repo`.
 ///
