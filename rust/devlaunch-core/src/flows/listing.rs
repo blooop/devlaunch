@@ -62,12 +62,14 @@ use serde::Serialize;
 use crate::clients::devpod::{
     self, ContainerState, ListingUnreadable, Patience, Workspace, WorkspaceSource,
 };
+use crate::clients::devpod_home::DamagedRecord;
 use crate::clients::git::{Git, GitAnswer};
 use crate::domain::metadata::MetadataStorage;
 use crate::domain::model::{SweepNote, WorktreeInfo};
 use crate::domain::workspace_state::{BareCache, CouldNotTell, NonEmpty};
 use crate::flows::agent_worktrees::{self, Verdict};
 use crate::flows::disk_usage::{self, DiskUsage};
+use crate::flows::stale_images::{StaleImage, StaleImages};
 use crate::runner::Runner;
 use crate::timing;
 
@@ -90,6 +92,22 @@ pub struct CommandContext<'r> {
     /// `None` until devpod has answered once. Never holds an answer devpod did
     /// not give.
     snapshot: Option<Vec<Workspace>>,
+    /// devpod's warnings about the damaged records this command named, which
+    /// its watched and forwarded devpod calls keep off the terminal.
+    quiet: devpod::LoadWarnings,
+}
+
+/// Keep devpod's warnings about these damaged records off the terminal on every
+/// `up`, `delete` and session `context`'s command runs (devlaunch#705).
+///
+/// The caller scans the devpod home once and names those records itself, so the
+/// records whose warnings are dropped are exactly the records it named: a second
+/// scan could see a record damaged, or mended, in between. A free function rather
+/// than a method, because [`CommandContext`] is part of the promised API and this
+/// is the binary's business, as [`crate::clients::devpod_home::damaged_records`] is.
+pub fn quiet_damaged_records(context: &mut CommandContext<'_>, records: &[DamagedRecord]) {
+    context.quiet =
+        devpod::LoadWarnings::about(records.iter().map(|record| record.workspace_id.as_str()));
 }
 
 impl<'r> CommandContext<'r> {
@@ -98,7 +116,13 @@ impl<'r> CommandContext<'r> {
         Self {
             runner,
             snapshot: None,
+            quiet: devpod::LoadWarnings::default(),
         }
+    }
+
+    /// devpod's warnings this command keeps off the terminal.
+    pub(crate) fn load_warnings(&self) -> &devpod::LoadWarnings {
+        &self.quiet
     }
 
     /// The runner every flow under this command spawns through.
@@ -1002,6 +1026,28 @@ pub struct ListedWorkspace {
     /// to carry it at all. [`outstanding_sweep_notes`] is the reading that misses
     /// none of them, and is what `dl --ls` prints under the table.
     pub(crate) sweep: Option<SweepNote>,
+    /// The reference this workspace's container is behind, where it is behind
+    /// one (devlaunch#673). Filled by [`mark_stale_images`] after the rows are
+    /// built, because the answer comes from one batched docker read over every
+    /// row and not from a question each row asks alone.
+    pub(crate) stale_image: Option<StaleImage>,
+}
+
+impl ListedWorkspace {
+    /// devpod's id for the workspace this row is about.
+    pub fn id(&self) -> &str {
+        &self.id
+    }
+}
+
+/// Fill in which rows run an older image than their reference now names.
+///
+/// Apart from [`enriched_listing`] so that its signature, which `wf` calls, does
+/// not move. A row this reads nothing about keeps `None`.
+pub fn mark_stale_images(rows: &mut [ListedWorkspace], stale: &StaleImages) {
+    for row in rows {
+        row.stale_image = stale.of(&row.id).cloned();
+    }
 }
 
 /// The enriched listing: one row per workspace devpod lists, in devpod's order.
@@ -1206,6 +1252,7 @@ fn enriched_row(
         clone,
         disk: DiskField::of(sizes, measurable.as_deref()),
         sweep,
+        stale_image: None,
     }
 }
 
@@ -1370,6 +1417,16 @@ fn json_row(row: &ListedWorkspace) -> serde_json::Value {
     // there is then one thing the key's presence means and only one.
     if let Some(note) = &row.sweep {
         insert(&mut value, "lastSweep", sweep_as_json(note));
+    }
+    // Appended, and absent unless stale, for the reason `lastSweep` is: a
+    // machine with nothing stale prints the document it printed before this key
+    // existed.
+    if let Some(stale) = &row.stale_image {
+        insert(
+            &mut value,
+            "staleImage",
+            serde_json::Value::String(stale.reference().to_owned()),
+        );
     }
     value
 }
@@ -2710,6 +2767,35 @@ mod tests {
 
         assert!(!document.to_string().contains("lastSweep"), "{document}");
         assert!(outstanding_sweep_notes(&scene.storage).is_empty());
+    }
+
+    #[test]
+    fn a_stale_row_names_its_reference_last_and_the_others_say_nothing() {
+        // devlaunch#673. Appended after every key `wf` already reads, and absent
+        // on a current row, so a machine with nothing stale prints the golden.
+        let scene = Scene::build();
+        let mut rows = scene.rows(Sizes::Skip);
+        let stale = StaleImages::of_pairs([("someone-elses", "ghcr.io/o/img:latest")]);
+        let clean = rows
+            .iter_mut()
+            .find(|row| row.id == scene.id("clean"))
+            .expect("a clean row");
+        clean.stale_image = StaleImages::of_pairs([("clean", "ghcr.io/o/img:old")])
+            .of("clean")
+            .cloned();
+
+        mark_stale_images(&mut rows, &stale);
+        let document = json_document(&rows);
+        let rows = rows_by_id(&document);
+
+        let row = rows["someone-elses"].as_object().expect("an object");
+        assert_eq!(
+            row.iter()
+                .next_back()
+                .map(|(key, value)| (key.as_str(), value)),
+            Some(("staleImage", &serde_json::json!("ghcr.io/o/img:latest")))
+        );
+        assert!(rows[scene.id("clean")].get("staleImage").is_none());
     }
 
     #[test]

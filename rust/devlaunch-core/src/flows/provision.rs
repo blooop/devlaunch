@@ -4,7 +4,7 @@
 //!
 //! `gh` and `claude` are not optional extras for the way these workspaces get
 //! used: `dl` already forwards the host's GitHub login into every container,
-//! which is worth nothing when the container has no `gh` to spend it, and `aid`
+//! which is worth nothing when the container has no `gh` to spend it, and `dla`
 //! exists to run `claude` in there. A guarantee that depends on the repo's own
 //! devcontainer.json is not a guarantee, so the tools come from the invocation —
 //! the same argument [`crate::clients::gh`] makes for the token.
@@ -27,7 +27,8 @@
 //!    ticket of its own.
 //! 2. **A quoting layer.** The scripts are interpolated into `devpod ssh
 //!    --command`, and one of them is interpolated into another (the zellij stage
-//!    is a `bash -c <script>` inside the setup pass). [`quote`] is CPython's
+//!    runs as `( eval <script> )` in a subshell of the setup pass, see
+//!    [`in_subshell`]). [`quote`] is CPython's
 //!    `shlex.quote`, reproduced rather than delegated — see its own note.
 //! 3. **A three-trip flow.** [`provision_tools`] probes, lends and installs, and
 //!    each trip earns the next: a provisioned workspace pays one, a lendable or
@@ -77,9 +78,12 @@ use crate::runner::interrupt;
 use crate::runner::{Exit, OsFailure, Runner};
 use crate::timing;
 
+mod host_trust;
 pub mod verdict_cache;
 
 use verdict_cache::{Observed, VerdictCache};
+
+use crate::clients::devpod_home::DevpodHome;
 
 // ===========================================================================
 // the constants both ends of the pipe are written against
@@ -424,7 +428,7 @@ pub(crate) const REQUIRED_TOOLS: [Tool; 2] = [
 /// and named by construction.
 pub(crate) const ZELLIJ_TOOL: Tool = Tool::new("zellij", "zellij");
 
-/// The other agent `aid` can start (`aid --codex`). A `codex` on PATH is the whole
+/// The other agent `dla` can start (`dla --codex`). A `codex` on PATH is the whole
 /// of what that needs from a container.
 ///
 /// **Not lent from the host, unlike claude, and the size is the reason.** The lending
@@ -536,7 +540,7 @@ impl ZellijSwitch {
 /// one signature are three a caller can swap without the compiler noticing — but
 /// derived from a different kind of fact, which is the part worth reading. The other
 /// two answer environment variables. This one answers **what this launch was asked
-/// to run**: `aid --codex` becomes `dl <ws> -- codex ...`, so the command already
+/// to run**: `dla --codex` becomes `dl <ws> -- codex ...`, so the command already
 /// names the agent and [`crate::flows::launch::RemoteCommand::agent`] already reads
 /// it for the session manager. Installing codex into every workspace on the chance
 /// somebody wants it would be a 244MB package most launches never call, and a
@@ -544,7 +548,7 @@ impl ZellijSwitch {
 /// find out about.
 ///
 /// The consequence worth naming: a workspace first provisioned by `dl <ws>` and then
-/// used by `aid --codex <ws>` is a cache miss in [`verdict_cache`], because the
+/// used by `dla --codex <ws>` is a cache miss in [`verdict_cache`], because the
 /// switches a marker was written under are part of its key. That costs the second
 /// launch one pass — the pass that installs codex — which is exactly what has to
 /// happen and is why the switch belongs in [`Switches`] rather than beside it.
@@ -847,10 +851,10 @@ const LOCAL_BIN_LINE: &str = r#"export PATH="$HOME/.local/bin:$PATH""#;
 /// close that hole, because it only repaints at a prompt and claude overwrites
 /// between prompts.
 ///
-/// `aid` set this variable in the same commit that first named a pane, so the
+/// `dla` set this variable in the same commit that first named a pane, so the
 /// contest was answered the day it was created -- but only as an env prefix on the
 /// claude *it* decided to start, correctly, since a `dl <ws> -- claude ...`
-/// somebody typed themselves is their command and not aid's to rewrite. That left
+/// somebody typed themselves is their command and not dla's to rewrite. That left
 /// every claude a person started for themselves losing the pane name, which is
 /// most of them. Writing it to the login profile keeps that rule and reaches those
 /// sessions anyway: it is not a rewrite of anyone's command, it is the environment
@@ -876,7 +880,7 @@ const CLAUDE_TITLE_EXPORT: &str = "export CLAUDE_CODE_DISABLE_TERMINAL_TITLE=1";
 /// not.
 ///
 /// The id and nothing new: it is the string `dl --ls` prints, devpod is addressed
-/// by and `aid` names its own sessions with, and it has no `/`, which Claude Code's
+/// by and `dla` names its own sessions with, and it has no `/`, which Claude Code's
 /// `SendMessage` refuses in an address. Claude Code replaces the name with a title
 /// taken from the conversation after the first message unless the session was
 /// named explicitly, which only a flag does, and a flag on somebody's own `claude`
@@ -1037,9 +1041,8 @@ const ONBOARDED_TRUSTING_FORMAT: &str =
 /// The key Claude Code's trust gate reads, under `projects{}` keyed by path.
 ///
 /// Spelled once and read twice — [`ONBOARDED_TRUSTING_FORMAT`] writes it as JSON
-/// text and [`TRUST_MERGE_PY`] as a Python string — so a test can hold the two
+/// text and [`host_trust::merge`] as a map key — so a test can hold the two
 /// spellings against this one rather than against each other.
-#[cfg_attr(not(test), allow(dead_code))]
 const TRUST_FLAG_KEY: &str = "hasTrustDialogAccepted";
 
 /// The [`ONBOARDING_STAGE`]'s script: record, in a Claude config directory that has
@@ -1186,8 +1189,9 @@ fn seed_dir_lines() -> Vec<String> {
 /// escape for a quote or a backslash. Recording nothing costs the trust prompt this
 /// exists to close; recording it wrongly costs a corrupt config file.
 ///
-/// [`trust_script`] could escape such a path — `json.dumps` does — and shares the
-/// rule anyway, because the alternative is one workspace trusted or not depending on
+/// The host merge behind [`trust_script`] could escape such a path, and shares the
+/// rule anyway (and checks it again, since it does not take the container's word
+/// for it), because the alternative is one workspace trusted or not depending on
 /// whether its container happened to have a config file already. One rule, and it
 /// errs towards the prompt.
 fn workspace_path_lines() -> Vec<String> {
@@ -1248,7 +1252,7 @@ pub(crate) fn onboarding_script() -> String {
         //
         // `printf` with the JSON as an *argument* in the second, so the stage stays
         // one line's worth of quoting (see [`Stage`]) and no heredoc has to survive
-        // being read by the pass's shell before the nested one sees it. The first
+        // being read by the pass's shell before `eval` reads it again. The first
         // puts the JSON in the *format* and the path in the argument, which is what
         // keeps a path out of the position where it could be read as a format.
         "if [ -n \"$ws\" ]; then".to_owned(),
@@ -1265,86 +1269,6 @@ pub(crate) fn onboarding_script() -> String {
     ]);
     lines.join("\n")
 }
-
-/// The merge [`trust_script`] runs, in Python, over a `.claude.json` that already
-/// exists.
-///
-/// Python because a POSIX shell cannot parse JSON and this file is the host's real
-/// configuration on every mount that shares it. A textual insert has no sound
-/// spelling: putting `"projects"` after the opening brace loses to the original on
-/// `JSON.parse`'s last-key-wins, and putting it before the closing brace wins and
-/// takes every project the user had with it.
-///
-/// Every exit is a *no* except the one write:
-///
-/// - unreadable, not JSON, or not an object — somebody else's file in a shape this
-///   does not understand, and a half-understood config is not one to rewrite. Also
-///   what a read that raced Claude Code's own whole-file rewrite looks like.
-/// - already true — the commonest case after the first launch, and the one that
-///   makes running this on every pass free.
-///
-/// `realpath` first, so a `.claude.json` that is a symlink into a mount is written
-/// *through* rather than replaced by a regular file.
-///
-/// **Write to a scratch file and rename, or do not write.** There is no in-place
-/// fallback, and refusing one is the point rather than an omission: writing in place
-/// means truncating first, and the file being truncated is the host's whole Claude
-/// configuration wherever the container shares it. A directory this container may
-/// not create a file in is the shape that reaches it — a read-only mount of the
-/// shared config directory, or a uid mismatch on it — and there the *file* is often
-/// still writable by its owner, so the fallback does not merely fail, it succeeds at
-/// exactly the write that has nowhere to land if it stops halfway.
-///
-/// What it costs is a container whose `.claude.json` is bind-mounted as a *file*
-/// rather than reached through its directory: the rename cannot replace a mount
-/// point, so that container gets the prompt. It is the shape this repo's own feature
-/// moved off for the same reason, and it is a stated limit like the missing
-/// `python3` rather than a case worth the host's config to cover.
-const TRUST_MERGE_PY: &str = r#"import json, os, sys, tempfile
-path, key = os.path.realpath(sys.argv[1]), sys.argv[2]
-try:
-    with open(path, encoding="utf-8") as handle:
-        config = json.load(handle)
-except Exception:
-    sys.exit(0)
-if not isinstance(config, dict):
-    sys.exit(0)
-projects = config.get("projects")
-if projects is None:
-    projects = {}
-if not isinstance(projects, dict):
-    sys.exit(0)
-entry = projects.get(key)
-if entry is None:
-    entry = {}
-if not isinstance(entry, dict):
-    sys.exit(0)
-if entry.get("hasTrustDialogAccepted") is True:
-    sys.exit(0)
-entry["hasTrustDialogAccepted"] = True
-projects[key] = entry
-config["projects"] = projects
-body = json.dumps(config, indent=2, ensure_ascii=False)
-scratch = None
-try:
-    fd, scratch = tempfile.mkstemp(dir=os.path.dirname(path) or ".")
-    with os.fdopen(fd, "w", encoding="utf-8") as opened:
-        opened.write(body)
-    before = os.stat(path)
-    os.chmod(scratch, before.st_mode & 0o7777)
-    try:
-        os.chown(scratch, before.st_uid, before.st_gid)
-    except OSError:
-        pass
-    os.replace(scratch, path)
-except OSError:
-    if scratch is not None:
-        try:
-            os.unlink(scratch)
-        except OSError:
-            pass
-    sys.exit(0)
-"#;
 
 /// The [`TRUST_STAGE`]'s script: record that this workspace's own directory is one
 /// Claude Code may read without asking first.
@@ -1398,38 +1322,55 @@ except OSError:
 /// pinned at it, which is exactly the shape this repository's own claude-code
 /// feature has. There the file is always there, always has the host's real
 /// configuration in it, and the write has to add one key and leave every other byte
-/// alone. See [`TRUST_MERGE_PY`] for how, and for why the shell cannot.
+/// alone.
+///
+/// # Why the container only reports, and the host writes
+///
+/// A POSIX shell cannot parse JSON, and a textual insert has no sound spelling:
+/// putting `"projects"` after the opening brace loses to the original on
+/// `JSON.parse`'s last-key-wins, and putting it before the closing brace wins and
+/// takes every project the user had with it. This stage used to run the merge with
+/// `python3` in the container, and the default image (`python_template`) has none,
+/// so every workspace opened from it asked again.
+///
+/// So the stage prints three marked lines and writes nothing: the directory its
+/// config is in, as named and resolved, and the folder it stands in, resolved.
+/// [`host_trust::record`] reads them on the host, where `dl` always has a JSON
+/// parser, and merges only where `docker inspect` shows that directory is one of the
+/// host's own Claude directories mounted read-write, and that folder is the workspace
+/// folder devpod recorded. See [`host_trust::target`] for the whole rule, and why the
+/// host takes no line on the container's word.
 ///
 /// # What it does not promise
 ///
-/// **A container without `python3` gets nothing, and says so by doing nothing.** The
-/// stage exits 0, because the state it leaves behind is the state before it: the
-/// prompt appears, exactly as it does today. An interpreter installed for this would
-/// be a package on every cold launch to spare one keypress, and a stage that failed
-/// would put a warning on every launch of an image that is working correctly.
+/// **A container whose config directory is its own, and that already had a config
+/// file, gets nothing.** The seed covers a container whose file is new; the host can
+/// reach only a file that lives on the host. An image that bakes its own
+/// `.claude.json` in keeps the prompt, exactly as it had before the stage existed,
+/// and nothing is said about it.
 pub(crate) fn trust_script() -> String {
     let mut lines = vec!["set -u".to_owned()];
     lines.extend(seed_dir_lines());
     lines.extend([
-        "file=\"$dir/.claude.json\"".to_owned(),
         // `-f` and not `-e`: absent is [`onboarding_script`]'s case, and it has
-        // already run in this pass — this stage is behind it precisely so that the
-        // file it may have just written is found here rather than merged into twice.
-        // A dangling symlink is `-f` false as well, which is the same answer for the
-        // same reason: there is nothing there to merge with, and following it would
-        // be the write the seed's own guard exists to prevent.
-        "if [ ! -f \"$file\" ]; then exit 0; fi".to_owned(),
-        // Nothing installed for this, and nothing warned about: see the note above.
-        "if ! command -v python3 >/dev/null 2>&1; then exit 0; fi".to_owned(),
+        // already run in this pass. A dangling symlink is `-f` false as well:
+        // there is nothing there to merge with.
+        "if [ ! -f \"$dir/.claude.json\" ]; then exit 0; fi".to_owned(),
     ]);
     lines.extend(workspace_path_lines());
     lines.extend([
         "if [ -z \"$ws\" ]; then exit 0; fi".to_owned(),
-        // The program through a variable rather than inline, so the `-c` argument is
-        // one word to the nested shell whatever the program contains, and the two
-        // paths stay `argv` rather than becoming text in it.
-        format!("prog={}", quote(TRUST_MERGE_PY)),
-        "python3 -c \"$prog\" \"$file\" \"$ws\"".to_owned(),
+        // Both spellings, because `docker inspect` reports a mount point as it was
+        // asked for, links left in: a mount at the name the container uses matches
+        // `$dir`, and one at the directory a link leads to matches `$cfg`.
+        "cfg=$(readlink -f \"$dir\" 2>/dev/null || true)".to_owned(),
+        "if [ -z \"$cfg\" ]; then exit 0; fi".to_owned(),
+        format!("echo \"{PROBE_MARK} {} $cfg\"", host_trust::TRUST_DIR_KEY),
+        format!(
+            "echo \"{PROBE_MARK} {} $dir\"",
+            host_trust::TRUST_DIR_WRITTEN_KEY
+        ),
+        format!("echo \"{PROBE_MARK} {} $ws\"", host_trust::TRUST_PATH_KEY),
     ]);
     lines.join("\n")
 }
@@ -2199,6 +2140,36 @@ impl Stage {
     }
 }
 
+/// A multi-line stage script as one command, run in a subshell of the pass.
+///
+/// A subshell and not a nested `bash -c`, because a new bash reads `$BASH_ENV`
+/// when it starts and the subshell does not. An image may point that variable at
+/// a heavy shell profile (for example a ROS environment). On one such image a
+/// read inside a `devpod ssh` session costs about 1.1s. A default cold launch
+/// runs four stages (session name, title, onboarding and trust; zellij and codex
+/// are off by default), and a bash for each made the setup trip about 4.2s
+/// slower, measured over six cold launches of that image. The subshell inherits the environment the pass already loaded,
+/// which is the environment the stages were reading anyway.
+///
+/// The trade: a stage does not start in a clean shell. It inherits everything the
+/// login profile left in the pass: shell options (`set -u`, `set -C`,
+/// `pipefail`), unexported and readonly variables, functions and aliases. So a
+/// stage must assign a variable before it reads it (or read it as `${X:-}`), must
+/// not assign a name a profile may make readonly, and must not trust
+/// `command -v` alone: a profile `zellij()` wrapper makes it succeed, so the
+/// stage skips its install. That last case is accepted as unlikely, because a
+/// profile wrapper with no binary behind it is rare.
+///
+/// `eval` of one quoted word, rather than the script pasted between parentheses,
+/// keeps what the nested bash gave each stage: the script is parsed when the stage
+/// runs, so a script that will not parse fails its own stage and not the whole
+/// pass, and an `exit`, a `set -u` or a `set -C` in it ends at the closing
+/// parenthesis. `the_pass_reads_the_images_bash_env_once_however_many_stages_it_runs`
+/// pins the count.
+fn in_subshell(script: &str) -> String {
+    format!("( eval {} )", quote(script))
+}
+
 /// The stages one setup pass runs in `workspace`, in order.
 ///
 /// Built per pass rather than declared as a constant because a stage's command
@@ -2268,19 +2239,16 @@ pub(crate) fn setup_stages(
         // and the stage above usually cannot set one. Gated on nothing, like the
         // hostname and unlike the title: `DEVLAUNCH_NO_TITLE` turns off what dl
         // puts on the terminal, and did not ask for a session other agents cannot
-        // find. A nested `bash -c` for the title stage's reason, a stage being one
-        // line and this being several.
+        // find. In a subshell for the title stage's reason, a stage being one line
+        // and this being several.
         Stage::new(
             SESSION_NAME_STAGE,
-            format!(
-                "bash -c {}",
-                quote(
-                    &[
-                        profile_resolution("$HOME"),
-                        profile_prepend(&remote_control_prefix_line(workspace), None),
-                    ]
-                    .join("\n")
-                )
+            in_subshell(
+                &[
+                    profile_resolution("$HOME"),
+                    profile_prepend(&remote_control_prefix_line(workspace), None),
+                ]
+                .join("\n"),
             ),
         )
         // Quieter for the title stage's reason: a profile that cannot be written
@@ -2290,9 +2258,10 @@ pub(crate) fn setup_stages(
     if let (ToolsSwitch::Install, ZellijSwitch::Install) = (tools, zellij) {
         stages.push(Stage::new(
             ZELLIJ_STAGE,
-            // A nested `bash -c` because a stage is interpolated into
-            // `if <command>; then`, which is one line, and this script is not. It
-            // inherits the pass's exported PATH rather than sourcing the profile
+            // In a subshell because a stage is interpolated into
+            // `if <command>; then`, which is one line, and this script is not
+            // ([`in_subshell`] says why not a nested bash). It inherits the pass's
+            // exported PATH rather than sourcing the profile
             // again: the pass is already a login shell, so an installed zellij is
             // on PATH here, and a second `-l` would re-run a chatty image's
             // profile on every launch.
@@ -2304,11 +2273,11 @@ pub(crate) fn setup_stages(
             // /dev/null because the setup pass captures stdout: an install
             // redirected into that buffer is a cold launch that looks hung with
             // nothing to show for it.
-            format!("bash -c {} >&2", quote(&zellij_script())),
+            format!("{} >&2", in_subshell(&zellij_script())),
         ));
     }
     if let (ToolsSwitch::Install, CodexSwitch::Install) = (tools, codex) {
-        // Nested `bash -c`, redirected whole to stderr, for the zellij stage's two
+        // In a subshell, redirected whole to stderr, for the zellij stage's two
         // reasons: a stage is interpolated into `if <command>; then` and this script
         // is more than one line, and pixi is loud enough that its progress on the
         // probe's stdout is one unlucky line from being read as protocol.
@@ -2318,14 +2287,14 @@ pub(crate) fn setup_stages(
         // override a machine that has turned provisioning off.
         stages.push(Stage::new(
             CODEX_STAGE,
-            format!("bash -c {} >&2", quote(&codex_script())),
+            format!("{} >&2", in_subshell(&codex_script())),
         ));
     }
     if let Some(title) = title {
         stages.push(
             Stage::new(
                 TITLE_STAGE,
-                // Several statements, so a nested `bash -c` for the reason the
+                // Several statements, so a subshell for the reason the
                 // zellij stage has one: a stage is interpolated into
                 // `if <command>; then`, which is one line. The profile is resolved
                 // and appended to exactly as the PATH writers do it, so every edit
@@ -2337,16 +2306,13 @@ pub(crate) fn setup_stages(
                 // `DEVLAUNCH_NO_TITLE` is the honest owner of all three. Somebody
                 // who turned dl's naming off did not ask for claude's to go with
                 // it, and nothing in a container would tell them why it had.
-                format!(
-                    "bash -c {}",
-                    quote(
-                        &[
-                            profile_resolution("$HOME"),
-                            profile_prepend(&profile_title_line(title), None),
-                            profile_prepend(CLAUDE_TITLE_EXPORT, None),
-                        ]
-                        .join("\n")
-                    )
+                in_subshell(
+                    &[
+                        profile_resolution("$HOME"),
+                        profile_prepend(&profile_title_line(title), None),
+                        profile_prepend(CLAUDE_TITLE_EXPORT, None),
+                    ]
+                    .join("\n"),
                 ),
             )
             // Quieter for the hostname stage's reason: an image that will not let
@@ -2364,7 +2330,7 @@ pub(crate) fn setup_stages(
     // reaches its login screen because there is no credential rather than because
     // a flag was missing.
     //
-    // A nested `bash -c` for the zellij stage's reason: a stage is interpolated into
+    // In a subshell for the zellij stage's reason: a stage is interpolated into
     // `if <command>; then`, which is one line, and this script is not. Not
     // redirected, unlike that one, because nothing in this script writes to
     // *stdout*, which is the stream the outcome protocol shares. `mkdir` and the
@@ -2372,21 +2338,17 @@ pub(crate) fn setup_stages(
     // complaint belongs.
     stages.push(Stage::new(
         ONBOARDING_STAGE,
-        format!("bash -c {}", quote(&onboarding_script())),
+        in_subshell(&onboarding_script()),
     ));
-    // Behind the seed and gated on nothing either, for the seed's reasons and one of
-    // its own: the two write the same file, and this one is the half that reaches a
-    // file already there. Behind, so that a file the seed just created is found here
-    // with the entry already in it and this exits without a second write.
+    // Behind the seed and gated on nothing either, for the seed's reasons. It writes
+    // nothing: it reports a config file that is already there, and the host merges.
+    // Behind, so that a file the seed just created is reported with the entry
+    // already in it, and the host's merge finds it true and writes nothing.
     //
-    // A nested `bash -c` for the zellij stage's reason, and unredirected for the
-    // seed's: nothing in this script writes to stdout, which is the stream the
-    // outcome protocol shares, and python3's complaint about a file it could not
-    // write belongs on stderr where a stage's complaints go.
-    stages.push(Stage::new(
-        TRUST_STAGE,
-        format!("bash -c {}", quote(&trust_script())),
-    ));
+    // In a subshell for the zellij stage's reason, and unredirected because its
+    // whole output is the three marked lines the host reads off the outcome
+    // protocol's stdout (see [`host_trust::record`]).
+    stages.push(Stage::new(TRUST_STAGE, in_subshell(&trust_script())));
     stages
 }
 
@@ -2570,14 +2532,28 @@ pub struct HostLayout {
     pub(crate) home: PathBuf,
     /// What a PATH search for `gh` answered, if anything.
     pub(crate) gh_on_path: Option<PathBuf>,
+    /// The directory this machine's Claude Code keeps its config in when
+    /// `$CLAUDE_CONFIG_DIR` names one. One of the two host directories the trust
+    /// merge may write into; see [`host_trust::target`].
+    pub(crate) claude_dir: Option<PathBuf>,
+    /// devpod's records, which say which container is this workspace's and which
+    /// clone it mounts. `None` where they cannot be found, and then no trust is
+    /// merged on the host.
+    pub(crate) devpod_home: Option<DevpodHome>,
 }
 
 impl HostLayout {
-    /// This machine, as `Path.home()` and `shutil.which("gh")` read it.
-    pub fn from_env() -> Option<Self> {
+    /// This machine, as `Path.home()` and `shutil.which("gh")` read it, with
+    /// devpod's records where the caller found them.
+    pub fn from_env(devpod_home: Option<DevpodHome>) -> Option<Self> {
         Some(Self {
             home: crate::osext::home_dir()?,
             gh_on_path: which("gh"),
+            // A path, so read as bytes: see `clients::claude`'s `HostEnv`.
+            claude_dir: std::env::var_os("CLAUDE_CONFIG_DIR")
+                .filter(|value| !value.is_empty())
+                .map(PathBuf::from),
+            devpod_home,
         })
     }
 }
@@ -3261,9 +3237,7 @@ fn run_the_pass(
     observed: Option<Observed>,
     events: &mut dyn Notices<ProvisionEvent>,
 ) -> Result<Pass, DevpodMissing> {
-    let host_home = host.and_then(|layout| layout.home.to_str());
-
-    let found = match setup_pass(runner, workspace, switches, title, host_home, events) {
+    let found = match setup_pass(runner, workspace, switches, title, host, events) {
         Ok(found) => found,
         Err(refusal) => {
             // On this route out too, and that was the defect: a trip devpod refused
@@ -3392,10 +3366,12 @@ fn setup_pass(
     switches: Switches,
     title: Option<&str>,
     // This machine's home directory, which only the host knows and
-    // `cfg_dir_is_foreign` needs.
-    host_home: Option<&str>,
+    // `cfg_dir_is_foreign` needs, and the facts the trust merge checks the
+    // container's report against.
+    host: Option<&HostLayout>,
     events: &mut dyn Notices<ProvisionEvent>,
 ) -> Result<PassReport, NotRun> {
+    let host_home = host.and_then(|layout| layout.home.to_str());
     let stages = setup_stages(
         workspace,
         switches.tools,
@@ -3422,6 +3398,12 @@ fn setup_pass(
             claude: None,
             claude_mount: ClaudeMountFacts::default(),
         });
+    }
+    // The trust stage's half that needs a JSON parser, done here on the host where
+    // there always is one. Its outcome is not the pass's: like the stage, every
+    // refusal leaves the workspace with the prompt it would have had anyway.
+    if let Some(host) = host {
+        host_trust::record(runner, workspace, report, host);
     }
     Ok(PassReport {
         tools: ProbeResult::parse(report),
@@ -3596,6 +3578,7 @@ mod tests {
     use std::sync::Mutex;
 
     use super::*;
+    use devlaunch_test_support::{Call, FakeRunner, Response, Unscripted};
     // The other reader of the one zellij signal, so the drift test can ask both.
     use crate::flows::launch;
     use crate::runner::{CapturedText, DetachOutcome, Invocation, Outcome, SpawnSpec, StdinPlan};
@@ -3770,6 +3753,10 @@ grep -qxF '# devlaunch: 63c662ba0560' "$PROFILE" 2>/dev/null || printf '%s\n' '#
     /// The hostname stage's snippet, and the zellij stage's — the second carrying a
     /// whole quoted script, which is where Python's `shlex.quote` and the `shlex`
     /// crate's disagree about bytes and this module's [`quote`] does not.
+    ///
+    /// The zellij stage's bytes are Python's quoting of its script, inside the
+    /// `( eval … )` that replaced Python's `bash -c` (see [`in_subshell`]). The
+    /// quoted word is the part these goldens exist for, and it has not moved.
     const PYTHON_HOSTNAME_STAGE: &str = r#"if sudo hostname myws; then
   echo "devlaunch-probe stage hostname ok"
 else
@@ -3778,11 +3765,11 @@ fi"#;
 
     /// The session-name stage's snippet for `myws`, spelled out. Not a `PYTHON_`
     /// golden: the stage is newer than the Python tree.
-    const SESSION_NAME_STAGE_SNIPPET: &str = r#"if bash -c 'if [ -f "$HOME/.bash_profile" ]; then PROFILE="$HOME/.bash_profile"
+    const SESSION_NAME_STAGE_SNIPPET: &str = r#"if ( eval 'if [ -f "$HOME/.bash_profile" ]; then PROFILE="$HOME/.bash_profile"
 elif [ -f "$HOME/.bash_login" ]; then PROFILE="$HOME/.bash_login"
 else PROFILE="$HOME/.profile"
 fi
-grep -qxF '"'"'# devlaunch: 52224b6588f3'"'"' "$PROFILE" 2>/dev/null || printf '"'"'%s\n'"'"' '"'"'# devlaunch: 52224b6588f3'"'"' '"'"'export CLAUDE_REMOTE_CONTROL_SESSION_NAME_PREFIX=myws'"'"' >> "$PROFILE"'; then
+grep -qxF '"'"'# devlaunch: 52224b6588f3'"'"' "$PROFILE" 2>/dev/null || printf '"'"'%s\n'"'"' '"'"'# devlaunch: 52224b6588f3'"'"' '"'"'export CLAUDE_REMOTE_CONTROL_SESSION_NAME_PREFIX=myws'"'"' >> "$PROFILE"' ); then
   echo "devlaunch-probe stage session-name ok"
 else
   echo "devlaunch-probe stage session-name failed $?"
@@ -3793,7 +3780,7 @@ fi"#;
     /// and the reason it is a literal anyway is the reason those are — it carries a
     /// whole quoted script, so a quoting layer that merely *worked* would change
     /// these bytes without failing anything else.
-    const ONBOARDING_STAGE_SNIPPET: &str = r#"if bash -c 'set -u
+    const ONBOARDING_STAGE_SNIPPET: &str = r#"if ( eval 'set -u
 dir="${CLAUDE_CONFIG_DIR:-}"
 if [ -z "$dir" ]; then
   dir="${HOME:-}"
@@ -3813,26 +3800,24 @@ if [ -n "$ws" ]; then
   printf '"'"'{"hasCompletedOnboarding":true,"projects":{"%s":{"hasTrustDialogAccepted":true}}}\n'"'"' "$ws" > "$dir/.claude.json"
 else
   printf '"'"'%s\n'"'"' '"'"'{"hasCompletedOnboarding":true}'"'"' > "$dir/.claude.json"
-fi'; then
+fi' ); then
   echo "devlaunch-probe stage onboarding ok"
 else
   echo "devlaunch-probe stage onboarding failed $?"
 fi"#;
 
-    /// The trust stage's snippet, spelled out for the reason the one above it is,
-    /// and with more riding on it: this one carries a Python program through two
-    /// quoting layers, so it is the place in this module where a quoting change is
-    /// likeliest to be silently survivable and least likely to be harmless.
-    const TRUST_STAGE_SNIPPET: &str = r#"if bash -c 'set -u
+    /// The trust stage's snippet, spelled out for the reason the one above it is.
+    /// It reports and writes nothing, so what rides on it is the three marked lines
+    /// the host reads: a quoting change that moved them would leave every workspace
+    /// with the prompt and say nothing.
+    const TRUST_STAGE_SNIPPET: &str = r#"if ( eval 'set -u
 dir="${CLAUDE_CONFIG_DIR:-}"
 if [ -z "$dir" ]; then
   dir="${HOME:-}"
   if [ -z "$dir" ]; then exit 0; fi
 fi
 case "$dir" in /*) ;; *) exit 0 ;; esac
-file="$dir/.claude.json"
-if [ ! -f "$file" ]; then exit 0; fi
-if ! command -v python3 >/dev/null 2>&1; then exit 0; fi
+if [ ! -f "$dir/.claude.json" ]; then exit 0; fi
 ws=$(pwd -P 2>/dev/null || true)
 case "$ws" in /*) ;; *) ws= ;; esac
 case "$ws" in *[!-a-zA-Z0-9_/.@+]*) ws= ;; esac
@@ -3840,58 +3825,17 @@ home=$(readlink -f "${HOME:-}" 2>/dev/null || true)
 if [ "$ws" = / ] || { [ -n "$home" ] && [ "$ws" = "$home" ]; }; then ws=; fi
 if [ ! -e "$ws/.git" ]; then ws=; fi
 if [ -z "$ws" ]; then exit 0; fi
-prog='"'"'import json, os, sys, tempfile
-path, key = os.path.realpath(sys.argv[1]), sys.argv[2]
-try:
-    with open(path, encoding="utf-8") as handle:
-        config = json.load(handle)
-except Exception:
-    sys.exit(0)
-if not isinstance(config, dict):
-    sys.exit(0)
-projects = config.get("projects")
-if projects is None:
-    projects = {}
-if not isinstance(projects, dict):
-    sys.exit(0)
-entry = projects.get(key)
-if entry is None:
-    entry = {}
-if not isinstance(entry, dict):
-    sys.exit(0)
-if entry.get("hasTrustDialogAccepted") is True:
-    sys.exit(0)
-entry["hasTrustDialogAccepted"] = True
-projects[key] = entry
-config["projects"] = projects
-body = json.dumps(config, indent=2, ensure_ascii=False)
-scratch = None
-try:
-    fd, scratch = tempfile.mkstemp(dir=os.path.dirname(path) or ".")
-    with os.fdopen(fd, "w", encoding="utf-8") as opened:
-        opened.write(body)
-    before = os.stat(path)
-    os.chmod(scratch, before.st_mode & 0o7777)
-    try:
-        os.chown(scratch, before.st_uid, before.st_gid)
-    except OSError:
-        pass
-    os.replace(scratch, path)
-except OSError:
-    if scratch is not None:
-        try:
-            os.unlink(scratch)
-        except OSError:
-            pass
-    sys.exit(0)
-'"'"'
-python3 -c "$prog" "$file" "$ws"'; then
+cfg=$(readlink -f "$dir" 2>/dev/null || true)
+if [ -z "$cfg" ]; then exit 0; fi
+echo "devlaunch-probe trustdir $cfg"
+echo "devlaunch-probe trustdirwritten $dir"
+echo "devlaunch-probe trustpath $ws"' ); then
   echo "devlaunch-probe stage trust ok"
 else
   echo "devlaunch-probe stage trust failed $?"
 fi"#;
 
-    const PYTHON_ZELLIJ_STAGE: &str = r#"if bash -c 'set -u
+    const PYTHON_ZELLIJ_STAGE: &str = r#"if ( eval 'set -u
 failed=0
 if command -v zellij >/dev/null 2>&1; then exit 0; fi
 export PIXI_HOME="$HOME/.devlaunch/pixi"
@@ -3909,7 +3853,7 @@ elif [ -f "$HOME/.bash_login" ]; then PROFILE="$HOME/.bash_login"
 else PROFILE="$HOME/.profile"
 fi
 grep -qxF '"'"'# devlaunch: 87ccd356540b'"'"' "$PROFILE" 2>/dev/null || printf '"'"'%s\n'"'"' '"'"'# devlaunch: 87ccd356540b'"'"' '"'"'export PATH="$HOME/.devlaunch/pixi/bin:$PATH"'"'"' >> "$PROFILE" || failed=1
-exit "$failed"' >&2; then
+exit "$failed"' ) >&2; then
   echo "devlaunch-probe stage zellij ok"
 else
   echo "devlaunch-probe stage zellij failed $?"
@@ -4255,6 +4199,8 @@ fi
         HostLayout {
             home: PathBuf::from("/nonexistent/devlaunch-has-nothing-here"),
             gh_on_path: None,
+            claude_dir: None,
+            devpod_home: None,
         }
     }
 
@@ -4267,6 +4213,8 @@ fi
         HostLayout {
             home,
             gh_on_path: Some(gh),
+            claude_dir: None,
+            devpod_home: None,
         }
     }
 
@@ -4787,7 +4735,7 @@ fi
     }
 
     #[test]
-    fn the_codex_stage_is_one_word_the_pass_shell_hands_to_a_nested_bash() {
+    fn the_codex_stage_is_one_word_the_pass_shell_evals_in_a_subshell() {
         let stages = setup_stages(
             "myws",
             ToolsSwitch::Install,
@@ -4804,9 +4752,10 @@ fi
         assert_eq!(
             words,
             vec![
-                "bash".to_owned(),
-                "-c".to_owned(),
+                "(".to_owned(),
+                "eval".to_owned(),
                 codex_script(),
+                ")".to_owned(),
                 // The stage redirects itself, because it cannot be redirected from
                 // outside: `stage_snippet` interpolates it into `if <command>; then`.
                 ">&2".to_owned(),
@@ -4815,9 +4764,9 @@ fi
     }
 
     #[test]
-    fn the_zellij_stage_is_one_word_the_pass_shell_hands_to_a_nested_bash() {
+    fn the_zellij_stage_is_one_word_the_pass_shell_evals_in_a_subshell() {
         // The stage is interpolated into `if <command>; then`, so the quoting has to
-        // survive being read by the *pass's* shell before the nested bash sees it.
+        // survive being read by the *pass's* shell before `eval` reads it again.
         let stages = setup_stages(
             "myws",
             ToolsSwitch::Install,
@@ -4834,9 +4783,10 @@ fi
         assert_eq!(
             words,
             vec![
-                "bash".to_owned(),
-                "-c".to_owned(),
+                "(".to_owned(),
+                "eval".to_owned(),
                 zellij_script(),
+                ")".to_owned(),
                 ">&2".to_owned(),
             ]
         );
@@ -5979,11 +5929,10 @@ fi
         // reach them by, and present under every combination of the two switches:
         // seeding a boolean is not tool provisioning, so neither switch owns it.
         //
-        // In this order, and the order is load-bearing rather than cosmetic: the seed
-        // creates the file where there is none and the merge reaches one already
-        // there, so a merge in front of the seed would find nothing on every cold
-        // launch and the seed behind it would then write the entry anyway. Behind, it
-        // finds the entry already true and exits without a second write.
+        // In this order: the seed creates the file where there is none, and the
+        // trust stage reports only a file already there. Behind the seed, it reports
+        // the file the seed just made, and the host's merge finds the entry already
+        // true and writes nothing.
         for (tools, zellij) in [
             (ToolsSwitch::Install, ZellijSwitch::Install),
             (ToolsSwitch::Skip, ZellijSwitch::Install),
@@ -6008,12 +5957,10 @@ fi
     }
 
     #[test]
-    fn the_claude_config_stages_are_one_word_the_pass_shell_hands_to_a_nested_bash() {
+    fn the_claude_config_stages_are_one_word_the_pass_shell_evals_in_a_subshell() {
         // The zellij stage's property, for the zellij stage's reason: the quoting has
-        // to survive being read by the *pass's* shell before the nested bash sees a
-        // script with quotes and braces of its own in it. The trust stage asks more of
-        // it than any other — its script carries a Python program, itself
-        // single-quoted, inside the single-quoted script.
+        // to survive being read by the *pass's* shell before `eval` reads a
+        // script with quotes and braces of its own in it.
         let stages = setup_stages(
             "myws",
             ToolsSwitch::Skip,
@@ -6032,7 +5979,7 @@ fi
                 .command;
             assert_eq!(
                 shlex::split(command).expect("a stage a shell can read"),
-                vec!["bash".to_owned(), "-c".to_owned(), script],
+                vec!["(".to_owned(), "eval".to_owned(), script, ")".to_owned()],
                 "{}",
                 name.as_str()
             );
@@ -6243,6 +6190,343 @@ fi
     // the trust stage
     // =======================================================================
 
+    /// A [`FakeRunner`] that answers `docker inspect` with `mounts` and `exit`.
+    /// A `devpod` spawn still gets the fake's devpod answer, and any other spawn
+    /// fails the test, so each test pins its calls with `runner.argvs()`.
+    fn docker_inspect_answering(mounts: String, exit: i32) -> FakeRunner {
+        let fake = FakeRunner::new().with_unscripted(Unscripted::Panic);
+        fake.script(
+            ["docker", "inspect"],
+            Response::Ran {
+                exit: Exit::Code(exit),
+                stdout: mounts,
+                stderr: String::new(),
+            },
+        );
+        fake
+    }
+
+    /// The bencher shape, on one machine: a host home whose `~/.claude` holds the
+    /// host's config, a clone under the host's cache, and a "container" side whose
+    /// config directory and workspace folder `docker inspect` says are mounts of the
+    /// two. The container's copy of the config is a separate file here, so a write
+    /// that lands in the host's file can only have been the host's.
+    struct SharedConfigWorld {
+        scratch: tempfile::TempDir,
+        host_home: PathBuf,
+        clone: PathBuf,
+        container_config: PathBuf,
+        container_workspace: PathBuf,
+        devpod: crate::clients::devpod_home::ScratchHome,
+    }
+
+    const SHARED_WS: &str = "r-main-abcd";
+
+    impl SharedConfigWorld {
+        fn new(config: &str) -> Self {
+            let scratch = tempfile::tempdir().expect("a scratch dir");
+            let root = fs::canonicalize(scratch.path()).expect("a resolved scratch dir");
+            let host_home = root.join("host");
+            let clone = host_home.join(".cache/devlaunch/repos/o/r").join(SHARED_WS);
+            let container_config = root.join("ctr/home/vscode/.claude");
+            let container_workspace = root.join("ctr/workspaces").join(SHARED_WS);
+            for dir in [&host_home.join(".claude"), &clone, &container_config] {
+                fs::create_dir_all(dir).expect("a directory");
+            }
+            fs::create_dir_all(container_workspace.join(".git")).expect("a workspace folder");
+            fs::write(host_home.join(".claude/.claude.json"), config).expect("the host's config");
+            fs::write(container_config.join(".claude.json"), config).expect("the mount's view");
+
+            let devpod =
+                crate::clients::devpod_home::devpod_home_with(&[("default", SHARED_WS, Some(()))]);
+            let world = Self {
+                scratch,
+                host_home,
+                clone,
+                container_config,
+                container_workspace,
+                devpod,
+            };
+            world.record_up("c0ffee", world.clone.to_str().expect("a path"));
+            world
+        }
+
+        /// Write devpod's record of the `up` as naming `container` and `clone`.
+        fn record_up(&self, container: &str, clone: &str) {
+            self.record_up_at(container, clone, &self.container_workspace);
+        }
+
+        /// The same, with `folder` as the workspace folder in the container.
+        fn record_up_at(&self, container: &str, clone: &str, folder: &Path) {
+            fs::write(
+                self.devpod.result("default", SHARED_WS),
+                serde_json::json!({
+                    "ContainerDetails": {"ID": container},
+                    "SubstitutionContext": {
+                        "LocalWorkspaceFolder": clone,
+                        "ContainerWorkspaceFolder": folder,
+                    },
+                })
+                .to_string(),
+            )
+            .expect("devpod's result");
+        }
+
+        fn mounts(&self) -> String {
+            serde_json::json!([
+                {"Type": "bind", "Source": self.clone, "Destination": self.container_workspace,
+                 "Mode": "", "RW": true, "Propagation": "rprivate"},
+                {"Type": "bind", "Source": self.host_home.join(".claude"),
+                 "Destination": self.container_config, "Mode": "", "RW": true,
+                 "Propagation": "rprivate"},
+            ])
+            .to_string()
+        }
+
+        fn host(&self) -> HostLayout {
+            HostLayout {
+                home: self.host_home.clone(),
+                gh_on_path: None,
+                claude_dir: None,
+                devpod_home: Some((*self.devpod).clone()),
+            }
+        }
+
+        /// The onboarding and trust stages, run "in the container" under a PATH
+        /// with no python3 on it, and the report the pass would have sent back.
+        fn run_the_stages(&self) -> String {
+            self.run_the_stages_in(&self.container_workspace)
+        }
+
+        /// The same, standing in `dir` rather than the workspace's mount point.
+        fn run_the_stages_in(&self, dir: &Path) -> String {
+            let stages: Vec<Stage> = setup_stages(
+                SHARED_WS,
+                ToolsSwitch::Skip,
+                ZellijSwitch::Skip,
+                CodexSwitch::Skip,
+                None,
+            )
+            .into_iter()
+            .filter(|stage| stage.name == ONBOARDING_STAGE || stage.name == TRUST_STAGE)
+            .collect();
+            let sysbin = sysbin(self.scratch.path(), &["readlink", "mkdir"]);
+            assert!(!sysbin.join("python3").exists());
+            let ran = Command::new(bash())
+                .arg("-c")
+                .arg(setup_script(&stages))
+                .current_dir(dir)
+                .env_clear()
+                .env("HOME", self.scratch.path().join("ctr/home/vscode"))
+                .env("CLAUDE_CONFIG_DIR", &self.container_config)
+                .env("PATH", &sysbin)
+                .output()
+                .expect("bash ran");
+            assert!(
+                ran.status.success(),
+                "{}",
+                String::from_utf8_lossy(&ran.stderr)
+            );
+            let report = String::from_utf8_lossy(&ran.stdout).into_owned();
+            assert_eq!(
+                stage_outcomes(&report, &stages)
+                    .into_iter()
+                    .map(|outcome| outcome.result)
+                    .collect::<Vec<_>>(),
+                vec![StageResult::Ok, StageResult::Ok],
+                "{report}\n{}",
+                String::from_utf8_lossy(&ran.stderr)
+            );
+            report
+        }
+
+        /// The host's config file, byte for byte: what a refusal must leave alone.
+        fn host_config_bytes(&self) -> Vec<u8> {
+            fs::read(self.host_home.join(".claude/.claude.json")).expect("the host's config")
+        }
+
+        fn host_config(&self) -> serde_json::Value {
+            serde_json::from_str(
+                &fs::read_to_string(self.host_home.join(".claude/.claude.json"))
+                    .expect("the host's config"),
+            )
+            .expect("JSON")
+        }
+    }
+
+    #[test]
+    fn a_container_without_python3_sharing_the_hosts_config_ends_up_trusted() {
+        // The bug: the merge ran with python3 in the container, and the default
+        // image has none, so every new workspace asked "Do you trust the files in
+        // this folder?". The container now only reports, and the host merges.
+        let world = SharedConfigWorld::new(r#"{"hasCompletedOnboarding":true}"#);
+        let report = world.run_the_stages();
+        let runner = docker_inspect_answering(world.mounts(), 0);
+
+        host_trust::record(&runner, SHARED_WS, &report, &world.host());
+
+        let key = world
+            .container_workspace
+            .to_str()
+            .expect("a path")
+            .replace('/', "~1");
+        assert_eq!(
+            world
+                .host_config()
+                .pointer(&format!("/projects/{key}/hasTrustDialogAccepted")),
+            Some(&true.into())
+        );
+        assert_eq!(
+            runner.argvs(),
+            [inspect_of_c0ffee()],
+            "the container devpod recorded, and nothing else"
+        );
+    }
+
+    #[test]
+    fn a_workspace_folder_at_a_submodule_inside_the_clone_is_trusted_end_to_end() {
+        // A devcontainer.json `workspaceFolder` may name a folder inside the clone,
+        // and the pass reports it when it holds its own `.git`: the seed's floor is
+        // `-e "$ws/.git"`, which a submodule's `.git` file passes. So devpod's
+        // recorded folder is a sub-folder of the clone's mount point, and the host
+        // must still trust it.
+        let world = SharedConfigWorld::new(r#"{"hasCompletedOnboarding":true}"#);
+        let sub = world.container_workspace.join("sub");
+        fs::create_dir_all(world.container_workspace.join(".git/modules/sub"))
+            .expect("the submodule's git dir");
+        fs::create_dir_all(&sub).expect("the submodule");
+        fs::write(sub.join(".git"), "gitdir: ../.git/modules/sub\n").expect("its .git file");
+        world.record_up_at("c0ffee", world.clone.to_str().expect("a path"), &sub);
+        let report = world.run_the_stages_in(&sub);
+        let runner = docker_inspect_answering(world.mounts(), 0);
+
+        host_trust::record(&runner, SHARED_WS, &report, &world.host());
+
+        let key = sub.to_str().expect("a path").replace('/', "~1");
+        assert_eq!(
+            world
+                .host_config()
+                .pointer(&format!("/projects/{key}/hasTrustDialogAccepted")),
+            Some(&true.into()),
+            "{report}"
+        );
+        assert_eq!(runner.argvs(), [inspect_of_c0ffee()]);
+    }
+
+    #[test]
+    fn an_up_devpod_recorded_with_no_container_costs_the_host_nothing() {
+        let world = SharedConfigWorld::new(r#"{"hasCompletedOnboarding":true}"#);
+        let report = world.run_the_stages();
+        world.record_up("", world.clone.to_str().expect("a path"));
+        let runner = docker_inspect_answering(world.mounts(), 0);
+
+        let before = world.host_config_bytes();
+
+        host_trust::record(&runner, SHARED_WS, &report, &world.host());
+
+        assert_eq!(
+            world.host_config_bytes(),
+            before,
+            "the host's config was touched"
+        );
+        assert_eq!(
+            runner.argvs(),
+            Vec::<Vec<String>>::new(),
+            "no container to ask about"
+        );
+    }
+
+    #[test]
+    fn an_up_devpod_recorded_with_a_relative_clone_costs_the_host_nothing() {
+        // A relative folder would resolve against whatever directory dl runs in.
+        let world = SharedConfigWorld::new(r#"{"hasCompletedOnboarding":true}"#);
+        let report = world.run_the_stages();
+        let relative = world
+            .clone
+            .strip_prefix("/")
+            .expect("an absolute clone")
+            .to_str()
+            .expect("a path")
+            .to_owned();
+        world.record_up("c0ffee", &relative);
+        let runner = docker_inspect_answering(world.mounts(), 0);
+
+        let before = world.host_config_bytes();
+
+        host_trust::record(&runner, SHARED_WS, &report, &world.host());
+
+        assert_eq!(
+            world.host_config_bytes(),
+            before,
+            "the host's config was touched"
+        );
+        assert_eq!(
+            runner.argvs(),
+            Vec::<Vec<String>>::new(),
+            "refused at devpod's record"
+        );
+    }
+
+    #[test]
+    fn a_docker_inspect_that_failed_costs_the_host_nothing() {
+        // The container is gone by the time the host asks: docker prints no mounts
+        // and exits 1. `inspect_formatted` keeps stdout whatever the exit, so it is
+        // the empty answer that leaves the host's file alone here.
+        let world = SharedConfigWorld::new(r#"{"hasCompletedOnboarding":true}"#);
+        let report = world.run_the_stages();
+        let runner = docker_inspect_answering(String::new(), 1);
+
+        let before = world.host_config_bytes();
+
+        host_trust::record(&runner, SHARED_WS, &report, &world.host());
+
+        assert_eq!(
+            world.host_config_bytes(),
+            before,
+            "the host's config was touched"
+        );
+        assert_eq!(runner.argvs(), [inspect_of_c0ffee()]);
+        assert!(matches!(runner.calls()[..], [Call::Capture(_)]));
+    }
+
+    /// The one call the host half makes: the mounts of the container devpod recorded.
+    fn inspect_of_c0ffee() -> Vec<String> {
+        [
+            "docker",
+            "inspect",
+            "--type",
+            "container",
+            "--format",
+            "{{json .Mounts}}",
+            "c0ffee",
+        ]
+        .map(str::to_owned)
+        .to_vec()
+    }
+
+    #[test]
+    fn a_container_whose_config_is_its_own_costs_the_host_nothing() {
+        // No mount of the host's Claude directory: the seed in the container is the
+        // whole of it, and the host writes nothing of its own.
+        let world = SharedConfigWorld::new(r#"{"hasCompletedOnboarding":true}"#);
+        let report = world.run_the_stages();
+        let runner = docker_inspect_answering(serde_json::json!([]).to_string(), 0);
+        let before = world.host_config_bytes();
+
+        host_trust::record(&runner, SHARED_WS, &report, &world.host());
+
+        assert_eq!(
+            world.host_config_bytes(),
+            before,
+            "the host's config was touched"
+        );
+        assert_eq!(
+            runner.argvs(),
+            [inspect_of_c0ffee()],
+            "the host looked at the mounts and decided, rather than never asking"
+        );
+    }
+
     /// A scratch world for the trust stage: a home holding `config`, a workspace
     /// folder to stand in, and the resolved path Claude Code would key it on.
     struct TrustWorld {
@@ -6309,193 +6593,86 @@ fi
             answered
         }
 
-        fn parsed(&self) -> serde_json::Value {
-            serde_json::from_str(&self.read()).expect("JSON Claude Code can read")
-        }
-
-        fn trusts(&self, path: &str) -> Option<serde_json::Value> {
-            self.parsed()
-                .get("projects")
-                .and_then(|projects| projects.get(path))
-                .and_then(|entry| entry.get(TRUST_FLAG_KEY))
-                .cloned()
+        /// What the stage reported to the host, run from the workspace folder.
+        fn reported(&self) -> Option<host_trust::Reported> {
+            host_trust::Reported::parse(&String::from_utf8_lossy(&self.run().stdout))
         }
     }
 
     #[test]
-    fn the_trust_stage_adds_one_key_and_keeps_every_other_byte() {
-        // The whole claim, and the case the stage exists for: a `.claude.json` that is
-        // already there, holding the host's real configuration, because the container
-        // shares it through a mount. One entry appears; nothing else moves.
-        //
-        // The other project in here is the point of the test rather than decoration.
-        // A textual insert has no sound spelling -- after the opening brace it loses
-        // to the original on last-key-wins, before the closing brace it wins and takes
-        // this entry with it -- which is why the merge is a JSON parse and why what
-        // this asserts is the *other* entry surviving.
-        let world = TrustWorld::new(Some(
-            r#"{"oauthAccount":{"emailAddress":"someone@example.com"},
-                "projects":{"/workspaces/devlaunch-nb98-btvv":{"hasTrustDialogAccepted":true,
-                                                               "allowedTools":["Bash"]}},
-                "themeMode":"dark"}"#,
-        ));
-
-        world.run();
-
-        assert_eq!(world.trusts(&world.keyed), Some(true.into()));
-        let parsed = world.parsed();
-        assert_eq!(
-            parsed.pointer("/oauthAccount/emailAddress"),
-            Some(&"someone@example.com".into()),
-            "the account the host is signed in as is not this stage's to touch"
-        );
-        assert_eq!(parsed.get("themeMode"), Some(&"dark".into()));
-        assert_eq!(
-            world.trusts("/workspaces/devlaunch-nb98-btvv"),
-            Some(true.into()),
-            "every workspace already trusted stays trusted"
-        );
-        assert_eq!(
-            parsed.pointer("/projects/~1workspaces~1devlaunch-nb98-btvv/allowedTools"),
-            Some(&serde_json::json!(["Bash"])),
-            "and keeps the rest of its entry"
-        );
-    }
-
-    #[test]
-    fn the_trust_stage_keeps_the_shape_of_the_config_it_merges_into() {
-        // The host's real `.claude.json` is pretty-printed and holds non-ASCII: 283 KB
-        // over 7,984 lines on the machine this was written on. Re-serialising it
-        // compactly rewrites all 7,984 to add one key -- which is the claim the test
-        // above makes and does not check, since it reads values back rather than the
-        // file -- and hands Claude Code a document it rewrites again on next launch.
-        let world = TrustWorld::new(Some(
-            "{\n  \"themeMode\": \"dark\",\n  \"tipsHistory\": {\n    \"caf\u{e9}\": 1\n  }\n}",
-        ));
-
-        world.run();
-
-        assert_eq!(world.trusts(&world.keyed), Some(true.into()));
-        let after = world.read();
-        assert!(
-            after.contains("\n  \""),
-            "the indent the host's file is written with survives: {after}"
-        );
-        assert!(
-            after.contains('\u{e9}'),
-            "and a non-ASCII key is not escaped on the way through: {after}"
-        );
-    }
-
-    #[test]
-    fn the_trust_stage_is_idempotent_and_rewrites_nothing_it_need_not() {
-        // Every launch of a warm workspace runs this again, so "already true" is the
-        // majority case rather than an edge: it must not rewrite the file, because
-        // the file it would rewrite is the host's and something else may be writing
-        // it at the same moment.
+    fn the_trust_stage_reports_the_folder_and_the_config_dir_and_writes_nothing() {
+        // The stage needs no JSON parser any more: it says where it stands and which
+        // directory its config is in, and the host does the merge. So it runs the
+        // same in an image with no python3.
         let world = TrustWorld::new(Some(r#"{"hasCompletedOnboarding":true}"#));
-
-        world.run();
-        assert_eq!(world.trusts(&world.keyed), Some(true.into()));
-        let after_first = world.read();
-
-        world.run();
-        assert_eq!(
-            world.read(),
-            after_first,
-            "a second pass over an entry already true leaves the bytes alone"
-        );
-    }
-
-    #[test]
-    fn the_trust_stage_leaves_a_file_it_cannot_read_alone() {
-        // Not JSON, and JSON that is not an object, are both somebody else's file in a
-        // shape this does not understand -- and so is a read that raced Claude Code's
-        // own whole-file rewrite, which looks exactly like the first of them. A
-        // half-understood config is not one to rewrite, so each is a no-op and an
-        // exit 0: the workspace gets its trust prompt, which is where it was anyway.
-        for shape in [
-            "not json at all",
-            "[1, 2, 3]",
-            r#"{"projects": "not an object either"}"#,
-        ] {
-            let world = TrustWorld::new(Some(shape));
-            world.run();
-            assert_eq!(world.read(), shape, "{shape}");
-        }
-    }
-
-    #[test]
-    fn the_trust_stage_writes_nothing_where_the_seed_has_not_been() {
-        // Absent is the seed's case and it has already run in this pass. Creating the
-        // file here would be a second spelling of the seed -- and would write it
-        // without `hasCompletedOnboarding`, which is the key that actually opens the
-        // session.
-        let world = TrustWorld::new(None);
-        world.run();
-        assert!(
-            !world.file().exists(),
-            "the stage that creates this file is the one in front of it"
-        );
-
-        // A dangling symlink reads as absent for the same reason it does in the seed:
-        // there is nothing there to merge with, and following it would write at a path
-        // no stage named.
-        let target = world.scratch.path().join("not-here-yet.json");
-        std::os::unix::fs::symlink(&target, world.file()).expect("a dangling link");
-        world.run();
-        assert!(!target.exists(), "the merge followed a dangling link");
-    }
-
-    #[test]
-    fn the_trust_stage_writes_through_a_symlinked_config_rather_than_replacing_it() {
-        // The shape a mount of one file leaves behind -- this repository's own
-        // claude-code feature mounted `.claude.json` individually before it switched
-        // to the directory. A rename over the link would leave a regular file and quietly
-        // disconnect the container from the host's config for the rest of its life.
-        let world = TrustWorld::new(None);
-        let real = world.scratch.path().join("host/.claude.json");
-        std::fs::create_dir_all(real.parent().expect("a parent")).expect("a host config dir");
-        std::fs::write(&real, r#"{"hasCompletedOnboarding":true}"#).expect("the host's config");
-        std::os::unix::fs::symlink(&real, world.file()).expect("a linked config");
-
-        world.run();
-
-        assert!(
-            std::fs::symlink_metadata(world.file())
-                .expect("the link")
-                .file_type()
-                .is_symlink(),
-            "the link is still a link"
-        );
-        assert_eq!(world.trusts(&world.keyed), Some(true.into()));
-    }
-
-    #[test]
-    fn the_trust_stage_does_nothing_and_says_nothing_where_there_is_no_python3() {
-        // The one promise this stage does not make. An interpreter installed for it
-        // would be a package on every cold launch to spare one keypress, and a stage
-        // that *failed* would put a warning on every launch of an image that is
-        // working correctly. So: the prompt appears, exactly as it did before the
-        // stage existed, and nothing is said about it.
-        let world = TrustWorld::new(Some(r#"{"hasCompletedOnboarding":true}"#));
-        // A PATH holding bash and nothing else, because `Command` resolves the
-        // program against the *child's* PATH: an empty one is a test that cannot
-        // start a shell rather than a shell that cannot find python3.
         let bin = world.scratch.path().join("bin");
         std::fs::create_dir_all(&bin).expect("a bin");
-        std::os::unix::fs::symlink(
-            std::fs::canonicalize("/bin/bash").expect("a bash to borrow"),
-            bin.join("bash"),
-        )
-        .expect("a bash on the stripped path");
+        for tool in ["bash", "readlink"] {
+            std::os::unix::fs::symlink(
+                which(tool).unwrap_or_else(|| panic!("the test host needs {tool}")),
+                bin.join(tool),
+            )
+            .expect("a tool on the stripped path");
+        }
+
         let answered = world.run_with_path(Some(bin.into_os_string()));
-        assert_eq!(world.trusts(&world.keyed), None);
+
         assert_eq!(
-            String::from_utf8_lossy(&answered.stderr),
-            "",
-            "an image without python3 is not a failure to report"
+            host_trust::Reported::parse(&String::from_utf8_lossy(&answered.stdout)),
+            Some(host_trust::Reported {
+                config_dir: std::fs::canonicalize(&world.home)
+                    .expect("a resolved home")
+                    .to_str()
+                    .expect("a path")
+                    .to_owned(),
+                config_dir_written: world.home.to_str().expect("a path").to_owned(),
+                workspace: world.keyed.clone(),
+            })
         );
+        assert_eq!(String::from_utf8_lossy(&answered.stderr), "");
+        assert_eq!(world.read(), r#"{"hasCompletedOnboarding":true}"#);
+    }
+
+    #[test]
+    fn the_trust_stage_reports_a_config_dir_named_through_a_link_both_ways() {
+        // `docker inspect` reports a mount point as it was asked for, links left in,
+        // so the host needs the name the container used as well as where it leads.
+        let world = TrustWorld::new(Some(r#"{"hasCompletedOnboarding":true}"#));
+        let linked = world.scratch.path().join("linked-config");
+        std::os::unix::fs::symlink(&world.home, &linked).expect("a link to the config dir");
+
+        let answered = std::process::Command::new("bash")
+            .arg("-c")
+            .arg(trust_script())
+            .current_dir(&world.workspace)
+            .env("HOME", &world.home)
+            .env("CLAUDE_CONFIG_DIR", &linked)
+            .output()
+            .expect("bash ran");
+
+        let reported = host_trust::Reported::parse(&String::from_utf8_lossy(&answered.stdout))
+            .expect("a report");
+        assert_eq!(
+            reported.config_dir_written,
+            linked.to_str().expect("a path")
+        );
+        assert_eq!(
+            PathBuf::from(&reported.config_dir),
+            std::fs::canonicalize(&world.home).expect("a resolved home")
+        );
+    }
+
+    #[test]
+    fn the_trust_stage_reports_nothing_where_the_seed_has_not_been() {
+        // Absent is the seed's case and it has already run in this pass, so there is
+        // nothing for the host to merge into. A dangling link reads the same.
+        let world = TrustWorld::new(None);
+        assert_eq!(world.reported(), None);
+
+        let target = world.scratch.path().join("not-here-yet.json");
+        std::os::unix::fs::symlink(&target, world.file()).expect("a dangling link");
+        assert_eq!(world.reported(), None);
+        assert!(!target.exists());
     }
 
     #[test]
@@ -6554,9 +6731,9 @@ fi
                 .expect("bash ran");
             assert!(answered.status.success());
             assert_eq!(
-                merge.read(),
-                r#"{"hasCompletedOnboarding":true}"#,
-                "and the merge records nothing either, standing in {}",
+                host_trust::Reported::parse(&String::from_utf8_lossy(&answered.stdout)),
+                None,
+                "and the trust stage reports nothing either, standing in {}",
                 standing.display()
             );
         }
@@ -6593,83 +6770,23 @@ fi
         );
 
         assert_eq!(
-            world.trusts(stood.to_str().expect("a path bash can spell")),
+            host_trust::Reported::parse(&String::from_utf8_lossy(&answered.stdout)),
             None,
-            "a directory with no git root under it has no floor to stop the walk"
+            "a directory with no git root under it ({}) has no floor to stop the walk",
+            stood.display()
         );
-    }
-
-    #[test]
-    fn a_config_the_merge_cannot_replace_is_left_exactly_as_it_was() {
-        // The file this stage writes is the host's real configuration wherever the
-        // container shares it, so the promise is the atomic one: the entry is in, or
-        // every byte is where it was. A read-only mount of that directory, or a uid
-        // mismatch on it, is the shape that reaches this -- and it is the same shape
-        // the stage exists for, a container sharing the host's config.
-        //
-        // Written against a version that fell back to `open(path, "w")` when the
-        // rename would not go: that truncates before it writes, so a failure during
-        // the write left the host's config empty, and the EACCES that stopped the
-        // rename stopped the fallback too -- a traceback and a warning on every cold
-        // launch of a container that is working correctly.
-        let world = TrustWorld::new(Some(r#"{"hasCompletedOnboarding":true}"#));
-        let mut locked = std::fs::metadata(&world.home)
-            .expect("a home")
-            .permissions();
-        locked.set_mode(0o500);
-        std::fs::set_permissions(&world.home, locked).expect("a read-only config dir");
-        // Root ignores the mode, so the state this asserts about cannot be reached as
-        // root and the assertion below would pass for the wrong reason. Probing is
-        // how that is told, rather than asking who we are.
-        let reachable = std::fs::write(world.home.join("probe"), "x").is_err();
-        if !reachable {
-            std::fs::remove_file(world.home.join("probe")).expect("the probe");
-            return;
-        }
-
-        let answered = std::process::Command::new("bash")
-            .arg("-c")
-            .arg(trust_script())
-            .current_dir(&world.workspace)
-            .env("HOME", &world.home)
-            .env_remove("CLAUDE_CONFIG_DIR")
-            .output()
-            .expect("bash ran");
-
-        assert_eq!(
-            world.read(),
-            r#"{"hasCompletedOnboarding":true}"#,
-            "a merge that could not go in is not a merge that half went in"
-        );
-        assert!(
-            answered.status.success(),
-            "a directory this container may not write is permanent and nothing the \
-             user can act on, so it declines rather than warning on every launch: {}",
-            String::from_utf8_lossy(&answered.stderr)
-        );
-        assert_eq!(
-            String::from_utf8_lossy(&answered.stderr),
-            "",
-            "and it declines quietly, like the other declines"
-        );
-
-        let mut unlocked = std::fs::metadata(&world.home)
-            .expect("a home")
-            .permissions();
-        unlocked.set_mode(0o700);
-        std::fs::set_permissions(&world.home, unlocked).expect("a writable dir again");
     }
 
     #[test]
     fn the_trust_stage_records_nothing_for_a_workspace_folder_the_seed_could_not_spell() {
-        // The merge could escape a quote -- `json.dumps` does -- where the seed's
-        // `printf` cannot, and the two share the rule anyway. One rule, because
-        // otherwise the same workspace is trusted or not depending on whether its
-        // container happened to have a config file already, and a path awkward enough
-        // to reach this is a path to be conservative about in both.
+        // The host merge could escape a quote where the seed's `printf` cannot, and
+        // the two share the rule anyway. One rule, because otherwise the same
+        // workspace is trusted or not depending on whether its container happened to
+        // have a config file already. The host checks the same rule again, since it
+        // does not take the container's word for it.
         let world = TrustWorld::new(Some(r#"{"hasCompletedOnboarding":true}"#));
         let awkward = world.scratch.path().join(r#"say "hi""#);
-        std::fs::create_dir_all(&awkward).expect("an awkward workspace folder");
+        std::fs::create_dir_all(awkward.join(".git")).expect("an awkward workspace folder");
         let answered = std::process::Command::new("bash")
             .arg("-c")
             .arg(trust_script())
@@ -6679,6 +6796,59 @@ fi
             .output()
             .expect("bash ran");
         assert!(answered.status.success());
+        assert_eq!(
+            host_trust::Reported::parse(&String::from_utf8_lossy(&answered.stdout)),
+            None
+        );
+    }
+
+    #[test]
+    fn the_setup_pass_reports_the_workspace_it_stands_in() {
+        let world = TrustWorld::new(Some(r#"{"hasCompletedOnboarding":true}"#));
+        let stages: Vec<Stage> = setup_stages(
+            "devlaunch-nb99-hicj",
+            ToolsSwitch::Skip,
+            ZellijSwitch::Skip,
+            CodexSwitch::Skip,
+            None,
+        )
+        .into_iter()
+        .filter(|stage| stage.name == ONBOARDING_STAGE || stage.name == TRUST_STAGE)
+        .collect();
+        assert_eq!(stages.len(), 2, "both stages are in the pass");
+        let ran = std::process::Command::new("bash")
+            .arg("-c")
+            .arg(setup_script(&stages))
+            .current_dir(&world.workspace)
+            .env("HOME", &world.home)
+            .env_remove("CLAUDE_CONFIG_DIR")
+            .output()
+            .expect("bash ran");
+        assert!(
+            ran.status.success(),
+            "{}",
+            String::from_utf8_lossy(&ran.stderr)
+        );
+        let report = String::from_utf8_lossy(&ran.stdout);
+        assert_eq!(
+            stage_outcomes(&report, &stages),
+            vec![
+                StageOutcome {
+                    stage: ONBOARDING_STAGE,
+                    result: StageResult::Ok,
+                },
+                StageOutcome {
+                    stage: TRUST_STAGE,
+                    result: StageResult::Ok,
+                },
+            ],
+            "{report}\n{}",
+            String::from_utf8_lossy(&ran.stderr)
+        );
+        assert_eq!(
+            host_trust::Reported::parse(&report).map(|reported| reported.workspace),
+            Some(world.keyed.clone())
+        );
         assert_eq!(world.read(), r#"{"hasCompletedOnboarding":true}"#);
     }
 
@@ -7451,6 +7621,181 @@ fi
     }
 
     #[test]
+    fn the_pass_reads_the_images_bash_env_once_however_many_stages_it_runs() {
+        // A non-interactive bash sources `$BASH_ENV` on startup, and an image may
+        // point it at a heavy shell profile (for example a ROS environment).
+        // One such image costs about 1.1s a read inside a `devpod ssh`
+        // session. A stage that started its own bash
+        // paid that again, four times on a default cold launch. The stages run in
+        // subshells of the pass, so the one read is the pass's own.
+        let scratch = scratch();
+        let home = a_home(scratch.path());
+        let sysbin = sysbin(scratch.path(), &["readlink", "bash", "mkdir", "pwd"]);
+        let reads = scratch.path().join("bash-env-reads");
+        let bash_env = scratch.path().join("bash-env");
+        fs::write(
+            &bash_env,
+            format!("echo read >> \"{}\"\n", reads.to_string_lossy()),
+        )
+        .expect("a BASH_ENV");
+        let stages = setup_stages(
+            "myws",
+            ToolsSwitch::Install,
+            ZellijSwitch::Skip,
+            CodexSwitch::Skip,
+            Some("my-title"),
+        );
+        let ran = bash_with(
+            &setup_script(&stages),
+            &[
+                ("HOME", &home.to_string_lossy()),
+                ("PATH", &sysbin.to_string_lossy()),
+                ("BASH_ENV", &bash_env.to_string_lossy()),
+            ],
+        );
+        assert!(
+            ran.status.success(),
+            "{}",
+            String::from_utf8_lossy(&ran.stderr)
+        );
+        let report = String::from_utf8_lossy(&ran.stdout);
+        // Every stage still reports, so the count below is not one because the
+        // stages stopped running.
+        for stage in &stages {
+            assert!(
+                report.contains(&format!(
+                    "{PROBE_MARK} {STAGE_KEY} {} ",
+                    stage.name.as_str()
+                )),
+                "{} did not report:\n{report}",
+                stage.name.as_str()
+            );
+        }
+        let read = fs::read_to_string(&reads).expect("the pass read BASH_ENV");
+        assert_eq!(
+            read.lines().count(),
+            1,
+            "BASH_ENV was read {} times",
+            read.lines().count()
+        );
+    }
+
+    /// Two stages that exist only to be run here.
+    const FIRST_STAGE: StageName = StageName::new("first");
+    const SECOND_STAGE: StageName = StageName::new("second");
+
+    /// Run `stages` as a whole pass on a stripped PATH, and return its report.
+    fn run_stages(scratch: &Path, stages: &[Stage]) -> String {
+        let home = a_home(scratch);
+        let sysbin = sysbin(scratch, &["readlink"]);
+        let ran = bash_with(
+            &setup_script(stages),
+            &[
+                ("HOME", &home.to_string_lossy()),
+                ("PATH", &sysbin.to_string_lossy()),
+            ],
+        );
+        assert!(
+            ran.status.success(),
+            "{}",
+            String::from_utf8_lossy(&ran.stderr)
+        );
+        String::from_utf8_lossy(&ran.stdout).into_owned()
+    }
+
+    #[test]
+    fn a_stage_that_will_not_parse_fails_alone_and_the_pass_goes_on() {
+        let scratch = scratch();
+        let stages = [
+            Stage::new(FIRST_STAGE, in_subshell("if then")),
+            Stage::new(SECOND_STAGE, in_subshell("true")),
+        ];
+        let report = run_stages(scratch.path(), &stages);
+        assert_eq!(
+            stage_outcomes(&report, &stages),
+            vec![
+                StageOutcome {
+                    stage: FIRST_STAGE,
+                    result: StageResult::Failed { status: 2 },
+                },
+                StageOutcome {
+                    stage: SECOND_STAGE,
+                    result: StageResult::Ok,
+                },
+            ],
+            "{report}"
+        );
+        assert!(
+            report.contains(&format!("{PROBE_MARK} tools ")),
+            "the probe did not answer:\n{report}"
+        );
+    }
+
+    #[test]
+    fn a_stage_that_calls_exit_ends_only_itself() {
+        let scratch = scratch();
+        let stages = [
+            Stage::new(FIRST_STAGE, in_subshell("exit 3")),
+            Stage::new(SECOND_STAGE, in_subshell("true")),
+        ];
+        let report = run_stages(scratch.path(), &stages);
+        assert_eq!(
+            stage_outcomes(&report, &stages),
+            vec![
+                StageOutcome {
+                    stage: FIRST_STAGE,
+                    result: StageResult::Failed { status: 3 },
+                },
+                StageOutcome {
+                    stage: SECOND_STAGE,
+                    result: StageResult::Ok,
+                },
+            ],
+            "{report}"
+        );
+        assert!(
+            report.contains(&format!("{PROBE_MARK} tools ")),
+            "the probe did not answer:\n{report}"
+        );
+    }
+
+    #[test]
+    fn a_stage_that_sets_u_and_c_keeps_them_to_itself() {
+        let scratch = scratch();
+        let existing = scratch.path().join("existing");
+        fs::write(&existing, "old\n").expect("a file to overwrite");
+        let stages = [
+            Stage::new(FIRST_STAGE, in_subshell("set -uC; true")),
+            Stage::new(
+                SECOND_STAGE,
+                in_subshell(&format!(
+                    "echo \"$unset_var\" >/dev/null\necho new > {}",
+                    quote(&existing.to_string_lossy())
+                )),
+            ),
+        ];
+        let report = run_stages(scratch.path(), &stages);
+        assert_eq!(
+            stage_outcomes(&report, &stages),
+            vec![
+                StageOutcome {
+                    stage: FIRST_STAGE,
+                    result: StageResult::Ok,
+                },
+                StageOutcome {
+                    stage: SECOND_STAGE,
+                    result: StageResult::Ok,
+                },
+            ],
+            "{report}"
+        );
+        assert_eq!(
+            fs::read_to_string(&existing).expect("the file is still there"),
+            "new\n"
+        );
+    }
+
+    #[test]
     fn a_real_bash_over_the_pass_calls_hostname_with_the_whole_id() {
         // The derivation through a real shell, reading what `hostname` was actually
         // handed rather than what the script says. The name is interpolated as a
@@ -8189,7 +8534,7 @@ fi
 
     #[test]
     fn a_real_bash_over_the_title_stage_also_silences_claudes_own_titling() {
-        // The half `aid` could never cover. aid sets
+        // The half `dla` could never cover. dla sets
         // `CLAUDE_CODE_DISABLE_TERMINAL_TITLE` as an env prefix on the claude *it*
         // decided to start, and deliberately does not rewrite a `dl <ws> -- claude`
         // somebody typed themselves -- so that session, and every `claude` typed at
@@ -9201,16 +9546,15 @@ fi
                 // a wizard in front of a working token where one was forwarded, and
                 // merely a wizard where one was not.
                 (ONBOARDING_STAGE, FailureLevel::Warning),
-                // The same default and the same reasoning, with a narrower cost: a
-                // merge that would not go in is one trust prompt on the first launch
-                // of this workspace, which is the state every launch was in before
-                // the stage existed. What can actually reach the level is narrower
-                // than that: no `python3`, no file, nothing safe to key on, a shape
-                // the merge will not write into, and — since the config directory
-                // it cannot write became an exit 0 — a replace that was refused, all
-                // return success. What is left is the interpreter itself dying, so
-                // a warning here reads as "python3 did not run", not as "this
-                // container would not take the write".
+                // The same default, with a narrower cost: a report that never
+                // arrives is one trust prompt on the first launch of this workspace,
+                // which is the state every launch was in before the stage existed.
+                // The stage runs no interpreter and writes nothing, and no file,
+                // nothing safe to key on and a directory that will not resolve all
+                // exit 0. The host's merge runs after the pass and its refusals are
+                // silent, so none of them reach the level either. What is left is a
+                // shell that cannot run the script at all, and a container like that
+                // is worth a warning whatever this stage costs.
                 (TRUST_STAGE, FailureLevel::Warning),
             ]
         );
@@ -9231,6 +9575,8 @@ fi
         let payload = host_payload(&HostLayout {
             home: home.clone(),
             gh_on_path: Some(gh.clone()),
+            claude_dir: None,
+            devpod_home: None,
         })
         .expect("a host that can lend");
 
@@ -9272,6 +9618,8 @@ fi
             host_payload(&HostLayout {
                 home,
                 gh_on_path: Some(gh),
+                claude_dir: None,
+                devpod_home: None,
             }),
             None
         );
@@ -9301,6 +9649,8 @@ fi
         let payload = host_payload(&HostLayout {
             home,
             gh_on_path: Some(trampoline),
+            claude_dir: None,
+            devpod_home: None,
         })
         .expect("a payload");
 
@@ -9329,6 +9679,8 @@ fi
             host_payload(&HostLayout {
                 home,
                 gh_on_path: Some(trampoline),
+                claude_dir: None,
+                devpod_home: None,
             }),
             None
         );
@@ -9356,6 +9708,8 @@ fi
             host_payload(&HostLayout {
                 home: home.clone(),
                 gh_on_path: None,
+                claude_dir: None,
+                devpod_home: None,
             }),
             None
         );
@@ -9366,6 +9720,8 @@ fi
             host_payload(&HostLayout {
                 home: a_home(&scratch.path().join("empty")),
                 gh_on_path: Some(gh),
+                claude_dir: None,
+                devpod_home: None,
             }),
             None
         );

@@ -11,17 +11,18 @@ use std::path::Path;
 
 use devlaunch_core::clients::AgentResume;
 use devlaunch_core::clients::devpod::{ListingUnreadable, NotRun};
-use devlaunch_core::clients::devpod_home::DevpodHome;
+use devlaunch_core::clients::devpod_home::{DamagedRecord, DevpodHome, damaged_records};
 use devlaunch_core::domain::config;
 use devlaunch_core::domain::spec::DevcontainerPath;
 use devlaunch_core::domain::workspace_id::WorkspaceId;
 use devlaunch_core::domain::xdg;
+use devlaunch_core::flows::agent_sessions;
 use devlaunch_core::flows::claude_profiles;
 use devlaunch_core::flows::completion::{self, FileState, InstallError, Installed, RcChange};
 use devlaunch_core::flows::completion_cache::{self, Refreshed};
 use devlaunch_core::flows::kept_copies::KeptCopies;
 use devlaunch_core::flows::kill;
-use devlaunch_core::flows::launch::{ColdPath, LaunchNotice};
+use devlaunch_core::flows::launch::{ColdPath, Host, LaunchNotice, LaunchVerb};
 use devlaunch_core::flows::launch_locks::LaunchLocks;
 use devlaunch_core::flows::lifecycle::{
     self, ChildWork, DeleteStalled, Insisted, Insistence, LifecycleNotice, PruneError,
@@ -30,12 +31,14 @@ use devlaunch_core::flows::lifecycle::{
 use devlaunch_core::flows::listing::{self, CommandContext, DlView, Sizes};
 use devlaunch_core::flows::pull_request;
 use devlaunch_core::flows::records::{Records, StartupError, open_records, open_storage};
+use devlaunch_core::flows::refresh_stale;
 use devlaunch_core::flows::repo_manager::CacheNotice;
 use devlaunch_core::flows::session_manager::{self, PaneDestination};
+use devlaunch_core::flows::stale_images::stale_images;
 use devlaunch_core::osext;
 use devlaunch_core::runner::{Exit, Runner};
 
-use crate::cli::{self, Command, ListOutput, RmOnExit, Verb};
+use crate::cli::{self, AfterRemoval, Command, ListOutput, RmOnExit, Verb};
 use crate::hangup;
 use crate::launch::{self, Family, Reached};
 use crate::pane_shell::{self, become_the_host_shell};
@@ -109,12 +112,20 @@ pub(crate) fn dispatch(
     command: Command,
     resume: Option<AgentResume>,
 ) -> Ending {
+    let damaged = if speaks_to_devpod(&command) {
+        say_damaged_devpod_records()
+    } else {
+        Vec::new()
+    };
+    // One scan for the whole command: the records dl names are the records whose
+    // warnings its devpod calls drop.
     let mut context = CommandContext::new(runner);
+    listing::quiet_damaged_records(&mut context, &damaged);
     match command {
         Command::Version => render_version(),
         Command::List { output, sizes } => render_list(runner, &mut context, cache, output, sizes),
         Command::Repos => render_repos(&mut context, cache),
-        Command::ClaudeProfiles => render_claude_profiles(),
+        Command::ClaudeProfiles { output } => render_claude_profiles(output),
         Command::CompletionData => render_completion_data(&mut context, cache),
         Command::UpdateCache { force } => render_update_cache(runner, &mut context, cache, force),
         Command::Refresh => render_refresh(&mut context, cache),
@@ -123,20 +134,32 @@ pub(crate) fn dispatch(
             yes,
             force,
             force_worktrees,
-        } => render_prune(
-            runner,
-            &mut context,
-            cache,
-            yes,
-            insisted(force, force_worktrees),
-        ),
+        } => {
+            crate::events::workspace(None, "prune", false);
+            render_prune(
+                runner,
+                &mut context,
+                cache,
+                yes,
+                insisted(force, force_worktrees),
+            )
+        }
         Command::Reconcile { yes } => render_reconcile(runner, &mut context, refresh, yes),
         Command::Purge { yes } => render_purge(&mut context, cache, yes),
+        Command::RefreshStale => render_refresh_stale(runner, &mut context, cache, refresh),
         // Re-entered rather than special-cased: a pane that resolved to a
         // workspace is a `dl <ws>`, and the whole point is that it is
         // indistinguishable from one typed by hand -- same launch, same terminal
         // title, same agent reporting, same everything a manager reads.
         Command::HerdrSetup => crate::herdr_environment::setup(),
+        // `rme`'s ending: the tab this is typed in was for this workspace, so once
+        // the workspace has gone the shell is hung up and the tab closes with it.
+        // Only after a removal that worked; see [`crate::hangup`].
+        Command::RemoveThisTab { force } => hangup::after_the_command(
+            AfterRemoval::HangUpTheShell,
+            cli::REMOVE_THIS_TAB,
+            render_remove_this_tab(runner, &mut context, cache, refresh, removal_of(force)),
+        ),
         Command::HerdrEnv { action, workspace } => {
             crate::herdr_environment::manage(&action, workspace.as_deref())
         }
@@ -186,6 +209,7 @@ pub(crate) fn dispatch(
             claude_profile,
         } => {
             let after = verb.after_removal();
+            let word = verb.word();
             let ending = render_select(
                 runner,
                 &mut context,
@@ -195,7 +219,7 @@ pub(crate) fn dispatch(
                 devcontainer.as_ref(),
                 claude_profile.as_deref(),
             );
-            hangup::after_the_command(after, ending)
+            hangup::after_the_command(after, word, ending)
         }
         Command::Workspace {
             target,
@@ -218,6 +242,7 @@ pub(crate) fn dispatch(
                 crate::herdr_editor::start(agent);
             }
             let after = verb.after_removal();
+            let word = verb.word();
             let ending = render_workspace(
                 runner,
                 &mut context,
@@ -232,9 +257,41 @@ pub(crate) fn dispatch(
                 None,
                 resume,
             );
-            hangup::after_the_command(after, ending)
+            hangup::after_the_command(after, word, ending)
         }
     }
+}
+
+/// Whether this command lists, opens or removes workspaces, and so has devpod
+/// load every record it holds: the commands on which devpod repeats its warning
+/// about a record it cannot load, and on which dl says once which record it is.
+///
+/// Not the version, completion, cache or herdr commands: they print for a script
+/// or a shell to read, or touch no workspace. `HerdrShellReady` re-enters
+/// [`dispatch`] as a `Workspace` when it opens one, so it is said there.
+fn speaks_to_devpod(command: &Command) -> bool {
+    matches!(
+        command,
+        Command::List { .. }
+            | Command::Select { .. }
+            | Command::Workspace { .. }
+            | Command::RemoveThisTab { .. }
+    )
+}
+
+/// Say, on stderr, which of devpod's records devpod cannot load and how to clear
+/// each (devlaunch#705), and hand them back. The devpod calls this command makes
+/// then drop devpod's own warning about those records, which otherwise repeats
+/// several times a call.
+fn say_damaged_devpod_records() -> Vec<DamagedRecord> {
+    let Some(home) = DevpodHome::locate() else {
+        return Vec::new();
+    };
+    let damaged = damaged_records(&home);
+    for record in &damaged {
+        eprintln!("{}", render::damaged_devpod_record(record));
+    }
+    damaged
 }
 
 fn started_agent(verb: &Verb) -> Option<crate::herdr_editor::AgentKind> {
@@ -313,7 +370,7 @@ fn render_list(
     sizes: Sizes,
 ) -> Ending {
     match output {
-        ListOutput::Table => render_table(context, cache, sizes),
+        ListOutput::Table => render_table(runner, context, cache, sizes),
         ListOutput::Json => render_json(runner, context, cache, sizes),
     }
 }
@@ -325,13 +382,34 @@ fn render_list(
 /// under the table. That read is the point of devlaunch#480: the sweep is a
 /// detached child whose stderr is `/dev/null`, so the record is the only place a
 /// complaint of its can be left, and `--ls` is the only surface anybody reads.
-fn render_table(context: &mut CommandContext<'_>, cache: &Path, sizes: Sizes) -> Ending {
+///
+/// It also asks docker which containers run an older image than their reference
+/// names (devlaunch#673), and says so under the table rather than in a column:
+/// the column widths are a golden, and a stale image is a thing to act on, not a
+/// property to scan for.
+fn render_table(
+    runner: &dyn Runner,
+    context: &mut CommandContext<'_>,
+    cache: &Path,
+    sizes: Sizes,
+) -> Ending {
     let table = match listing::workspace_table(context, cache, sizes) {
         Err(refused) => return refuse_listing(&refused),
         Ok(table) => table,
     };
     for line in render::table_lines(&table, sizes) {
         println!("{line}");
+    }
+    if let listing::WorkspaceTable::Rows(rows) = &table {
+        let ids: Vec<&str> = rows.iter().map(|row| row.id.as_str()).collect();
+        let stale = stale_images(runner, DevpodHome::locate().as_ref(), ids.iter().copied());
+        let notes = render::stale_image_notes(
+            ids.iter()
+                .filter_map(|id| Some((*id, stale.of(id)?.reference()))),
+        );
+        for line in notes {
+            eprintln!("{line}");
+        }
     }
     say_sweep_notes();
     Ending::Done
@@ -385,7 +463,13 @@ fn render_json(
     say_cache(directories.take_notices());
     match listed {
         Err(refused) => refuse_listing(&refused),
-        Ok(rows) => {
+        Ok(mut rows) => {
+            let stale = stale_images(
+                runner,
+                DevpodHome::locate().as_ref(),
+                rows.iter().map(listing::ListedWorkspace::id),
+            );
+            listing::mark_stale_images(&mut rows, &stale);
             println!(
                 "{}",
                 render::python_json_document(&listing::json_document(&rows))
@@ -399,29 +483,66 @@ fn render_json(
 // the completion commands
 // ---------------------------------------------------------------------------
 
-/// `dl --claude-profiles`: the logins `--claude-profile` can name, and who each is.
+/// `dl --claude-profiles [--json]`: the logins `--claude-profile` can name, and who
+/// each is.
 ///
-/// Plumbing only. The columns, the two absences the account column distinguishes and
-/// the shared-account footnote are `render::claude_profile_lines`, which is where the
-/// rest of dl's rendering lives and where it is tested.
+/// Plumbing only, for either rendering. The table's columns, the two absences the
+/// account column distinguishes and the shared-account footnote are
+/// `render::claude_profile_lines`; the JSON document is
+/// `claude_profiles::json_document`. Both read the same `rows`, so the two cannot
+/// disagree about what a profile is — corral, which is why `--json` exists here at
+/// all, parses the second rather than screen-scraping the first.
 ///
 /// Nothing here reads a token. "authed" is the credential file's existence, so a
-/// listing has never touched a secret.
-fn render_claude_profiles() -> Ending {
+/// listing has never touched a secret, in either rendering.
+fn render_claude_profiles(output: cli::ListOutput) -> Ending {
     let rows = claude_profiles::from_process();
-    warn_if_the_profiles_root_could_not_be_read();
-    if rows.is_empty() {
-        // stderr, because it is the reason there is no listing rather than a listing.
-        eprintln!("{}", render::no_claude_profiles());
-        return Ending::Done;
+    let root_unreadable = warn_if_the_profiles_root_could_not_be_read();
+    match output {
+        cli::ListOutput::Json => {
+            // No empty-listing sentinel here: `[]` already says "no profiles" to a
+            // parser, where the sentence below is for a person who would otherwise
+            // read silence as a hang.
+            println!(
+                "{}",
+                render::python_json_document(&claude_profiles::json_document(&rows))
+            );
+        }
+        cli::ListOutput::Table => {
+            if rows.is_empty() {
+                // stderr, because it is the reason there is no listing rather than a
+                // listing.
+                eprintln!("{}", render::no_claude_profiles());
+            } else {
+                for line in render::claude_profile_lines(&rows) {
+                    println!("{line}");
+                }
+            }
+        }
     }
-    for line in render::claude_profile_lines(&rows) {
-        println!("{line}");
+    claude_profiles_ending(output, root_unreadable)
+}
+
+/// Whether `render_claude_profiles` should exit non-zero.
+///
+/// Only `--json` can: a caller parsing that document has no other way to tell "I
+/// looked and there is nothing" from "I could not look" -- both print `[]` on stdout,
+/// since `claude_profiles::summarise` is pure and has no channel of its own to say
+/// which. The table rendering already has [`render::no_claude_profiles`] on stderr for
+/// a person reading it, and does not change here.
+///
+/// Split from [`render_claude_profiles`] so the decision is a function of the two
+/// facts it is actually made from, tested without a filesystem or a process
+/// environment in the way.
+fn claude_profiles_ending(output: cli::ListOutput, root_unreadable: bool) -> Ending {
+    if matches!(output, cli::ListOutput::Json) && root_unreadable {
+        return Ending::Refused;
     }
     Ending::Done
 }
 
-/// Say so when the profiles root is there and could not be read.
+/// Say so when the profiles root is there and could not be read, and report whether it
+/// was.
 ///
 /// `claude_profiles::summarise` is pure and returns a list, so every reason it found
 /// no profiles looks the same from the outside: a root that was never created, and one
@@ -432,22 +553,67 @@ fn render_claude_profiles() -> Ending {
 ///
 /// So the reason is asked for here, where there is a stderr to put it on, rather than
 /// widening the return type of a pure function for a case only the binary can report.
-/// `NotFound` is the silent arm; a directory that reads fine says nothing either.
-fn warn_if_the_profiles_root_could_not_be_read() {
+/// `NotFound` is the silent arm; a directory that reads fine says nothing either. The
+/// `bool` this returns is [`claude_profiles_ending`]'s way of turning the same fact
+/// into an exit code, since a script reading stdout alone never sees the line printed
+/// here.
+fn warn_if_the_profiles_root_could_not_be_read() -> bool {
     let Ok(root) = xdg::claude_profiles_root() else {
-        return;
+        return false;
     };
-    let Err(error) = std::fs::read_dir(&root) else {
-        return;
+    let Some(error) = profiles_root_read_error(&root) else {
+        return false;
     };
-    if error.kind() == std::io::ErrorKind::NotFound {
-        return;
-    }
     eprintln!(
         "Could not read the Claude profiles directory {} ({error}), so any profiles in it are \
          missing from this listing.",
         root.display()
     );
+    true
+}
+
+/// The error reading `root` gives, unless it is the one that means "there is nothing
+/// here at all" rather than "I could not look".
+///
+/// `NotFound` is that ordinary absence: most hosts have never made this directory,
+/// and that is not a failure to read it. Every other error -- permissions, a plain
+/// file where a directory should be -- is a real "I could not look" and this is `Some`
+/// of it.
+///
+/// **The whole iterator is walked, not just opened.** `read_dir` returning `Ok`
+/// only says the directory could be OPENED; each entry is a second fallible read,
+/// and `claude_profiles::summarise` consumes them with `entries.flatten()`, which
+/// drops a failing one silently. Checking the open alone therefore reported "fine"
+/// for the exact case this function exists to catch: a listing that is short a
+/// profile, printed with no warning and exit 0. That is the "a host with five
+/// profiles being told it has none" outcome named in
+/// [`warn_if_the_profiles_root_could_not_be_read`], arrived at one entry at a time.
+///
+/// Walking it twice (here and in `summarise`) is deliberate. `summarise` is pure
+/// and returns a list, so it has no channel to report this, and widening its return
+/// type for a case only the binary can print would put the cost on every caller.
+/// The directory holds one entry per Claude login; two walks of it is not a cost
+/// worth shaping an API around.
+///
+/// Reported by review on #650.
+///
+/// **Not covered by a test, and said rather than hidden.** A per-entry `readdir`
+/// failure is not something a portable unit test can provoke: removing entries
+/// mid-walk does not error, nor does a name that is not UTF-8, and the kernel
+/// paths that do fail (a stale NFS handle, a disappearing mount) cannot be
+/// arranged from inside the suite. The three tests below pin what can be pinned
+/// -- absent, readable, not a directory. This arm rests on the type.
+///
+/// Split out so a test can hand this a path it built (a plain file where a directory
+/// should be) instead of shaping a process environment every other test in the binary
+/// shares.
+fn profiles_root_read_error(root: &Path) -> Option<std::io::Error> {
+    let entries = match std::fs::read_dir(root) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return None,
+        Err(error) => return Some(error),
+    };
+    entries.filter_map(Result::err).next()
 }
 
 /// The known `owner/repo` strings, one per line.
@@ -772,6 +938,49 @@ fn render_workspace<'r>(
     // before the verb it is holding up gets anywhere.
     let mut opening = render::Saying;
     let mut cold = ColdPath::new(runner, &mut opening);
+    let word = verb.word();
+    // Here rather than in the dispatch, so a named target and a picked one are
+    // logged alike. A picked batch is several calls; the event state keeps the
+    // last verb, and the first ready.
+    let sessionless = verb.ready_without_a_session();
+    crate::events::workspace(Some(target), word, sessionless);
+    let ending = render_verb(
+        runner,
+        context,
+        cache,
+        refresh,
+        &mut cold,
+        target,
+        verb,
+        devcontainer,
+        claude_profile,
+        recognised,
+        resume,
+    );
+    // `up`, `code` and `dotfiles` start no session, so their launch is ready
+    // when they have finished, and only if they worked. `timing::ready` fires
+    // once, so one that reached a ready point of its own is not counted twice.
+    if sessionless && ending.code() == 0 {
+        devlaunch_core::timing::ready(None);
+    }
+    ending
+}
+
+/// [`render_workspace`]'s verb, run against the target.
+#[allow(clippy::too_many_arguments)]
+fn render_verb<'r>(
+    runner: &'r dyn Runner,
+    context: &mut CommandContext<'r>,
+    cache: &Path,
+    refresh: &mut Refresh<'_>,
+    cold: &mut ColdPath<'r, '_>,
+    target: &str,
+    verb: Verb,
+    devcontainer: Option<&DevcontainerPath>,
+    claude_profile: Option<&str>,
+    recognised: Option<WorkspaceId>,
+    resume: Option<AgentResume>,
+) -> Ending {
     // The word the line used, asked of the verb rather than written out per arm.
     // Two of the three arms are one word each and could be spelled here, but
     // `Family::Remove` covers both `rm` and `rme`, and a notice that quotes a word
@@ -781,12 +990,12 @@ fn render_workspace<'r>(
         Family::Stop => {
             devcontainer_ignored(devcontainer.is_some(), word);
             claude_profile_ignored(claude_profile.is_some(), word);
-            render_stop(runner, context, refresh, &mut cold, target)
+            render_stop(runner, context, refresh, cold, target)
         }
         Family::Kill => {
             devcontainer_ignored(devcontainer.is_some(), word);
             claude_profile_ignored(claude_profile.is_some(), word);
-            render_kill(runner, context, cache, refresh, &mut cold, target, word)
+            render_kill(runner, context, cache, refresh, cold, target, word)
         }
         Family::Remove { force } => {
             devcontainer_ignored(devcontainer.is_some(), word);
@@ -796,7 +1005,7 @@ fn render_workspace<'r>(
                 context,
                 cache,
                 refresh,
-                &mut cold,
+                cold,
                 target,
                 removal_of(force),
                 word,
@@ -809,7 +1018,7 @@ fn render_workspace<'r>(
                 context,
                 cache,
                 refresh,
-                &mut cold,
+                cold,
                 target,
                 &launched,
                 devcontainer,
@@ -817,7 +1026,7 @@ fn render_workspace<'r>(
                 recognised,
                 resume,
             );
-            after_the_session(runner, context, cache, refresh, &mut cold, target, rm, ran)
+            after_the_session(runner, context, cache, refresh, cold, target, rm, ran)
         }
     }
 }
@@ -1072,7 +1281,7 @@ fn render_kill<'r>(
         refresh,
         cold,
         &workspace_id,
-        target,
+        &format!("{target} {word}"),
         Removal::Wedged,
         word,
     )
@@ -1101,9 +1310,89 @@ fn render_remove<'r>(
         refresh,
         cold,
         &addressed.workspace_id,
-        target,
+        &format!("{target} {word}"),
         removal,
         word,
+    )
+}
+
+/// `dl rmt` -- the workspace this herdr tab is named after, removed.
+///
+/// **The tab is the target.** A launch renames its herdr tab after the workspace
+/// (`repo@branch`, from the record), and the rename sticks after the session ends.
+/// So a shell left in that tab has its workspace's name one `herdr tab get` away,
+/// and this reads it there instead of asking anybody to type it or pick it.
+///
+/// **The name is read back to an id, never guessed.** A label that is a workspace
+/// id devpod lists is that workspace: a workspace dl holds no record for has its
+/// tab named with the id. Otherwise the records answer with
+/// [`devlaunch_core::flows::launch::recorded_ids_labelled`], and only for ids
+/// devpod still lists. No answer and two answers are both refusals:
+/// this deletes, and a tab that nobody named or a name two forks share is not a
+/// workspace to delete.
+///
+/// **Then it is `rme`**: the id goes on screen first, and [`remove_addressed`] is
+/// the same guard and the same delete, so `rmt` refuses wherever `rm` would and
+/// `--force` is the same way past. The hangup that closes the tab is the
+/// dispatcher's, as it is for `rme`.
+fn render_remove_this_tab<'r>(
+    runner: &'r dyn Runner,
+    context: &mut CommandContext<'r>,
+    cache: &Path,
+    refresh: &mut Refresh<'_>,
+    removal: Removal,
+) -> Ending {
+    let label = match session_manager::this_tab(runner) {
+        session_manager::ThisTab::Named { label, .. } => label,
+        session_manager::ThisTab::NotInHerdr => {
+            eprintln!("{}", render::rmt_outside_herdr());
+            return Ending::Refused;
+        }
+        session_manager::ThisTab::Unanswered { tab_id } => {
+            eprintln!("{}", render::rmt_tab_unanswered(&tab_id));
+            return Ending::Refused;
+        }
+    };
+    let listed = match context.workspaces() {
+        Err(refused) => return refuse_listing(&refused),
+        Ok(listed) => listed,
+    };
+    let is_listed = |id: &str| listed.iter().any(|workspace| workspace.id == id);
+    let mut opening = render::Saying;
+    let mut cold = ColdPath::new(runner, &mut opening);
+    let mut ids = if is_listed(&label) {
+        vec![label.clone()]
+    } else {
+        match cold.records() {
+            Err(refused) => return refuse_startup(&refused),
+            Ok(records) => devlaunch_core::flows::launch::recorded_ids_labelled(
+                &records.storage,
+                &label,
+                is_listed,
+            ),
+        }
+    };
+    let workspace_id = match ids.len() {
+        0 => {
+            eprintln!("{}", render::rmt_names_nothing(&label));
+            return Ending::Refused;
+        }
+        1 => ids.remove(0),
+        _ => {
+            eprintln!("{}", render::rmt_names_several(&label, &ids));
+            return Ending::Refused;
+        }
+    };
+    eprintln!("{}", render::rmt_removing(&label, &workspace_id));
+    remove_addressed(
+        context,
+        cache,
+        refresh,
+        &mut cold,
+        &workspace_id,
+        crate::cli::REMOVE_THIS_TAB,
+        removal,
+        crate::cli::REMOVE_THIS_TAB,
     )
 }
 
@@ -1123,7 +1412,7 @@ fn remove_addressed<'r>(
     refresh: &mut Refresh<'_>,
     cold: &mut ColdPath<'r, '_>,
     workspace_id: &str,
-    target: &str,
+    typed: &str,
     removal: Removal,
     word: &str,
 ) -> Ending {
@@ -1186,7 +1475,7 @@ fn remove_addressed<'r>(
         // `rm --force` never looks and `kill` says it and goes on, both of which are
         // decided inside the removal now rather than sequenced out here.
         Ok(RemoveOutcome::Refused(refusal)) => {
-            eprintln!("{}", render::removal_refusal(&refusal, target, word));
+            eprintln!("{}", render::removal_refusal(&refusal, typed));
             Ending::Refused
         }
         Ok(RemoveOutcome::DevpodRefused { exit }) => {
@@ -1235,6 +1524,106 @@ impl Cleanup {
             }
             Cleanup::Raised(ending) => ending,
         }
+    }
+}
+
+/// `dl --refresh-stale`: recreate each stale workspace that is safe to recreate,
+/// and start its agents again (devlaunch#673).
+///
+/// It runs unattended, after a pull, so it asks nothing and attaches nothing.
+/// It says the whole plan first, one line per stale workspace, so the skips are
+/// on the screen before the recreates start to scroll it away. Which workspaces
+/// are safe, and the second look before each recreate, are core's
+/// ([`refresh_stale::run`]); each recreate is the launch flow's own, with its
+/// own notices.
+///
+/// A recreate that fails is said by its launch and counted, and the loop goes on
+/// to the next. The exit status is 1 when any recreate failed. A skip is not a
+/// failure: leaving a busy workspace alone is what the command is for.
+fn render_refresh_stale<'r>(
+    runner: &'r dyn Runner,
+    context: &mut CommandContext<'r>,
+    cache: &Path,
+    refresh: &mut Refresh<'_>,
+) -> Ending {
+    let workspaces = match context.workspaces() {
+        Err(refused) => return refuse_listing(&refused),
+        Ok(workspaces) => workspaces,
+    };
+    let ids: Vec<&str> = workspaces
+        .iter()
+        .map(|workspace| workspace.id.as_str())
+        .collect();
+    let stale = stale_images(runner, DevpodHome::locate().as_ref(), ids.iter().copied());
+    if stale.is_empty() {
+        println!("{}", render::REFRESH_STALE_NOTHING);
+        return Ending::Done;
+    }
+    let host = Host::from_process(cache);
+    let manager = agent_sessions::HerdrPanes::from_host(&host);
+    let mut opening = render::Saying;
+    let mut recreates = Recreates {
+        context,
+        cache,
+        refresh,
+        cold: ColdPath::new(runner, &mut opening),
+    };
+    let tally = refresh_stale::run(
+        runner,
+        &stale,
+        ids.iter().copied(),
+        manager.as_ref(),
+        &LaunchLocks::under(cache),
+        &|path| std::fs::read_to_string(path).ok(),
+        &mut recreates,
+    );
+    println!("{}", render::refresh_stale_summary(tally));
+    if tally.failed == 0 {
+        Ending::Done
+    } else {
+        Ending::Refused
+    }
+}
+
+/// The binary's side of `dl --refresh-stale`: it says the plan and each
+/// second-look skip, and runs each recreate as the launch flow's own.
+struct Recreates<'c, 'r, 'f, 'o> {
+    context: &'c mut CommandContext<'r>,
+    cache: &'c Path,
+    refresh: &'c mut Refresh<'f>,
+    cold: ColdPath<'r, 'o>,
+}
+
+impl refresh_stale::Refresher for Recreates<'_, '_, '_, '_> {
+    fn planned(&mut self, plan: &[refresh_stale::Planned]) {
+        for line in plan.iter().map(render::refresh_stale_line) {
+            println!("{line}");
+        }
+    }
+
+    fn left_alone(&mut self, workspace_id: &str, skip: &refresh_stale::Skip) {
+        println!(
+            "{}",
+            render::refresh_stale_rejudged_line(workspace_id, skip)
+        );
+    }
+
+    fn recreate(&mut self, workspace_id: &str) -> bool {
+        let ran = launch::render_launch(
+            self.context,
+            self.cache,
+            self.refresh,
+            &mut self.cold,
+            workspace_id,
+            &LaunchVerb::RecreateUnattended,
+            None,
+            None,
+            None,
+            None,
+        );
+        // No `refresh.rearm()`: a recreate keeps the workspace's id, so the
+        // completion cache the first one refreshed holds for the rest.
+        ran.ending == Ending::Done
     }
 }
 
@@ -1706,11 +2095,11 @@ fn render_select<'r>(
 }
 
 /// One workspace from the picker, for a caller that builds its own command line
-/// around the answer: `aid resume` with no workspace named.
+/// around the answer: `dla resume` with no workspace named.
 ///
 /// The same picker, the same listing and the same `Picked <row> -> <id>` line as
 /// [`render_select`], and one thing left out: the help a pick that never came ends
-/// on. That help is dl's, and somebody who typed `aid resume` did not ask for dl's
+/// on. That help is dl's, and somebody who typed `dla resume` did not ask for dl's
 /// grammar. An empty list keeps dl's sentence, which says how to make a workspace.
 /// A run with no terminal gets one of its own in place of the invitation, which
 /// would ask for a pick nobody can make: it says a terminal is missing and how to
@@ -1739,14 +2128,14 @@ pub(crate) fn pick_one(runner: &dyn Runner) -> Result<String, Ending> {
         }
         select::Pick::NoTerminal => {
             eprintln!(
-                "aid resume needs a terminal to pick a workspace. Name one instead: aid resume <workspace>"
+                "dla resume needs a terminal to pick a workspace. Name one instead: dla resume <workspace>"
             );
             Err(Ending::Refused)
         }
         select::Pick::Undrawable(reason) => {
             eprintln!(
-                "{reason}, so aid resume cannot draw its picker. Name the workspace instead: \
-                 aid resume <workspace>"
+                "{reason}, so dla resume cannot draw its picker. Name the workspace instead: \
+                 dla resume <workspace>"
             );
             Err(Ending::Refused)
         }
@@ -1921,5 +2310,58 @@ mod herdr_editor_tests {
         );
         assert_eq!(started_agent(&run(&["make", "test"])), None);
         assert_eq!(started_agent(&Verb::Attach { rm: RmOnExit::No }), None);
+    }
+}
+
+#[cfg(test)]
+mod claude_profiles_ending_tests {
+    use super::{Ending, claude_profiles_ending, profiles_root_read_error};
+    use crate::cli::ListOutput;
+
+    #[test]
+    fn json_mode_exits_non_zero_when_the_root_could_not_be_read() {
+        assert_eq!(
+            claude_profiles_ending(ListOutput::Json, true).code(),
+            Ending::Refused.code()
+        );
+    }
+
+    #[test]
+    fn json_mode_is_done_when_the_root_read_fine() {
+        assert_eq!(
+            claude_profiles_ending(ListOutput::Json, false).code(),
+            Ending::Done.code()
+        );
+    }
+
+    #[test]
+    fn table_mode_never_refuses_over_an_unreadable_root() {
+        // The table already has `render::no_claude_profiles` on stderr for a person;
+        // this command's exit code does not change for it.
+        assert_eq!(
+            claude_profiles_ending(ListOutput::Table, true).code(),
+            Ending::Done.code()
+        );
+    }
+
+    #[test]
+    fn a_root_that_was_never_created_is_not_a_read_error() {
+        let root = tempfile::tempdir().expect("a scratch dir");
+        let never_created = root.path().join("does-not-exist");
+        assert!(profiles_root_read_error(&never_created).is_none());
+    }
+
+    #[test]
+    fn a_root_that_reads_fine_is_not_a_read_error() {
+        let root = tempfile::tempdir().expect("a scratch dir");
+        assert!(profiles_root_read_error(root.path()).is_none());
+    }
+
+    #[test]
+    fn a_plain_file_where_a_directory_should_be_is_a_read_error() {
+        let root = tempfile::tempdir().expect("a scratch dir");
+        let not_a_directory = root.path().join("profiles");
+        std::fs::write(&not_a_directory, "not a directory").expect("a plain file");
+        assert!(profiles_root_read_error(&not_a_directory).is_some());
     }
 }

@@ -30,7 +30,7 @@
 //!    `wf` should import from [`api`] alone; adding to it is a deliberate PR,
 //!    removing from it is a breaking change.
 //! 2. **The binary surface** — the four layer modules are `pub` so the `dl` and
-//!    `aid` binaries, which live in separate crates, can name the typed results
+//!    `dla` binaries, which live in separate crates, can name the typed results
 //!    they render: a rendering layer that cannot name what it renders is not a
 //!    rendering layer. Every item reached that way carries the note **binary
 //!    surface — not part of the frozen wf API (#251 §7)**. It is *not* frozen
@@ -66,7 +66,7 @@
 //! **What it still does not reach, and it is not one type.** A type [`api`]
 //! never re-exports but a promised signature names is reachable from outside
 //! and classified as binary surface, so a break in it diffs
-//! `public-api.rest.txt` alone. Counted rather than guessed at: **41 such types
+//! `public-api.rest.txt` alone. Counted rather than guessed at: **42 such types
 //! own close to six hundred rows over there**, and `scripts/public-api-snapshots.sh
 //! --print-residual` lists them.
 //!
@@ -82,7 +82,7 @@
 //!
 //! So a `public-api.rest.txt` diff is routine for a row whose subject nothing
 //! promised names, and a contract change for a row whose subject is one of the
-//! 41. `--print-residual` is how you tell which you are looking at.
+//! 42. `--print-residual` is how you tell which you are looking at.
 //!
 //! `scripts/public-api-snapshots.sh` regenerates both; see "The public-API
 //! snapshots" in docs/development.md.
@@ -105,7 +105,7 @@ pub mod runner {
 //
 // `pub` only for [`osext::env_str`], the way `json` below is `pub` only for
 // `JsonKind`: the binaries have environment variables of their own, and one of
-// them -- `aid`'s `DEVLAUNCH_AID_AGENT` -- was read with the `std::env::var(..)
+// them -- `dla`'s `DEVLAUNCH_AID_AGENT` -- was read with the `std::env::var(..)
 // .ok()` this module exists to replace. Everything else here stays
 // `pub(crate)`, so this is one reader promoted rather than the module opened;
 // whether the rest should follow is #406's open question and wants a second
@@ -137,7 +137,7 @@ pub mod timing;
 pub mod notices;
 
 // A leaf too: `shlex.quote`, which every remote payload in the crate is composed
-// out of — and which the `aid` binary composes a dl command line out of.
+// out of — and which the `dla` binary composes a dl command line out of.
 //
 // binary surface — not part of the frozen wf API (#251 §7)
 pub mod shell;
