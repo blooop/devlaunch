@@ -19,7 +19,7 @@
 #     a tab by hand and this goes quiet on it permanently -- and clearing the
 #     name in the UI hands it back, because the label reads as auto again.
 #
-#   - devlaunch. `dl` and `aid` name a tab after its workspace when they launch
+#   - devlaunch. `dl` and `dla` name a tab after its workspace when they launch
 #     into it. That name is neither a bare integer nor one this hook wrote, so the
 #     hook leaves it alone like any other name a person chose. Inside a
 #     devcontainer there is no herdr binary unless DEVLAUNCH_HERDR=1 lends one, and
