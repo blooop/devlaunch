@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796836168092,
+  "lastUpdate": 1796837023684,
   "repoUrl": "https://github.com/blooop/devlaunch",
   "entries": {
     "devlaunch launch stages": [
@@ -22088,6 +22088,93 @@ window.BENCHMARK_DATA = {
             "range": "± 0.476992",
             "unit": "s",
             "extra": "runs=5/5 wall=7.67136s v0.26.1, Linux-X64"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "blooop@gmail.com",
+            "name": "Austin Gregg-Smith",
+            "username": "blooop"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "0780800ae5fb3f2faf243ea485cf87de7b9d54d8",
+          "message": "Merge pull request #656 from blooop/feat/herdr-setup-kit\n\ndl --herdr-setup installs the whole Herdr kit",
+          "timestamp": "2026-12-09T17:20:50Z",
+          "tree_id": "dc8900e22209d1a7e75219ef8c0e25c23d854b4a",
+          "url": "https://github.com/blooop/devlaunch/commit/0780800ae5fb3f2faf243ea485cf87de7b9d54d8"
+        },
+        "date": 1796837022517,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "warm / attach",
+            "value": 1.180919,
+            "range": "± 0.170836",
+            "unit": "s",
+            "extra": "runs=5/5 v0.26.1, Linux-X64"
+          },
+          {
+            "name": "warm / devpod-up",
+            "value": 0.311516,
+            "range": "± 0.007415",
+            "unit": "s",
+            "extra": "runs=5/5 v0.26.1, Linux-X64"
+          },
+          {
+            "name": "warm / host-prep",
+            "value": 0.000041,
+            "range": "± 0.000003",
+            "unit": "s",
+            "extra": "runs=5/5 v0.26.1, Linux-X64"
+          },
+          {
+            "name": "warm / total",
+            "value": 1.501892,
+            "range": "± 0.175607",
+            "unit": "s",
+            "extra": "runs=5/5 wall=1.503756s v0.26.1, Linux-X64"
+          },
+          {
+            "name": "cold-recreate / attach",
+            "value": 1.115909,
+            "range": "± 0.039062",
+            "unit": "s",
+            "extra": "runs=5/5 v0.26.1, Linux-X64"
+          },
+          {
+            "name": "cold-recreate / devpod-up",
+            "value": 3.880355,
+            "range": "± 0.636012",
+            "unit": "s",
+            "extra": "runs=5/5 v0.26.1, Linux-X64"
+          },
+          {
+            "name": "cold-recreate / host-prep",
+            "value": 0.338721,
+            "range": "± 0.012863",
+            "unit": "s",
+            "extra": "runs=5/5 v0.26.1, Linux-X64"
+          },
+          {
+            "name": "cold-recreate / tools",
+            "value": 2.555849,
+            "range": "± 0.032527",
+            "unit": "s",
+            "extra": "runs=5/5 v0.26.1, Linux-X64"
+          },
+          {
+            "name": "cold-recreate / total",
+            "value": 7.89952,
+            "range": "± 0.631236",
+            "unit": "s",
+            "extra": "runs=5/5 wall=7.901534s v0.26.1, Linux-X64"
           }
         ]
       }
