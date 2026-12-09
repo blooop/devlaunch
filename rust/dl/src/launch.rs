@@ -142,19 +142,22 @@ pub(crate) fn render_launch<'r>(
     recognised: Option<WorkspaceId>,
     resume: Option<AgentResume>,
 ) -> Ran {
-    // A path or git source whose derived id is empty — `dl /`, `//`, `/.`, `/..`,
-    // all of which normalise to a leaf with no final component — would otherwise
+    // A path whose derived id is empty — `dl /`, `//`, `/.`, `/..`,
+    // all of which normalise to a leaf with no final component, and a folder like
+    // `___` that devpod's `ToID` rule empties (`_` is deleted) — would otherwise
     // hand devpod `--id ""` and run a nameless workspace to a reported success
     // (exit 0). Python derived the same empty name and devpod's own lookup failed
-    // it (exit 1). An empty id names nothing, so this refuses it before opening
-    // anything rather than opening one that cannot be addressed again. (Divergence:
+    // it (exit 1). A git source's id always ends in a hash suffix, so it is never
+    // empty and never reaches this. An empty id names nothing, so this refuses it
+    // before opening anything rather than opening one that cannot be addressed
+    // again. (Divergence:
     // Python reached exit 1 through devpod; this reaches it by refusing, so the
     // words differ while the ending matches — docs row for the empty derived id.)
     if let Ok(Plan::Creatable { workspace_id, .. }) = launch::plan(target)
         && workspace_id.is_empty()
     {
         eprintln!(
-            "{} does not name a workspace: its path has no final component to name one after.",
+            "{} does not name a workspace: the end of its path has no letter or digit to make an id from.",
             render::python_repr(target)
         );
         // Nothing was opened, so there is nothing for `--rm` to close.
