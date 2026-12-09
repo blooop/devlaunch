@@ -7,30 +7,38 @@
 //! issues is visible to a test), and it is what makes "devpod is not installed"
 //! a fact this layer can state once rather than a guess each caller makes.
 //!
-//! # The four exotics
+//! # The five exotics
 //!
-//! Python's `dl.py` spawns processes four ways, and the differences are
-//! load-bearing rather than incidental. They are the four methods of [`Runner`]:
+//! Python's `dl.py` spawned processes four ways, and the differences are
+//! load-bearing rather than incidental. They are four of the five methods of
+//! [`Runner`]; the fifth arrived with devlaunch#600:
 //!
 //! - [`Runner::capture`] — both streams read as text. `git`'s answers,
 //!   `gh auth token`, `devpod list --output json`: the output *is* the answer
 //!   the caller branches on. Carries a per-call timeout, because a `git fetch`
 //!   against a hung remote must cost one pass rather than the session.
-//! - [`Runner::passthrough`] — both streams inherited. `devpod up` builds an
-//!   image for minutes and its progress belongs on the user's terminal as it
-//!   happens. Nothing is captured, and the outcome says so by carrying no text
-//!   at all rather than a pair of empty strings.
+//! - [`Runner::passthrough`] — both streams inherited. Nothing is captured, and
+//!   the outcome says so by carrying no text at all rather than a pair of empty
+//!   strings. `git clone`'s progress, and `devpod up` until it moved to
+//!   `watched`.
 //! - [`Runner::session`] — stdin and stdout inherited, stderr read line by line
 //!   as it arrives. The terminal-session case: devpod puts the real terminal
 //!   into raw mode through stdin/stdout and asks for a pty on that basis, so a
 //!   pipe on either changes what devpod does; only stderr is read, so devpod's
 //!   report of how the session ended can be interpreted instead of dumped on
 //!   the user. Lines reach the caller while the session is still running.
+//! - [`Runner::watched`] — stdin inherited, both output streams read line by
+//!   line and written straight back to the stream each came from. `devpod up`
+//!   builds an image for minutes and its progress belongs on the user's terminal
+//!   as it happens, but one line of it means the build is never going to finish
+//!   (devpod parked on a workspace lock), and that line is an `info`, which
+//!   devpod's logger writes to *stdout*. So both streams are read, and the
+//!   caller sees every line without owning any of them.
 //! - [`Runner::detach`] — a new session (`setsid`) with null stdio, never waited
 //!   for. The background completion refresh: it outlives the `dl` that started
 //!   it, and a Ctrl-C in the shell that started `dl` must not reach it.
 //!
-//! The fifth exotic is a field rather than a method: [`StdinPlan::File`] hands
+//! The sixth exotic is a field rather than a method: [`StdinPlan::File`] hands
 //! an open descriptor to the child, because the payload `tools.py` streams into
 //! a container runs to hundreds of megabytes that have no business in this
 //! process's memory.
@@ -49,7 +57,8 @@
 //! stdout, which is to say they hand it the *terminal*, and a terminal carries
 //! modes as well as bytes. A child that is killed rather than exited leaves its
 //! modes switched on with nobody left to switch them off, so both methods write a
-//! restore as soon as they reap the child. The `terminal` module is that string
+//! restore as soon as they reap the child, and so does [`Runner::watched`], which
+//! hands over stdin alone but took `devpod up` over from `passthrough`. The `terminal` module is that string
 //! and the argument for why writing it after a clean session costs nothing.
 //!
 //! # No English
@@ -240,8 +249,25 @@ pub struct SpawnSpec {
     /// default) keeps the child in this process's group, so it stays the
     /// controlling terminal's foreground group and can read the PTY without
     /// taking SIGTTIN — required for an interactive `ssh -t`, and what the Python
-    /// original did. Only `passthrough` reads this field.
+    /// original did. `passthrough`, `session` and `watched` read this field;
+    /// `capture`'s children never lead a group, and `detach`'s lead a session.
     pub own_group: bool,
+    /// Whether this child's stdout is a progress log rather than anybody's
+    /// payload, in which case [`Runner::watched`] puts it on **stderr**.
+    ///
+    /// Read by `watched` alone, and `false` by default, so a child says this
+    /// about itself rather than having it assumed. `devpod up` is what says it:
+    /// see [`Runner::watched`] for the measurement that made this a field rather
+    /// than the whole method's behaviour.
+    pub stdout_is_log: bool,
+    /// Lines a [`Runner::watched`] run reads but does not echo: any line holding
+    /// one of these substrings still reaches `on_line`, and goes no further.
+    ///
+    /// Read by `watched` alone, and empty by default. devlaunch sets it for
+    /// devpod's warning about a workspace record devpod cannot load, which
+    /// devpod repeats on every `up` and which dl has already named once in its
+    /// own words (devlaunch#705).
+    pub quiet_lines: Vec<String>,
 }
 
 impl From<Invocation> for SpawnSpec {
@@ -276,12 +302,21 @@ impl SpawnSpec {
         self
     }
 
-    /// The [`Runner::passthrough`] child should lead a process group of its own,
-    /// so this process's SIGINT handler can tear it down independently. For
-    /// `devpod up`; see [`SpawnSpec::own_group`].
+    /// The [`Runner::passthrough`], [`Runner::session`] or [`Runner::watched`]
+    /// child should lead a process group of its own, so this process's SIGINT
+    /// handler can tear it down independently. For `devpod up`; see
+    /// [`SpawnSpec::own_group`].
     #[must_use]
     pub fn leading_its_own_group(mut self) -> Self {
         self.own_group = true;
+        self
+    }
+
+    /// Everything this child writes is progress, so a [`Runner::watched`] run of
+    /// it puts both streams on stderr. See [`SpawnSpec::stdout_is_log`].
+    #[must_use]
+    pub fn with_stdout_as_log(mut self) -> Self {
+        self.stdout_is_log = true;
         self
     }
 
@@ -443,6 +478,19 @@ pub enum DetachOutcome {
 /// alternative spelling, a `Sync` bound at each call site that needs it, puts the
 /// requirement in the callers rather than in the contract and lets an
 /// implementation exist that satisfies some callers and not others.
+/// What a [`Runner::watched_for_silence`] run hands its caller.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Heard<'a> {
+    /// A line the child wrote, on either stream, without its newline.
+    Line(&'a str),
+    /// The child has written nothing for this long and is still running.
+    ///
+    /// Measured from the last line rather than from the start of the call, so it
+    /// is the age of the step the child is on, and it restarts when the child
+    /// writes again (devlaunch#576).
+    Quiet(Duration),
+}
+
 pub trait Runner: Sync {
     /// Run to completion, reading both streams as text.
     fn capture(&self, spec: &SpawnSpec) -> Outcome<CapturedText>;
@@ -458,21 +506,66 @@ pub trait Runner: Sync {
     /// of a remote exit status) is held back rather than shown.
     fn session(&self, spec: &SpawnSpec, on_stderr_line: &mut dyn FnMut(&str)) -> Outcome;
 
-    /// [`Runner::session`], with the *silences* reported as well as the lines.
+    /// Run a passthrough whose output is read on the way past: stdin inherited,
+    /// stdout and stderr each read a line at a time and written straight back to
+    /// the stream they arrived on, and every line handed to `on_line` as well.
     ///
-    /// The one thing a caller cannot work out for itself from a line sink: a
-    /// callback that is not being called says nothing, and "devpod has printed
-    /// nothing for five minutes" is exactly what a launch wants to be able to
-    /// say (devlaunch#576). Only something sitting on the read can time it.
+    /// For a child whose output is a log the caller wants to *act* on while it
+    /// is still running -- `devpod up` sitting on a workspace lock -- and which
+    /// does not need the terminal on stdout. `on_line` reads and does not own:
+    /// the bytes are already on their way back out when it is called, so it
+    /// cannot hold a line back the way [`Runner::session`]'s sink can. It also
+    /// cannot tell which stream a line came from, on purpose: devpod's logger
+    /// splits by *level* (`info` to stdout, `fatal` to stderr), so a watch that
+    /// read one stream would be a watch on a guess about severity.
     ///
-    /// **Defaulted, so this is not a second mechanism.** A runner that has not
-    /// been taught to watch a clock still runs the call and still delivers every
-    /// line; the only thing lost is the tick. That is what the fakes and
-    /// wrappers in this tree take. [`ProcessRunner`] overrides it and expresses
-    /// [`Runner::session`] in terms of it, so there is one loop and `session` is
-    /// the narrower view of it rather than a copy.
-    fn watched_session(&self, spec: &SpawnSpec, output: &mut dyn SessionOutput) -> Outcome {
-        self.session(spec, &mut |line| output.line(line))
+    /// # Unless the child says its stdout is a log
+    ///
+    /// [`SpawnSpec::stdout_is_log`] moves the stdout half onto stderr as well,
+    /// and the launch's `devpod up` is the child that sets it. devpod's logger
+    /// sends `info` to **stdout**, so a launch that echoed each line back where
+    /// it came from put the build's whole transcript there: measured at 26KB for
+    /// one cold `dl <ws> -- <command>` against a prebuilt image, ahead of the
+    /// command's own twelve bytes and indistinguishable from them by stream.
+    ///
+    /// That falsified the promise `docs/agents-using-dl.md` publishes and
+    /// `test/e2e/test_agent_subprocess_contract.py` pins -- stdout is the
+    /// command's, verbatim -- for exactly the callers the page is addressed to.
+    /// It was invisible to that guard because the guard only ever asked a
+    /// **warm** workspace, which runs no `up` at all, so a caller reading JSON
+    /// off `dl ws -- cat some.json` met devpod's log in front of it the first
+    /// time the workspace happened to be stopped.
+    ///
+    /// Per child rather than for the method, because the other `watched` caller
+    /// is `dl <ws> rm`, whose stdout is devpod's own "Successfully deleted"
+    /// report and is pinned as such by `dl/tests/grammar.rs`. Nothing is lost by
+    /// moving the launch's: a person watching a build reads it on the terminal
+    /// either way, since both streams land there.
+    ///
+    /// Lines arrive without their newline. Order is kept within a stream and
+    /// only approximately across the two, which is one pipe read after another
+    /// and no worse than the terminal would have shown.
+    fn watched(&self, spec: &SpawnSpec, on_line: &mut dyn FnMut(&str)) -> Outcome;
+
+    /// [`Runner::watched`], and the silences between lines timed as well.
+    ///
+    /// Each line on either stream is echoed exactly as `watched` echoes it and
+    /// handed over as [`Heard::Line`]. While the child writes nothing, a
+    /// [`Heard::Quiet`] arrives every `every`, carrying how long it has been since
+    /// the last line. Only something sitting on the read can time a silence: a
+    /// line callback that is not being called says nothing.
+    ///
+    /// Defaulted to `watched` with no silences reported, so a fake or a wrapper
+    /// that implements `watched` alone is complete. The timeout is the spec's as
+    /// before: a report does not push it back.
+    fn watched_for_silence(
+        &self,
+        spec: &SpawnSpec,
+        every: Duration,
+        on_heard: &mut dyn FnMut(Heard<'_>),
+    ) -> Outcome {
+        let _ = every;
+        self.watched(spec, &mut |line| on_heard(Heard::Line(line)))
     }
 
     /// Start a child in a session of its own with null stdio, and do not wait.
@@ -481,53 +574,6 @@ pub trait Runner: Sync {
     /// waits for cannot have a timeout, and one that survives this process
     /// cannot be reading its stdin, so neither field has a meaning to give.
     fn detach(&self, what: &Invocation) -> DetachOutcome;
-}
-
-/// What a session tells its caller: the lines the child wrote, and the silences
-/// between them.
-///
-/// One trait and not two callbacks, because they are one observation of one
-/// stream: a caller handed them separately could pass a line sink and a silence
-/// sink that disagreed about which call they were watching. Both are `&mut self`
-/// on one value, so there is one watcher per session by construction.
-pub trait SessionOutput {
-    /// One line the child wrote to stderr, without its newline.
-    fn line(&mut self, line: &str);
-
-    /// How often to report a silence, or `None` to never report one.
-    ///
-    /// `None` is the default and is what every caller that only wants the lines
-    /// gets: the read then blocks with no deadline of its own, exactly as it did
-    /// before silences were reported at all, so a session that runs for an hour
-    /// wakes for the hour's worth of output and nothing else.
-    fn quiet_interval(&self) -> Option<Duration> {
-        None
-    }
-
-    /// The child has written nothing for `quiet`.
-    ///
-    /// Called on [`SessionOutput::quiet_interval`] while the child is silent and
-    /// never while it is talking: the measurement restarts at zero after every
-    /// [`SessionOutput::line`], so what this reports is the gap since the last
-    /// thing the child said and not the age of the call.
-    fn quiet(&mut self, quiet: Duration);
-}
-
-/// A watcher that only wants the lines: [`Runner::session`]'s sink, as a
-/// [`SessionOutput`].
-///
-/// Named rather than written as a closure at each site, because the interesting
-/// half of it is the half that is missing: it reports no silences and asks for
-/// no interval, so wrapping a plain line sink in one cannot accidentally start a
-/// clock.
-pub struct Lines<F>(pub F);
-
-impl<F: FnMut(&str)> SessionOutput for Lines<F> {
-    fn line(&mut self, line: &str) {
-        (self.0)(line);
-    }
-
-    fn quiet(&mut self, _quiet: Duration) {}
 }
 
 /// The production runner: [`std::process::Command`], and nothing else.
@@ -601,13 +647,46 @@ impl Runner for ProcessRunner {
     }
 
     fn passthrough(&self, spec: &SpawnSpec) -> Outcome {
-        let (mut child, note) = match start_foreground(spec, Stdio::inherit(), Stdio::inherit()) {
-            Ok(started) => started,
-            Err(outcome) => return outcome.retyped(),
+        // Whether this child leads a process group of its own is the caller's
+        // decision, carried on the spec (see [`SpawnSpec::own_group`]).
+        //
+        // `devpod up` set it here until devlaunch#600 moved that call to
+        // `watched`, and the arm stays because the decision is the spec's and
+        // not this method's. The reason is unchanged: the build is the one
+        // long-running foreground child, and the one a Ctrl-C used to orphan —
+        // `dl`'s `_exit(130)` released the launch lock while the build carried
+        // on holding it (concurrency review F3). Leading its own group lets
+        // `dl`'s interrupt handler `killpg` the build before it exits, so the
+        // build comes down with `dl` rather than outliving it, even when the
+        // interrupt arrived as `kill -INT <pid>`.
+        //
+        // An interactive `ssh -t` (the passthrough caller today) must NOT: a
+        // child in a group of its own is no longer the controlling terminal's
+        // foreground group, so its first read of the PTY earns a SIGTTIN and the
+        // session hangs. It stays in this process's group, which is also what
+        // the Python original did — as do `capture`'s children, and `session`'s
+        // and `watched`'s unless their spec says otherwise, for the same reason.
+        let ending = if spec.own_group {
+            let mut child = match start(spec, Stdio::inherit(), Stdio::inherit(), OwnGroup::Yes) {
+                Ok(child) => child,
+                Err(outcome) => return outcome.retyped(),
+            };
+            note_own_group(&child);
+            let ending = wait(&mut child, spec.timeout);
+            // Reaped now, so the handler must not signal a possibly-recycled pgid.
+            interrupt::clear_foreground_child();
+            ending
+        } else {
+            // The child stays in this process's group. Its "pgid" would be this
+            // process's own group, so it must NOT be noted for the interrupt
+            // handler — a `killpg` on it would fell `dl` and the whole foreground
+            // group. Just spawn, wait, and return.
+            let mut child = match start(spec, Stdio::inherit(), Stdio::inherit(), OwnGroup::No) {
+                Ok(child) => child,
+                Err(outcome) => return outcome.retyped(),
+            };
+            wait(&mut child, spec.timeout)
         };
-        let ending = wait(&mut child, spec.timeout);
-        // Reaped now, so the handler must not signal a possibly-recycled pgid.
-        drop(note);
         // The child had this process's stdout, so it had the terminal, so it may
         // have left modes switched on that only it was ever going to switch off —
         // and if it was killed rather than exited, it certainly did. Undone here,
@@ -623,140 +702,31 @@ impl Runner for ProcessRunner {
     }
 
     fn session(&self, spec: &SpawnSpec, on_stderr_line: &mut dyn FnMut(&str)) -> Outcome {
-        // The narrower view of the one loop, not a copy of it: `Lines` asks for no
-        // interval, so the read blocks exactly as it always did.
-        self.watched_session(spec, &mut Lines(on_stderr_line))
+        // stdout stays the terminal's: devpod puts it into raw mode through
+        // stdin/stdout and asks for a pty on that basis, so a pipe there changes
+        // what devpod does. Only stderr is read, and the sink owns each line.
+        streamed(spec, Stdio::inherit(), None, &mut |event| {
+            if let Event::Line(_, line) = event {
+                on_stderr_line(line);
+            }
+        })
     }
 
-    fn watched_session(&self, spec: &SpawnSpec, output: &mut dyn SessionOutput) -> Outcome {
-        let (mut child, note) = match start_foreground(spec, Stdio::inherit(), Stdio::piped()) {
-            Ok(started) => started,
-            Err(outcome) => return outcome.retyped(),
-        };
-        // The lines are read on a thread and handed over here as they arrive,
-        // so a session that runs for an hour reports devpod's warnings when
-        // devpod writes them — and so a timeout can still elapse while the
-        // child is quiet.
-        let (lines, reader) = match child.stderr.take() {
-            Some(pipe) => {
-                let (tx, rx) = mpsc::channel();
-                let reader = thread::spawn(move || {
-                    let mut reader = BufReader::new(pipe);
-                    let mut buffer = Vec::new();
-                    loop {
-                        buffer.clear();
-                        match reader.read_until(b'\n', &mut buffer) {
-                            Ok(0) | Err(_) => break,
-                            Ok(_) => {
-                                let mut line = String::from_utf8_lossy(&buffer).into_owned();
-                                while line.ends_with('\n') || line.ends_with('\r') {
-                                    line.pop();
-                                }
-                                if tx.send(line).is_err() {
-                                    break;
-                                }
-                            }
-                        }
-                    }
-                });
-                (Some(rx), Some(reader))
+    fn watched(&self, spec: &SpawnSpec, on_line: &mut dyn FnMut(&str)) -> Outcome {
+        echoed(spec, None, &mut |heard| {
+            if let Heard::Line(line) = heard {
+                on_line(line);
             }
-            None => (None, None),
-        };
+        })
+    }
 
-        let deadline = spec.timeout.map(|limit| Instant::now() + limit);
-        // Asked once. A watcher that changed its mind between reads would move the
-        // tick the loop is already waiting on, which is a silence reported at an
-        // interval nobody chose.
-        let tick = output.quiet_interval();
-        let mut timed_out = false;
-        if let Some(lines) = lines {
-            // When the child last said something, which is what a silence is
-            // measured from -- not the start of the call. It restarts at every
-            // line, so a step that takes five minutes is reported as five minutes
-            // and a call that has been talking all along is never reported at all.
-            let mut last_spoke = Instant::now();
-            // Tracked apart from `last_spoke`, and it has to be: a tick does not
-            // make the child speak, so an interval measured from `last_spoke`
-            // would be in the past the instant after it fired and every read would
-            // return immediately -- a spin that reports the same silence thousands
-            // of times a second. This one is pushed forward by each report.
-            let mut next_tick = tick.map(|tick| last_spoke + tick);
-            loop {
-                // The nearer of the two clocks. The deadline kills the child and
-                // the tick does not, so a read that could have been either has to
-                // wake for whichever comes first and work out afterwards which it
-                // was -- from the time, not from the wake.
-                let wake = match (deadline, next_tick) {
-                    (None, None) => None,
-                    (Some(deadline), None) => Some(deadline),
-                    (None, Some(next_tick)) => Some(next_tick),
-                    (Some(deadline), Some(next_tick)) => Some(deadline.min(next_tick)),
-                };
-                let received = match wake {
-                    None => lines.recv().map_err(|_| Waited::Closed),
-                    Some(wake) => {
-                        let left = wake.saturating_duration_since(Instant::now());
-                        lines.recv_timeout(left).map_err(|error| match error {
-                            mpsc::RecvTimeoutError::Timeout => Waited::Elapsed,
-                            mpsc::RecvTimeoutError::Disconnected => Waited::Closed,
-                        })
-                    }
-                };
-                match received {
-                    Ok(line) => {
-                        last_spoke = Instant::now();
-                        next_tick = tick.map(|tick| last_spoke + tick);
-                        output.line(&line);
-                    }
-                    Err(Waited::Closed) => break,
-                    Err(Waited::Elapsed) => {
-                        // Whose deadline elapsed, asked of the clock rather than
-                        // of which value went into the wake: a tick that fires in
-                        // the same millisecond as the timeout must still kill the
-                        // child, and a timeout that has not arrived must not.
-                        if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
-                            timed_out = true;
-                            break;
-                        }
-                        // From now rather than from the tick that just fired, so a
-                        // slow watcher delays the next report instead of banking a
-                        // backlog of them to deliver back to back.
-                        next_tick = tick.map(|tick| Instant::now() + tick);
-                        output.quiet(last_spoke.elapsed());
-                    }
-                }
-            }
-        }
-        let ending = if timed_out {
-            kill(&mut child)
-        } else {
-            // The pipe is closed, so the child is on its way out; whatever is
-            // left of its timeout is what it has to finish in.
-            wait(
-                &mut child,
-                deadline.map(|d| d.saturating_duration_since(Instant::now())),
-            )
-        };
-        // Reaped now, so the handler must not signal a possibly-recycled pgid.
-        drop(note);
-        // The reader is joined only when the pipe closed of its own accord (the
-        // loop broke on Closed, so the thread is already on its way out). On a
-        // timeout it is abandoned: a descendant in a session of its own can hold
-        // the stderr pipe past the kill, and `read_until` would block the join
-        // forever (#301). A bound of zero, where `capture`'s success path takes
-        // [`DRAIN_GRACE`], and for the same reason its own timeout path does:
-        // the lines have already been handed over as they arrived, so there is
-        // nothing left here that waiting could collect.
-        if !timed_out && let Some(reader) = reader {
-            let _ = reader.join();
-        }
-        // As in `passthrough`, and for the same reason: this child had stdin and
-        // stdout, which is to say it had the terminal. `devpod ssh` is the other
-        // way into a workspace, so the agent that gets killed in there strands
-        // exactly the same modes as the one reached over `ssh -t`.
-        terminal::restore();
-        ending.into()
+    fn watched_for_silence(
+        &self,
+        spec: &SpawnSpec,
+        every: Duration,
+        on_heard: &mut dyn FnMut(Heard<'_>),
+    ) -> Outcome {
+        echoed(spec, Some(every), on_heard)
     }
 
     fn detach(&self, what: &Invocation) -> DetachOutcome {
@@ -796,6 +766,59 @@ impl Runner for ProcessRunner {
             },
         }
     }
+}
+
+/// The body of [`Runner::watched`] and [`Runner::watched_for_silence`]: every
+/// line echoed back where it belongs and handed over, and with `quiet_every`
+/// set, the silences between lines reported too.
+fn echoed(
+    spec: &SpawnSpec,
+    quiet_every: Option<Duration>,
+    on_heard: &mut dyn FnMut(Heard<'_>),
+) -> Outcome {
+    // Both streams read, and each line put straight back where it came from
+    // before the caller sees it, so from the outside this is a passthrough
+    // that happened to be read -- except for a child whose stdout is a log,
+    // which leaves on stderr with the rest of it. `writeln!` on the locked
+    // handle rather than `println!`, which panics on a closed stdout --
+    // `dl ... | head` is an ordinary thing to type -- where a build that goes
+    // on printing into a pipe nobody reads should lose the line and not the
+    // launch.
+    let stdout_is_log = spec.stdout_is_log;
+    streamed(spec, Stdio::piped(), quiet_every, &mut |event| {
+        use std::io::Write as _;
+        let (stream, line) = match event {
+            Event::Line(stream, line) => (stream, line),
+            Event::Quiet(quiet) => return on_heard(Heard::Quiet(quiet)),
+        };
+        if spec
+            .quiet_lines
+            .iter()
+            .any(|quiet| line.contains(quiet.as_str()))
+        {
+            on_heard(Heard::Line(line));
+            return;
+        }
+        match stream {
+            Stream::Stdout if !stdout_is_log => {
+                let mut out = std::io::stdout().lock();
+                let _ = writeln!(out, "{line}");
+            }
+            Stream::Stdout | Stream::Stderr => {
+                let mut err = std::io::stderr().lock();
+                let _ = writeln!(err, "{line}");
+            }
+        }
+        on_heard(Heard::Line(line));
+    })
+}
+
+/// What [`streamed`] hands its caller.
+enum Event<'a> {
+    /// A line from one of the piped streams, without its newline.
+    Line(Stream, &'a str),
+    /// Nothing from any pipe for this long; see [`Heard::Quiet`].
+    Quiet(Duration),
 }
 
 /// Why a session's wait for the next stderr line ended.
@@ -864,6 +887,192 @@ fn command(what: &Invocation) -> Command {
     command
 }
 
+/// Which of a child's output streams a line came from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Stream {
+    Stdout,
+    Stderr,
+}
+
+/// Read `pipe` to its end on a thread of its own, handing over each line as it
+/// arrives, tagged with the stream it is.
+///
+/// A thread per pipe rather than a `poll` over both, because the lines are wanted
+/// as they happen -- a session that runs for an hour reports devpod's warnings
+/// when devpod writes them -- and because a timeout has to be able to elapse
+/// while the child is quiet, which a blocking read on the calling thread could
+/// not notice.
+fn pump(
+    pipe: impl Read + Send + 'static,
+    stream: Stream,
+    lines: mpsc::Sender<(Stream, String)>,
+) -> thread::JoinHandle<()> {
+    thread::spawn(move || {
+        let mut reader = BufReader::new(pipe);
+        let mut buffer = Vec::new();
+        loop {
+            buffer.clear();
+            match reader.read_until(b'\n', &mut buffer) {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {
+                    let mut line = String::from_utf8_lossy(&buffer).into_owned();
+                    while line.ends_with('\n') || line.ends_with('\r') {
+                        line.pop();
+                    }
+                    if lines.send((stream, line)).is_err() {
+                        break;
+                    }
+                }
+            }
+        }
+    })
+}
+
+/// The body [`Runner::session`] and [`Runner::watched`] share: stdin inherited,
+/// stderr piped, stdout as `stdout` says, and every line from a piped stream
+/// handed to `on_line` as it arrives, until every pipe has closed.
+///
+/// Whether the child leads a group of its own is the spec's decision here as in
+/// `passthrough`, and about the same child: `devpod up` runs through `watched` so
+/// its output can be read for devpod's lock line (devlaunch#600), and it has to
+/// keep the group the interrupt drain `killpg`s or it is the very orphan that
+/// drain exists to kill (devlaunch#304). The interactive `ssh -t` sets nothing
+/// and stays in ours, for the SIGTTIN reason `passthrough` gives.
+fn streamed(
+    spec: &SpawnSpec,
+    stdout: Stdio,
+    quiet_every: Option<Duration>,
+    on_event: &mut dyn FnMut(Event<'_>),
+) -> Outcome {
+    let own_group = if spec.own_group {
+        OwnGroup::Yes
+    } else {
+        OwnGroup::No
+    };
+    let mut child = match start(spec, stdout, Stdio::piped(), own_group) {
+        Ok(child) => child,
+        Err(outcome) => return outcome.retyped(),
+    };
+    if spec.own_group {
+        note_own_group(&child);
+    }
+    // One channel for however many pipes there are: `recv` reports closed only
+    // when every sender is gone, which is every pipe at EOF. The spare sender
+    // is dropped at once so this thread's own copy is not the one keeping it open.
+    let (tx, lines) = mpsc::channel();
+    let mut readers = Vec::new();
+    if let Some(pipe) = child.stdout.take() {
+        readers.push(pump(pipe, Stream::Stdout, tx.clone()));
+    }
+    if let Some(pipe) = child.stderr.take() {
+        readers.push(pump(pipe, Stream::Stderr, tx.clone()));
+    }
+    drop(tx);
+
+    let deadline = spec.timeout.map(|limit| Instant::now() + limit);
+    let mut timed_out = false;
+    // When a pipe last gave a line, which is what a silence is measured from --
+    // not the start of the call. It restarts at every line, so a step that takes
+    // five minutes reads as five minutes and a child that talks is never reported.
+    let mut last_spoke = Instant::now();
+    // Kept apart from `last_spoke`: a report does not make the child speak, so a
+    // tick measured from `last_spoke` would be in the past the moment it fired and
+    // every read after it would return at once. Each report pushes this forward.
+    let mut next_report = quiet_every.map(|every| last_spoke + every);
+    loop {
+        // The nearer of the two clocks. Which one it was is read off the clock
+        // afterwards, so a report due in the same instant as the deadline still
+        // lets the deadline kill the child.
+        let wake = match (deadline, next_report) {
+            (None, None) => None,
+            (Some(at), None) | (None, Some(at)) => Some(at),
+            (Some(deadline), Some(report)) => Some(deadline.min(report)),
+        };
+        let received = match wake {
+            None => lines.recv().map_err(|_| Waited::Closed),
+            Some(wake) => {
+                let left = wake.saturating_duration_since(Instant::now());
+                lines.recv_timeout(left).map_err(|error| match error {
+                    mpsc::RecvTimeoutError::Timeout => Waited::Elapsed,
+                    mpsc::RecvTimeoutError::Disconnected => Waited::Closed,
+                })
+            }
+        };
+        match received {
+            Ok((stream, line)) => {
+                last_spoke = Instant::now();
+                next_report = quiet_every.map(|every| last_spoke + every);
+                on_event(Event::Line(stream, &line));
+            }
+            Err(Waited::Closed) => break,
+            Err(Waited::Elapsed) => {
+                if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+                    timed_out = true;
+                    break;
+                }
+                // From now rather than from the report that was due, so a slow
+                // caller delays the next one instead of banking a backlog.
+                next_report = quiet_every.map(|every| Instant::now() + every);
+                on_event(Event::Quiet(last_spoke.elapsed()));
+            }
+        }
+    }
+    let ending = if timed_out {
+        kill(&mut child)
+    } else {
+        // Every pipe is closed, so the child is on its way out; whatever is
+        // left of its timeout is what it has to finish in.
+        wait(
+            &mut child,
+            deadline.map(|d| d.saturating_duration_since(Instant::now())),
+        )
+    };
+    // The readers are joined only when the pipes closed of their own accord (the
+    // loop broke on Closed, so the threads are already on their way out). On a
+    // timeout they are abandoned: a descendant in a session of its own can hold
+    // a pipe past the kill, and `read_until` would block the join forever
+    // (#301). A bound of zero, where `capture`'s success path takes
+    // [`DRAIN_GRACE`], and for the same reason its own timeout path does: the
+    // lines have already been handed over as they arrived, so there is nothing
+    // left here that waiting could collect.
+    if !timed_out {
+        for reader in readers {
+            let _ = reader.join();
+        }
+    }
+    // Reaped now, so the handler must not signal a possibly-recycled pgid.
+    if spec.own_group {
+        interrupt::clear_foreground_child();
+    }
+    // As in `passthrough`, and for the same reason: a `session` child had stdin
+    // and stdout, which is to say it had the terminal, and `devpod ssh` is the
+    // other way into a workspace, so the agent that gets killed in there strands
+    // exactly the same modes as the one reached over `ssh -t`. A `watched` child
+    // had only stdin, and the restore is what `passthrough` did after `devpod up`
+    // before it moved here; see [`terminal`] for why it costs nothing.
+    terminal::restore();
+    ending.into()
+}
+
+/// Put a child spawned with [`OwnGroup::Yes`] on the interrupt handler's books.
+///
+/// The child led its own group from its `pre_exec`, so its pgid is its pid; set
+/// it from the parent too to close the fork-to-exec window. The caller undoes this
+/// with [`interrupt::clear_foreground_child`] once the child is reaped, so the
+/// handler never signals a possibly-recycled pgid. Shared by `passthrough` and
+/// [`streamed`], because the child it describes is the same `devpod up` on either
+/// route and the two must not drift.
+fn note_own_group(child: &Child) {
+    let pgid = child.id() as i32;
+    // SAFETY: `setpgid` on our own just-spawned child; EACCES (already exec'd) or
+    // ESRCH (already gone) are both fine — the child's own `pre_exec` establishes
+    // the group regardless.
+    unsafe {
+        libc::setpgid(pgid, pgid);
+    }
+    interrupt::note_foreground_child(pgid);
+}
+
 /// Whether a child leads a process group of its own.
 ///
 /// [`OwnGroup::Yes`] is `setpgid(0, 0)`, not `setsid`: the child stays in this
@@ -874,73 +1083,6 @@ fn command(what: &Invocation) -> Command {
 enum OwnGroup {
     No,
     Yes,
-}
-
-/// The interrupt handler's note about a foreground child's process group,
-/// withdrawn when this is dropped.
-///
-/// A guard and not a second call, because there are two methods that have to
-/// remember to withdraw it and the moment they must do it in is the same: the
-/// child has been reaped, so its pgid can be recycled, and a handler that
-/// signalled it after that would be signalling somebody else. `false` is a child
-/// in this process's own group, which is never noted at all.
-struct ForegroundNote(bool);
-
-impl Drop for ForegroundNote {
-    fn drop(&mut self) {
-        if self.0 {
-            interrupt::clear_foreground_child();
-        }
-    }
-}
-
-/// Spawn a long-running foreground child in the process group the spec asks for.
-///
-/// Whether the child leads a group of its own is the caller's decision, carried
-/// on the spec (see [`SpawnSpec::own_group`]). One place for the dance rather
-/// than one per method, because [`Runner::passthrough`] and [`Runner::session`]
-/// both run a child that holds the terminal for minutes, and a second
-/// hand-written copy of the parent-side `setpgid` is a copy that can be subtly
-/// wrong in whichever method nobody was thinking about at the time.
-///
-/// `devpod up` sets it: it is the one long-running foreground child, and the one
-/// a Ctrl-C used to orphan — `dl`'s `_exit(130)` released the launch lock while
-/// the build carried on holding it (concurrency review F3). Leading its own group
-/// lets `dl`'s interrupt handler `killpg` the build before it exits, so the build
-/// comes down with `dl` rather than outliving it, even when the interrupt arrived
-/// as `kill -INT <pid>`.
-///
-/// An interactive `ssh -t` must NOT: a child in a group of its own is no longer
-/// the controlling terminal's foreground group, so its first read of the PTY
-/// earns a SIGTTIN and the session hangs. It stays in this process's group, which
-/// is also what the Python original did — as does `capture`'s child, for the same
-/// reason.
-fn start_foreground(
-    spec: &SpawnSpec,
-    stdout: Stdio,
-    stderr: Stdio,
-) -> Result<(Child, ForegroundNote), NoChild> {
-    if !spec.own_group {
-        // The child stays in this process's group. Its "pgid" would be this
-        // process's own group, so it must NOT be noted for the interrupt handler
-        // — a `killpg` on it would fell `dl` and the whole foreground group.
-        return Ok((
-            start(spec, stdout, stderr, OwnGroup::No)?,
-            ForegroundNote(false),
-        ));
-    }
-    let child = start(spec, stdout, stderr, OwnGroup::Yes)?;
-    // The child led its own group from its `pre_exec`, so its pgid is its pid;
-    // set it from the parent too to close the fork-to-exec window.
-    let pgid = child.id() as i32;
-    // SAFETY: `setpgid` on our own just-spawned child; EACCES (already exec'd) or
-    // ESRCH (already gone) are both fine — the child's own `pre_exec` establishes
-    // the group regardless.
-    unsafe {
-        libc::setpgid(pgid, pgid);
-    }
-    interrupt::note_foreground_child(pgid);
-    Ok((child, ForegroundNote(true)))
 }
 
 /// Spawn `spec`, or say why there is no child.
@@ -977,6 +1119,12 @@ fn start(
                 Ok(())
             });
         }
+        // The child that leads its own group is the `devpod up`, and it is the one
+        // that holds devpod's workspace flock. SIGKILL rather than SIGTERM: the
+        // orphans this exists for are `devpod up`s that already had a SIGTERM
+        // from the interrupt handler and did not stop. See
+        // [`interrupt::ends_with_this_process`].
+        interrupt::ends_with_this_process(&mut command, libc::SIGKILL);
     }
     command
         .spawn()

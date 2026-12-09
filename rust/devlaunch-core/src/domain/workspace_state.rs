@@ -69,9 +69,12 @@
 //!
 //! Ported from `devlaunch/workspace_state.py`.
 
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
-use crate::clients::git::{Git, GitAnswer, TagRef};
+use crate::clients::git::{
+    Change, Git, GitAnswer, LocalBranch, PathChange, REFS_HEADS, RemoteRef, TagRef, TextMerge,
+};
 
 /// The bare cache a clone was made from, when there is one to consult.
 ///
@@ -288,6 +291,17 @@ impl ByLocalTags {
             commits: NonEmpty::of(commits)?,
         })
     }
+
+    /// The attribution without the commits a remote already holds a copy of,
+    /// or nothing when that leaves none.
+    ///
+    /// So the tag share stays a share of the count it is printed beside.
+    fn leaving_out(self, copied: &[String]) -> Option<Self> {
+        Some(Self {
+            commits: NonEmpty::of(not_among(self.commits.iter(), copied))?,
+            tags: self.tags,
+        })
+    }
 }
 
 /// The prefix every tag refname carries, stripped for display.
@@ -372,12 +386,24 @@ impl<T> NonEmpty<T> {
         })
     }
 
+    /// The item the sequence always holds.
+    pub fn first(&self) -> &T {
+        &self.first
+    }
+
     pub(crate) fn len(&self) -> usize {
         1 + self.rest.len()
     }
 
     pub fn iter(&self) -> impl Iterator<Item = &T> {
         std::iter::once(&self.first).chain(self.rest.iter())
+    }
+
+    pub(crate) fn map<U>(&self, mut f: impl FnMut(&T) -> U) -> NonEmpty<U> {
+        NonEmpty {
+            first: f(&self.first),
+            rest: self.rest.iter().map(f).collect(),
+        }
     }
 }
 
@@ -401,6 +427,15 @@ impl<T> NonEmpty<T> {
 pub(crate) struct CloneState {
     pub(crate) branch: Option<String>,
     pub(crate) unsaved: Unsaved,
+    /// The unpushed commits the count's rules cleared, as full hashes
+    /// ([`cleared_by_the_rules`]).
+    ///
+    /// For the agent worktree lines of the same verdict, which take these out
+    /// of their own listings: they then clear what `unsaved` cleared, and the
+    /// rules run once. Empty wherever the rules cleared nothing, and wherever
+    /// git refused before they ran, so a worktree line then stays as git
+    /// listed it.
+    pub(crate) cleared: Vec<String>,
 }
 
 /// Report what *clone* holds. The only function here that talks to git.
@@ -458,6 +493,7 @@ pub(crate) fn read_clone(git: &Git<'_>, clone: &Path, bare: BareCache<'_>) -> Cl
             return CloneState {
                 branch: None,
                 unsaved: Unsaved::NothingToLose,
+                cleared: Vec::new(),
             };
         }
         Err(error) => {
@@ -467,6 +503,7 @@ pub(crate) fn read_clone(git: &Git<'_>, clone: &Path, bare: BareCache<'_>) -> Cl
                     clone: clone.to_path_buf(),
                     error: error.to_string(),
                 }),
+                cleared: Vec::new(),
             };
         }
     };
@@ -474,6 +511,7 @@ pub(crate) fn read_clone(git: &Git<'_>, clone: &Path, bare: BareCache<'_>) -> Cl
         return CloneState {
             branch: None,
             unsaved: Unsaved::NothingToLose,
+            cleared: Vec::new(),
         };
     }
     // Empty means git answered without naming a branch, which is not a branch;
@@ -483,15 +521,22 @@ pub(crate) fn read_clone(git: &Git<'_>, clone: &Path, bare: BareCache<'_>) -> Cl
         GitAnswer::Said(head) if !head.is_empty() => Some(head),
         _ => None,
     };
-    let unsaved = unsaved(git, clone, bare);
-    CloneState { branch, unsaved }
+    let (unsaved, cleared) = unsaved(git, clone, bare);
+    CloneState {
+        branch,
+        unsaved,
+        cleared,
+    }
 }
 
 /// What would be lost by deleting *clone*, as far as git can be made to say.
 ///
-/// The guard `dl <ws> rm` consults. Thin on purpose: the interesting behaviour is
-/// in [`read_clone`], and this is the name the guard reads by. Total — every path
-/// returns one of the three arms, and none of them means "go ahead" by default.
+/// The clone's own count, without the agent worktree lines that the guard
+/// `dl <ws> rm` adds to it (`flows::agent_worktrees::clone_verdict`, which reads
+/// [`read_clone`] so that both halves share [`CloneState::cleared`]). Kept for
+/// the tests that pin the clone's own count. Total — every path returns one of
+/// the three arms, and none of them means "go ahead" by default.
+#[cfg(test)]
 pub(crate) fn holds_unsaved_work(git: &Git<'_>, clone: &Path, bare: BareCache<'_>) -> Unsaved {
     read_clone(git, clone, bare).unsaved
 }
@@ -543,6 +588,113 @@ fn path_in(line: &str) -> Option<&str> {
     Some(line[offset..].trim())
 }
 
+/// The directory devpod writes the build files into, for a devcontainer that has
+/// `features`. It sits in the build context, which is the config's directory only
+/// by default: `"context": ".."` puts it at the clone root. devpod removes it when
+/// the build ends, so a clone keeps it only after a build that was interrupted.
+const DEVPOD_INTERNAL: &str = ".devpod-internal";
+
+/// Whether one `git status --porcelain` line is a file devpod wrote into the
+/// clone, which is not anybody's work (devlaunch#707).
+///
+/// Two things, both untracked:
+///
+/// - a `.devpod-internal/` directory where devpod puts one (see
+///   [`is_devpods_build_dir`]), where devpod writes `Dockerfile-with-features`
+///   and the features' env files when it builds a config with `features`. Also
+///   `.devcontainer/` or `.devcontainer/<name>/` when git reports it whole and
+///   all it holds is such a directory.
+/// - `.devcontainer.json` at the root, which devpod saves for its fallback image
+///   in a repository with no devcontainer config. Only while it holds devpod's
+///   one key, `{"image": "..."}`: a file that says anything more is an edit, and
+///   kept. A person who wrote exactly that line loses one line anybody can retype.
+///
+/// The match is kept narrow on purpose. One that is too narrow makes `rm` refuse,
+/// and `--force` gets past it; one that is too wide deletes somebody's files.
+fn written_by_devpod(clone: &Path, line: &str) -> bool {
+    if !line.starts_with("?? ") {
+        return false;
+    }
+    let Some(path) = path_in(line) else {
+        return false;
+    };
+    let parts: Vec<&str> = path.trim_end_matches('/').split('/').collect();
+    if let Some(at) = parts.iter().position(|part| *part == DEVPOD_INTERNAL) {
+        let dir = parts[..=at].join("/");
+        return is_devpods_build_dir(&dir) && is_a_real_dir(&clone.join(&dir));
+    }
+    if let Some(dir) = path.strip_suffix('/') {
+        return is_devcontainer_dir(dir) && holds_only_devpods_build_dir(clone, dir);
+    }
+    path == ".devcontainer.json" && is_devpods_fallback_config(&clone.join(".devcontainer.json"))
+}
+
+/// Whether *dir*, relative to the clone, is a place devpod writes its build
+/// directory: the clone root, `.devcontainer/`, or `.devcontainer/<name>/` — the
+/// build contexts of the configs devpod finds. devpod 0.26.3 builds left it in
+/// exactly these. A custom context anywhere else is refused, which is safe.
+fn is_devpods_build_dir(dir: &str) -> bool {
+    match dir.split('/').collect::<Vec<_>>()[..] {
+        [DEVPOD_INTERNAL] | [".devcontainer", DEVPOD_INTERNAL] => true,
+        [".devcontainer", name, DEVPOD_INTERNAL] => !name.is_empty(),
+        _ => false,
+    }
+}
+
+/// Whether *dir*, relative to the clone, is `.devcontainer/` or one folder in it.
+fn is_devcontainer_dir(dir: &str) -> bool {
+    matches!(
+        dir.split('/').collect::<Vec<_>>()[..],
+        [".devcontainer"] | [".devcontainer", _]
+    )
+}
+
+/// Whether *path* is a directory itself, not a file or a symlink to one.
+fn is_a_real_dir(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok_and(|meta| meta.is_dir())
+}
+
+/// Whether *dir* (relative to *clone*) holds something, and everything in it is
+/// devpod's build directory or a directory that in turn holds only that. Symlinks
+/// are not followed.
+fn holds_only_devpods_build_dir(clone: &Path, dir: &str) -> bool {
+    let Ok(entries) = std::fs::read_dir(clone.join(dir)) else {
+        return false;
+    };
+    let mut any = false;
+    for entry in entries {
+        let Ok(entry) = entry else {
+            return false;
+        };
+        if !entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+            return false;
+        }
+        let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+            return false;
+        };
+        let inner = format!("{dir}/{name}");
+        if !is_devpods_build_dir(&inner) && !holds_only_devpods_build_dir(clone, &inner) {
+            return false;
+        }
+        any = true;
+    }
+    any
+}
+
+/// Whether *file* is the config devpod saves for a fallback image: a JSON object
+/// whose one key is `image`, a string.
+fn is_devpods_fallback_config(file: &Path) -> bool {
+    let Ok(text) = std::fs::read_to_string(file) else {
+        return false;
+    };
+    match serde_json::from_str::<serde_json::Value>(&text) {
+        Ok(serde_json::Value::Object(map)) => {
+            map.len() == 1 && map.get("image").is_some_and(serde_json::Value::is_string)
+        }
+        _ => false,
+    }
+}
+
 /// What deleting *clone* would destroy, in words — or that git could not say.
 ///
 /// `git status` is asked first and doubles as the repository probe: with the
@@ -560,48 +712,683 @@ fn path_in(line: &str) -> Option<&str> {
 /// clone with no refs at all git exits 0 with no output, so the gate bought
 /// nothing, and on a clone whose HEAD is unborn but which carries an orphan branch
 /// it hid the one thing there was to find.
-fn unsaved(git: &Git<'_>, clone: &Path, bare: BareCache<'_>) -> Unsaved {
+fn unsaved(git: &Git<'_>, clone: &Path, bare: BareCache<'_>) -> (Unsaved, Vec<String>) {
     let status = match git.status_porcelain(clone) {
         GitAnswer::Said(status) => status,
         GitAnswer::Refused(refused) => {
-            return Unsaved::CouldNotTell(CouldNotTell::GitCouldNotRead {
-                clone: clone.to_path_buf(),
-                reason: refused.reason().to_owned(),
-            });
+            return (
+                Unsaved::CouldNotTell(CouldNotTell::GitCouldNotRead {
+                    clone: clone.to_path_buf(),
+                    reason: refused.reason().to_owned(),
+                }),
+                Vec::new(),
+            );
         }
     };
 
     let mut losses = Vec::new();
-    if let Some(changed) = NonEmpty::of(status.lines().map(str::to_owned)) {
+    let mut cleared = Vec::new();
+    if let Some(changed) = NonEmpty::of(
+        status
+            .lines()
+            .filter(|line| !written_by_devpod(clone, line))
+            .map(str::to_owned),
+    ) {
         losses.push(Loss::Uncommitted(changed));
     }
     let local_tags = match local_tags(git, clone, bare) {
         GitAnswer::Said(tags) => tags,
         GitAnswer::Refused(refused) => {
-            return Unsaved::CouldNotTell(CouldNotTell::UnpushedNotListed {
-                clone: clone.to_path_buf(),
-                reason: refused.reason().to_owned(),
-            });
+            return (
+                Unsaved::CouldNotTell(CouldNotTell::UnpushedNotListed {
+                    clone: clone.to_path_buf(),
+                    reason: refused.reason().to_owned(),
+                }),
+                Vec::new(),
+            );
         }
     };
     match git.unpushed_commits(clone, &local_tags) {
         GitAnswer::Said(unpushed) => {
-            if let Some(commits) = NonEmpty::of(unpushed.lines().map(str::to_owned)) {
-                let by_tags = owed_to_tags(git, clone, &local_tags);
-                losses.push(Loss::Unpushed { commits, by_tags });
+            if let Some(listed) = NonEmpty::of(unpushed.lines().map(str::to_owned)) {
+                let copied = cleared_by_the_rules(git, clone, &listed, &local_tags);
+                if let Some(commits) = NonEmpty::of(not_among(listed.iter(), &copied)) {
+                    let by_tags = owed_to_tags(git, clone, &local_tags)
+                        .and_then(|by_tags| by_tags.leaving_out(&copied));
+                    losses.push(Loss::Unpushed { commits, by_tags });
+                }
+                cleared = copied;
             }
         }
         GitAnswer::Refused(refused) => {
-            return Unsaved::CouldNotTell(CouldNotTell::UnpushedNotListed {
-                clone: clone.to_path_buf(),
-                reason: refused.reason().to_owned(),
-            });
+            return (
+                Unsaved::CouldNotTell(CouldNotTell::UnpushedNotListed {
+                    clone: clone.to_path_buf(),
+                    reason: refused.reason().to_owned(),
+                }),
+                Vec::new(),
+            );
         }
     }
-    match Losses::of(losses) {
+    let unsaved = match Losses::of(losses) {
         Some(losses) => Unsaved::WouldLose(losses),
         None => Unsaved::NothingToLose,
+    };
+    (unsaved, cleared)
+}
+
+/// Which of *listed* the rules show a remote already holds, as full hashes.
+///
+/// The one pipeline both counts go through: the merge and copy rules
+/// ([`already_on_a_remote`]), then the squash rule ([`squashed_onto_a_remote`])
+/// on what they left, then the revert rule ([`reverted_in_pairs`]) on what the
+/// squash rule left. *listed* is the clone count's `git log --oneline` lines.
+///
+/// Each rule only adds to what is cleared, and a rule git refuses adds
+/// nothing, so a failure anywhere leaves more counted, never less.
+fn cleared_by_the_rules(
+    git: &Git<'_>,
+    clone: &Path,
+    listed: &NonEmpty<String>,
+    local_tags: &[String],
+) -> Vec<String> {
+    let mut copied = already_on_a_remote(git, clone, local_tags);
+    let left = not_among(listed.iter(), &copied);
+    if !left.is_empty() {
+        copied.extend(squashed_onto_a_remote(git, clone, &left, local_tags));
     }
+    let left = not_among(listed.iter(), &copied);
+    if !left.is_empty() {
+        copied.extend(reverted_in_pairs(git, clone, &left));
+    }
+    copied
+}
+
+/// The clone's unpushed commits that the rules clear, as full hashes: the
+/// commits the clone count leaves out although no remote ref reaches them.
+///
+/// For a count that lists a part of the clone's unpushed commits, which is an
+/// agent worktree's count of the commits under its HEAD (devlaunch#653,
+/// devlaunch#659, devlaunch#664 were each written for the clone count alone).
+/// Such a count takes these out of its own listing, so it clears a commit
+/// exactly when the clone count clears it, and the two cannot disagree about
+/// one commit.
+///
+/// **The rules are asked about the clone's whole listing, not the part.**
+/// The worktree's commits are among the clone's, because `--all` reads every
+/// worktree's HEAD, and the squash and revert rules weigh every ref that
+/// reaches a commit, so the answer for a commit does not depend on which count
+/// asks about it.
+///
+/// **Every failure clears nothing.** A refusal on the tags or on the listing
+/// gives an empty answer, so the part's count stays as git listed it.
+pub(crate) fn cleared_unpushed(git: &Git<'_>, clone: &Path, bare: BareCache<'_>) -> Vec<String> {
+    let Some(local_tags) = local_tags(git, clone, bare).said() else {
+        return Vec::new();
+    };
+    let Some(unpushed) = git.unpushed_commits(clone, &local_tags).said() else {
+        return Vec::new();
+    };
+    match NonEmpty::of(unpushed.lines().map(str::to_owned)) {
+        Some(listed) => cleared_by_the_rules(git, clone, &listed, &local_tags),
+        None => Vec::new(),
+    }
+}
+
+/// The unpushed commits whose content a remote already holds, as full hashes.
+///
+/// The SHA count in [`Git::unpushed_commits`] asks whether a remote holds *this
+/// commit*. A rebase, a cherry-pick and a squash merge each put the same change
+/// on the remote as a *new* commit, so the old one counts as unpushed although
+/// nothing in it is lost. A kinisi_ros workspace refused `rm` over 23 commits
+/// that way: its remote branch had been rebased, a merged PR had been squashed,
+/// and five of the commits were merges of `origin/main`. So two more things
+/// count as already on a remote:
+///
+/// - A commit with a copy on a remote ref, the same patch byte for byte and
+///   whitespace included ([`Git::patches_already_on`]).
+/// - A merge that adds nothing of its own to its parents
+///   ([`Git::merges_with_nothing_of_their_own`]). Its parents are asked about
+///   in their own right.
+///
+/// **Each local branch is compared with a handful of remote refs, not with all
+/// of them.** They are the upstream of *every* local branch, the remote branch
+/// of the same name, and `origin/HEAD`, which catches the squash of a one-commit
+/// PR. Every upstream rather than the branch's own, because the branch that
+/// holds the old commits is often a backup with no upstream at all: on the host
+/// this was measured on, `backup/modex-pre-rebase-pull` and `sim-gate-backup`
+/// held 28 old commits whose copies were all on another local branch's
+/// upstream. A clone can hold thousands of remote refs, and the listing asks this
+/// of every workspace, so a copy on a remote branch nothing local tracks is not
+/// found, and its commit stays counted, which is the safe side.
+///
+/// **A branch is compared with all of its remote refs in one question**, not
+/// one per ref, so a clone pays one comparison per branch that still holds a
+/// commit nothing has accounted for, however many refs it is compared with. A
+/// branch whose unpushed commits are all accounted for is not compared at all.
+/// One question per ref made this quadratic, branches times every local
+/// branch's upstream: on a kinisi_ros clone of 36 branches it was 146 `git`
+/// spawns and 20 s of that clone's `dl --ls` row.
+///
+/// **Every failure here counts less as copied, never more.** A question git
+/// refuses adds nothing to the answer, so the commits it was about stay
+/// counted. The same holds for a commit that no local branch reaches (a stash,
+/// a detached worktree HEAD, a local tag): no branch is compared for it, so
+/// only the merge rule can clear it.
+fn already_on_a_remote(git: &Git<'_>, clone: &Path, local_tags: &[String]) -> Vec<String> {
+    let mut copied = git
+        .merges_with_nothing_of_their_own(clone, local_tags)
+        .said()
+        .unwrap_or_default();
+    let branches = git
+        .branches_with_upstreams(clone)
+        .said()
+        .unwrap_or_default();
+    let upstreams: Vec<&RemoteRef> = branches
+        .iter()
+        .filter_map(|branch| branch.upstream.as_ref())
+        .collect();
+    for branch in &branches {
+        let Some(unpushed) = git.unpushed_commits_from(clone, &branch.name).said() else {
+            continue;
+        };
+        if unpushed.lines().all(|line| is_among(line, &copied)) {
+            continue;
+        }
+        let others = remote_refs_to_compare(branch, &upstreams);
+        if let Some(hashes) = git.patches_already_on(clone, &branch.name, &others).said() {
+            copied.extend(hashes);
+        }
+    }
+    copied
+}
+
+/// The counted commits whose branch's whole change a remote ref already holds,
+/// as full hashes.
+///
+/// What [`already_on_a_remote`] leaves: a squash of several commits. The
+/// squash's patch is none of theirs, so no copy is found, and each of them
+/// counts. A kinisi_ros workspace refused `rm` over 3 commits that way, with
+/// kinisi_ros#12035 squashed into `main` byte for byte.
+///
+/// So a branch is asked a question of its own: does a remote ref already hold
+/// the change the branch makes since it left that ref
+/// ([`Git::holds_the_change_of`])? The tip is asked first, then the commits
+/// under it on its first-parent line, because a branch that carried on after
+/// its squash holds new work at the tip and the squashed work under it. The
+/// first commit that passes clears the commits on its first-parent line that no
+/// remote ref has, and the commits above it stay counted. A commit a merge
+/// brought in through its second parent is not cleared: the merge can drop
+/// that commit's change (`merge -s ours`), and then the squash holds none of
+/// it. The remote refs are the
+/// ones the copy rule compares with ([`remote_refs_to_compare`]).
+///
+/// **A commit is cleared only when every ref that reaches it is a branch that
+/// passed at or above it.** A second branch that grew from a squashed commit
+/// and does not pass holds that commit's own state, which the squash may have
+/// overwritten, so the commit stays counted with it. The stash, a local tag and
+/// a detached HEAD never pass, so what they reach stays counted too.
+///
+/// It runs only when the copy rule left a commit counted, so a clone the copy
+/// rule accounted for pays nothing here. When it runs it pays three spawns for
+/// the clone and one `rev-list` per local branch, and only a branch that still
+/// reaches a counted commit is merged: one more `rev-list`, one `rev-parse`
+/// and one `diff-tree` that rule out the pairs that cannot pass
+/// ([`Asked::worth_merging`]), one `merge-tree --stdin` of the rest of up to
+/// [`LOOK_BACK`] points times its remote refs, and three spawns more for each
+/// pair whose merge gives its ref's tree. A
+/// pass costs one more read of the commits off every branch. The
+/// merges in one clone are bounded by [`MERGE_BUDGET`].
+///
+/// **Every failure clears less, never more.** A refusal on any branch's commits
+/// or on the refs that are not branches clears nothing at all, because what
+/// was not read may hold a commit back, and so does a refusal on the remote
+/// refs' trees or on how the clone merges. A refusal on one branch's batch of
+/// merges fails that branch, and one on a single merge fails that pair.
+fn squashed_onto_a_remote(
+    git: &Git<'_>,
+    clone: &Path,
+    counted: &[String],
+    local_tags: &[String],
+) -> Vec<String> {
+    let Some(branches) = git.branches_with_upstreams(clone).said() else {
+        return Vec::new();
+    };
+    let Some(Some(merge)) = git.text_merge(clone).said() else {
+        return Vec::new();
+    };
+    let upstreams: Vec<&RemoteRef> = branches
+        .iter()
+        .filter_map(|branch| branch.upstream.as_ref())
+        .collect();
+    let mut every_ref: Vec<RemoteRef> = Vec::new();
+    for branch in &branches {
+        for other in remote_refs_to_compare(branch, &upstreams) {
+            if !every_ref.contains(&other) {
+                every_ref.push(other);
+            }
+        }
+    }
+    let Some(ref_trees) = git.remote_ref_trees(clone, &every_ref).said() else {
+        return Vec::new();
+    };
+    let mut asked = Asked {
+        git,
+        clone,
+        merge: &merge,
+        ref_trees: &ref_trees,
+        merges_left: MERGE_BUDGET,
+        could_pass: HashMap::new(),
+    };
+    let mut cleared: HashSet<String> = HashSet::new();
+    let mut held_back: HashSet<String> = HashSet::new();
+    for branch in &branches {
+        let Some(reached) = git.unpushed_hashes_from(clone, &branch.name).said() else {
+            return Vec::new();
+        };
+        let still_counted = counted.iter().any(|line| is_among(line, &reached));
+        let passed = if still_counted {
+            asked.passed_at(branch, &upstreams)
+        } else {
+            HashSet::new()
+        };
+        held_back.extend(reached.into_iter().filter(|hash| !passed.contains(hash)));
+        cleared.extend(passed);
+    }
+    if cleared.is_empty() {
+        return Vec::new();
+    }
+    let Some(elsewhere) = git.unpushed_off_every_branch(clone, local_tags).said() else {
+        return Vec::new();
+    };
+    held_back.extend(elsewhere);
+    let mut cleared: Vec<String> = cleared
+        .into_iter()
+        .filter(|hash| !held_back.contains(hash))
+        .collect();
+    cleared.sort();
+    cleared
+}
+
+/// The counted commits that come in pairs of a commit and its revert, as full
+/// hashes.
+///
+/// What [`already_on_a_remote`] and [`squashed_onto_a_remote`] leave: a commit
+/// and the commit that reverts it. Neither has a copy on a remote, and a branch
+/// that changes nothing proves nothing to the squash rule. A kinisi_ros
+/// workspace refused `rm` over a probe commit and its revert that way, with
+/// the PR (kinisi_ros#11898) squashed into `main`. Together the two commits
+/// change nothing, so a push of them would change nothing either.
+///
+/// **A pair** is a counted commit *R* whose one parent is a counted commit *C*
+/// with one parent of its own, where *R*'s tree is the tree under *C* and
+/// *C*'s tree is not. Trees, not patches, so the revert must take back the
+/// whole change, byte for byte. So:
+///
+/// - an empty *C* is no pair, because an empty commit holds only its message;
+/// - a root *C* is no pair, because there is no tree under it;
+/// - a merge is no pair on either side, because its change is not one
+///   commit's;
+/// - a *C* that another rule cleared is no pair, because then *R* is the one
+///   record of taking a change on a remote out again.
+///
+/// **A commit is in one pair at most, and the pairs are taken from the
+/// bottom.** A revert of a revert puts the change back, so the third commit
+/// holds what the first did and stays counted while the first two drop out.
+///
+/// **A pair drops out only when nothing else holds the state of *C*.** A ref or
+/// a worktree's HEAD on *C* holds it, and so does a second commit that grew
+/// from *C*: a branch, or the stash. Then both commits stay counted. Every ref
+/// that reaches *C* then reaches it through *R*. "Every ref" is every ref
+/// `--all` reads, as for the count: a linked worktree's own `refs/worktree/*`
+/// and `refs/bisect/*` are not among them.
+///
+/// A cycle in the graph, which only `refs/replace` or grafts can make, holds
+/// no pair.
+///
+/// It runs only when the other rules left a commit counted, and it costs one
+/// `git log` of the unpushed graph, and one `rev-list` of the ref tips only
+/// when a pair is found. **Every failure clears nothing**: a refusal on either,
+/// or a graph in a shape this cannot read.
+fn reverted_in_pairs(git: &Git<'_>, clone: &Path, counted: &[String]) -> Vec<String> {
+    let Some(Some(graph)) = git.unpushed_graph(clone).said() else {
+        return Vec::new();
+    };
+    let is_counted = |hash: &str| {
+        graph.commit(hash).is_some()
+            && counted
+                .iter()
+                .any(|line| is_among(line, std::slice::from_ref(&hash.to_owned())))
+    };
+    let reverts = |hash: &str| -> Option<String> {
+        let revert = graph.commit(hash)?;
+        let [reverted] = revert.parents.as_slice() else {
+            return None;
+        };
+        let [under] = graph.commit(reverted)?.parents.as_slice() else {
+            return None;
+        };
+        let under_tree = graph.tree_of(under)?;
+        let changed = graph.tree_of(reverted)? != under_tree;
+        (changed && revert.tree == under_tree && is_counted(hash) && is_counted(reverted))
+            .then(|| reverted.clone())
+    };
+    struct Pair {
+        reverted: String,
+        revert: String,
+    }
+    let mut taken: HashMap<String, Option<Pair>> = HashMap::new();
+    for (hash, _) in graph.unpushed() {
+        let mut chain: Vec<Pair> = Vec::new();
+        let mut at = hash.to_owned();
+        let mut walked: HashSet<String> = HashSet::new();
+        while !taken.contains_key(&at) {
+            if !walked.insert(at.clone()) {
+                // A cycle, which only `refs/replace` or grafts can make: git
+                // shows the replaced parents. Nothing on it is a pair.
+                for pair in chain.drain(..) {
+                    taken.insert(pair.revert, None);
+                }
+                break;
+            }
+            match reverts(&at) {
+                Some(reverted) => {
+                    chain.push(Pair {
+                        reverted: reverted.clone(),
+                        revert: at,
+                    });
+                    at = reverted;
+                }
+                None => {
+                    taken.insert(at.clone(), None);
+                }
+            }
+        }
+        for pair in chain.into_iter().rev() {
+            let under_a_pair = matches!(taken.get(&pair.reverted), Some(Some(_)));
+            taken.insert(pair.revert.clone(), (!under_a_pair).then_some(pair));
+        }
+    }
+    let pairs: Vec<Pair> = taken.into_values().flatten().collect();
+    if pairs.is_empty() {
+        return Vec::new();
+    }
+    let Some(tips) = git.ref_tips(clone).said() else {
+        return Vec::new();
+    };
+    let mut children: HashMap<&str, usize> = HashMap::new();
+    for (_, commit) in graph.unpushed() {
+        for parent in &commit.parents {
+            *children.entry(parent.as_str()).or_default() += 1;
+        }
+    }
+    let mut cleared: Vec<String> = pairs
+        .into_iter()
+        .filter(|pair| {
+            !tips.contains(&pair.reverted) && children.get(pair.reverted.as_str()) == Some(&1)
+        })
+        .flat_map(|pair| [pair.reverted, pair.revert])
+        .collect();
+    cleared.sort();
+    cleared
+}
+
+/// How far down a branch [`squashed_onto_a_remote`] looks for a commit that
+/// passes.
+///
+/// A bound because `dl --ls --json` asks it of every workspace, and a branch of
+/// work that was never pushed passes at no commit, so the walk costs one merge
+/// per commit per remote ref and finds nothing. Eight covers a branch that
+/// carried on for seven commits after its squash. A commit further down stays
+/// counted, which is the safe side.
+const LOOK_BACK: usize = 8;
+
+/// How many merges [`squashed_onto_a_remote`] makes in one clone, at most.
+///
+/// Each branch is compared with every other branch's upstream, so the merges
+/// grow with the square of the branches: 15 branches of local work make 1,920.
+/// They run in one git per branch ([`Git::trees_of_clean_merges`]), and this
+/// bounds what those gits are asked. A branch whose merges no longer fit is not
+/// merged at all, and its commits stay counted, which is the safe side.
+const MERGE_BUDGET: usize = 4096;
+
+/// What [`squashed_onto_a_remote`] asks every branch with, and how many
+/// merges it has left.
+struct Asked<'g, 'a> {
+    git: &'a Git<'g>,
+    clone: &'a Path,
+    merge: &'a TextMerge,
+    ref_trees: &'a HashMap<String, String>,
+    merges_left: usize,
+    /// Whether a point and a remote ref's commit could pass, for every pair
+    /// [`Asked::worth_merging`] has answered for. Two branches on one commit,
+    /// or with commits in common, ask the same pairs.
+    could_pass: HashMap<(String, String), bool>,
+}
+
+impl Asked<'_, '_> {
+    /// The commits *branch* passes at: every unpushed commit on the highest
+    /// passing point's first-parent line, or none.
+    ///
+    /// Every point is paired with every remote ref the clone has, and the
+    /// budget counts all those pairs. [`Asked::worth_merging`] drops the pairs
+    /// that cannot pass, the rest are merged in one
+    /// [`Git::trees_of_clean_merges`], and only a pair whose merge gives its
+    /// ref's tree is asked [`Git::holds_the_change_of`], the question that
+    /// decides.
+    fn passed_at(&mut self, branch: &LocalBranch, upstreams: &[&RemoteRef]) -> HashSet<String> {
+        let Some(points) = self
+            .git
+            .unpushed_first_parents(self.clone, &branch.name, Some(LOOK_BACK))
+            .said()
+        else {
+            return HashSet::new();
+        };
+        let others: Vec<RemoteRef> = remote_refs_to_compare(branch, upstreams)
+            .into_iter()
+            .filter(|other| self.ref_trees.contains_key(other.as_str()))
+            .collect();
+        let pairs: Vec<(&str, &RemoteRef)> = points
+            .iter()
+            .flat_map(|point| others.iter().map(move |other| (point.as_str(), other)))
+            .collect();
+        if pairs.len() > self.merges_left {
+            return HashSet::new();
+        }
+        self.merges_left -= pairs.len();
+        let worth = self.worth_merging(&pairs);
+        let pairs: Vec<(&str, &RemoteRef)> = pairs
+            .into_iter()
+            .zip(worth)
+            .filter_map(|(pair, worth)| worth.then_some(pair))
+            .collect();
+        let Some(merged) = self
+            .git
+            .trees_of_clean_merges(self.clone, self.merge, &pairs)
+            .said()
+        else {
+            return HashSet::new();
+        };
+        let passing = pairs
+            .iter()
+            .zip(merged)
+            .filter(|((_, other), tree)| {
+                tree.is_some() && tree.as_ref() == self.ref_trees.get(other.as_str())
+            })
+            .find(|((point, other), _)| {
+                matches!(
+                    self.git
+                        .holds_the_change_of(self.clone, self.merge, point, other),
+                    GitAnswer::Said(true)
+                )
+            });
+        passing
+            .and_then(|((point, _), _)| {
+                self.git
+                    .unpushed_first_parents(self.clone, point, None)
+                    .said()
+            })
+            .map(|reached| reached.into_iter().collect())
+            .unwrap_or_default()
+    }
+
+    /// Which of *pairs* could pass, in their order: `false` only for a pair
+    /// that [`Git::holds_the_change_of`] is sure to refuse.
+    ///
+    /// Most pairs cannot pass, and their merges are what the squash rule paid
+    /// for: on a kinisi_ros clone a merge of a branch hundreds of commits ahead
+    /// takes 20 ms to 240 ms, nearly all of it in rename detection, and one
+    /// `--ls` row made 824 of them. Three things rule a pair out with no merge:
+    ///
+    /// - It has no merge base, or more than one.
+    /// - Its base is the ref's commit, so the ref changed nothing since.
+    /// - The point changes a path the ref does not ([`changes_a_path_the_ref_kept`]).
+    ///
+    /// It costs one `rev-parse` for the bases and one `diff-tree` for the
+    /// changes of the pairs it has not answered for before. **Every failure
+    /// rules nothing out**: a refusal or output it cannot read leaves those
+    /// pairs to be merged, as they were before.
+    fn worth_merging(&mut self, pairs: &[(&str, &RemoteRef)]) -> Vec<bool> {
+        let Some(Some(found)) = self.git.merge_bases_of(self.clone, pairs).said() else {
+            return vec![true; pairs.len()];
+        };
+        let mut asked: Vec<(&str, &str)> = Vec::new();
+        for ((point, _), bases) in pairs.iter().zip(&found) {
+            let key = ((*point).to_owned(), bases.other.clone());
+            if self.could_pass.contains_key(&key) {
+                continue;
+            }
+            match bases.bases.as_slice() {
+                [base] if *base != bases.other => {
+                    for diff in [
+                        (*point, base.as_str()),
+                        (bases.other.as_str(), base.as_str()),
+                    ] {
+                        if !asked.contains(&diff) {
+                            asked.push(diff);
+                        }
+                    }
+                }
+                _ => {
+                    self.could_pass.insert(key, false);
+                }
+            }
+        }
+        let changed = match self.git.paths_changed(self.clone, &asked) {
+            GitAnswer::Said(Some(changed)) => changed,
+            _ => Vec::new(),
+        };
+        let changes_of = |commit: &str, base: &str| {
+            asked
+                .iter()
+                .position(|diff| *diff == (commit, base))
+                .and_then(|at| changed.get(at))
+        };
+        pairs
+            .iter()
+            .zip(&found)
+            .map(|((point, _), bases)| {
+                let key = ((*point).to_owned(), bases.other.clone());
+                if let Some(could) = self.could_pass.get(&key) {
+                    return *could;
+                }
+                let [base] = bases.bases.as_slice() else {
+                    return true;
+                };
+                match (changes_of(point, base), changes_of(&bases.other, base)) {
+                    (Some(point_changes), Some(ref_changes)) => {
+                        let could = !changes_a_path_the_ref_kept(point_changes, ref_changes);
+                        self.could_pass.insert(key, could);
+                        could
+                    }
+                    _ => true,
+                }
+            })
+            .collect()
+    }
+}
+
+/// Whether *point* changes a path that *other* left as it was at their
+/// merge base, as [`Git::paths_changed`] lists each since that base. When it
+/// does, merging the point into the ref brings that change in, so the merge
+/// cannot give the ref's tree and [`Git::holds_the_change_of`] is `false`.
+///
+/// **Except for a path the point adds under a directory the ref may have
+/// renamed.** With `merge.directoryRenames` set to `true`, git moves a file
+/// added in a directory the other side renamed into the new directory, so the
+/// path the point added is not where the merge puts it. A directory can be
+/// renamed only when the ref removed every file under it, so an added path
+/// with a file the ref deleted somewhere above it proves nothing here and is
+/// left for the merge to decide.
+///
+/// Every other path in the point's change and not in the ref's comes through
+/// the merge as the point has it: no rename on the ref's side starts or ends at
+/// a path the ref left alone, and git takes a change made on one side only.
+fn changes_a_path_the_ref_kept(point: &[PathChange], other: &[PathChange]) -> bool {
+    let touched: HashSet<&str> = other.iter().map(|change| change.path.as_str()).collect();
+    let emptied: HashSet<&str> = other
+        .iter()
+        .filter(|change| change.change == Change::Deleted)
+        .flat_map(|change| directories_above(&change.path))
+        .collect();
+    point.iter().any(|change| {
+        !touched.contains(change.path.as_str())
+            && !(change.change == Change::Added
+                && directories_above(&change.path).any(|dir| emptied.contains(dir)))
+    })
+}
+
+/// Each directory *path* is under, the top one first, with no `/` at the end.
+fn directories_above(path: &str) -> impl Iterator<Item = &str> {
+    path.match_indices('/').map(|(at, _)| &path[..at])
+}
+
+/// The remote refs [`already_on_a_remote`] compares *branch* with, its own
+/// upstream first because that is where a rebased copy usually is.
+///
+/// `origin` by name, as [`Git::fetch_origin`] names it. A ref the clone has not
+/// got is still listed: git refuses the comparison, and a refusal adds nothing.
+///
+/// **Only a [`RemoteRef`] is ever listed.** An upstream can be a local branch
+/// (`branch -u feature other`), and a copy there is one more local copy: comparing
+/// with it would clear the only commit that holds the change. The type is what
+/// keeps it out, since [`LocalBranch::upstream`] never holds a local one.
+fn remote_refs_to_compare(branch: &LocalBranch, upstreams: &[&RemoteRef]) -> Vec<RemoteRef> {
+    let short = branch.name.strip_prefix(REFS_HEADS).unwrap_or(&branch.name);
+    let candidates = branch
+        .upstream
+        .iter()
+        .cloned()
+        .chain([RemoteRef::of("origin", short)])
+        .chain(upstreams.iter().map(|upstream| (*upstream).clone()))
+        .chain([RemoteRef::of("origin", "HEAD")]);
+    let mut refs: Vec<RemoteRef> = Vec::new();
+    for candidate in candidates {
+        if !refs.contains(&candidate) {
+            refs.push(candidate);
+        }
+    }
+    refs
+}
+
+/// The `git log --oneline` lines whose commit is not among *hashes*.
+///
+/// A line starts with an abbreviated hash, and git makes that abbreviation
+/// unique in the repository it printed it for, so a full hash that starts with
+/// it is that commit.
+pub(crate) fn not_among<'a>(
+    lines: impl Iterator<Item = &'a String>,
+    hashes: &[String],
+) -> Vec<String> {
+    lines
+        .filter(|line| !is_among(line, hashes))
+        .cloned()
+        .collect()
+}
+
+fn is_among(line: &str, hashes: &[String]) -> bool {
+    let abbreviated = line.split(' ').next().unwrap_or_default();
+    !abbreviated.is_empty() && hashes.iter().any(|hash| hash.starts_with(abbreviated))
 }
 
 /// Which of the unpushed commits nothing but a local tag reaches, if any.

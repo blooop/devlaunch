@@ -12,6 +12,7 @@ pub fn devlaunch_core::flows::launch::ColdRefused::fmt(&self, &mut core::fmt::Fo
 impl core::marker::StructuralPartialEq for devlaunch_core::flows::launch::ColdRefused
 pub enum devlaunch_core::api::DeleteStalled
 pub devlaunch_core::api::DeleteStalled::OnTheLock
+pub devlaunch_core::api::DeleteStalled::Swept(devlaunch_core::flows::kill::Released)
 impl core::clone::Clone for devlaunch_core::flows::lifecycle::DeleteStalled
 pub fn devlaunch_core::flows::lifecycle::DeleteStalled::clone(&self) -> devlaunch_core::flows::lifecycle::DeleteStalled
 impl core::cmp::Eq for devlaunch_core::flows::lifecycle::DeleteStalled
@@ -19,7 +20,6 @@ impl core::cmp::PartialEq for devlaunch_core::flows::lifecycle::DeleteStalled
 pub fn devlaunch_core::flows::lifecycle::DeleteStalled::eq(&self, &devlaunch_core::flows::lifecycle::DeleteStalled) -> bool
 impl core::fmt::Debug for devlaunch_core::flows::lifecycle::DeleteStalled
 pub fn devlaunch_core::flows::lifecycle::DeleteStalled::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
-impl core::marker::Copy for devlaunch_core::flows::lifecycle::DeleteStalled
 impl core::marker::StructuralPartialEq for devlaunch_core::flows::lifecycle::DeleteStalled
 pub enum devlaunch_core::api::Insistence
 pub devlaunch_core::api::Insistence::Insisted
@@ -34,6 +34,28 @@ pub fn devlaunch_core::flows::lifecycle::Insistence::fmt(&self, &mut core::fmt::
 impl core::marker::Copy for devlaunch_core::flows::lifecycle::Insistence
 impl core::marker::StructuralPartialEq for devlaunch_core::flows::lifecycle::Insistence
 pub enum devlaunch_core::api::LaunchNotice
+pub devlaunch_core::api::LaunchNotice::AgentSessionInThisPane
+pub devlaunch_core::api::LaunchNotice::AgentSessionInThisPane::line: alloc::string::String
+pub devlaunch_core::api::LaunchNotice::AgentSessionLineNotKept
+pub devlaunch_core::api::LaunchNotice::AgentSessionLineNotKept::pane_id: alloc::string::String
+pub devlaunch_core::api::LaunchNotice::AgentSessionLineUnchecked
+pub devlaunch_core::api::LaunchNotice::AgentSessionLineUnchecked::pane_id: alloc::string::String
+pub devlaunch_core::api::LaunchNotice::AgentSessionNotRestarted
+pub devlaunch_core::api::LaunchNotice::AgentSessionNotRestarted::line: alloc::string::String
+pub devlaunch_core::api::LaunchNotice::AgentSessionNotRestarted::pane_id: alloc::string::String
+pub devlaunch_core::api::LaunchNotice::AgentSessionRestarted
+pub devlaunch_core::api::LaunchNotice::AgentSessionRestarted::pane_id: alloc::string::String
+pub devlaunch_core::api::LaunchNotice::AgentSessionUnresumable
+pub devlaunch_core::api::LaunchNotice::AgentSessionUnresumable::agent: alloc::string::String
+pub devlaunch_core::api::LaunchNotice::AgentSessionUnresumable::pane_id: alloc::string::String
+pub devlaunch_core::api::LaunchNotice::AgentSessionUnresumable::workspace_id: alloc::string::String
+pub devlaunch_core::api::LaunchNotice::AgentSessionsHeld
+pub devlaunch_core::api::LaunchNotice::AgentSessionsHeld::panes: alloc::vec::Vec<alloc::string::String>
+pub devlaunch_core::api::LaunchNotice::AgentSessionsHeld::workspace_id: alloc::string::String
+pub devlaunch_core::api::LaunchNotice::AgentSessionsUnanswered
+pub devlaunch_core::api::LaunchNotice::AgentSessionsUnanswered::workspace_id: alloc::string::String
+pub devlaunch_core::api::LaunchNotice::AgentSessionsUnseen
+pub devlaunch_core::api::LaunchNotice::AgentSessionsUnseen::workspace_id: alloc::string::String
 pub devlaunch_core::api::LaunchNotice::AlreadyRunning
 pub devlaunch_core::api::LaunchNotice::AlreadyRunning::workspace_id: alloc::string::String
 pub devlaunch_core::api::LaunchNotice::AlreadyRunningAttaching
@@ -41,24 +63,56 @@ pub devlaunch_core::api::LaunchNotice::AlreadyRunningAttaching::workspace_id: al
 pub devlaunch_core::api::LaunchNotice::BroughtUpBySibling
 pub devlaunch_core::api::LaunchNotice::BroughtUpBySibling::workspace_id: alloc::string::String
 pub devlaunch_core::api::LaunchNotice::Cache(devlaunch_core::flows::repo_manager::CacheNotice)
+pub devlaunch_core::api::LaunchNotice::CheckoutBehind
+pub devlaunch_core::api::LaunchNotice::CheckoutBehind::ahead: u32
+pub devlaunch_core::api::LaunchNotice::CheckoutBehind::behind: u32
+pub devlaunch_core::api::LaunchNotice::CheckoutBehind::branch: alloc::string::String
+pub devlaunch_core::api::LaunchNotice::CheckoutBehind::workspace_id: alloc::string::String
 pub devlaunch_core::api::LaunchNotice::ClaudeProfileNotForwarded
 pub devlaunch_core::api::LaunchNotice::ClaudeProfileNotForwarded::name: alloc::string::String
+pub devlaunch_core::api::LaunchNotice::CodexCredentialUnreadable
+pub devlaunch_core::api::LaunchNotice::CodexCredentialUnreadable::path: alloc::string::String
+pub devlaunch_core::api::LaunchNotice::CodexStageMissing
+pub devlaunch_core::api::LaunchNotice::CodexStageMissing::workspace_id: alloc::string::String
 pub devlaunch_core::api::LaunchNotice::CreateNeverFinished
 pub devlaunch_core::api::LaunchNotice::CreateNeverFinished::workspace_id: alloc::string::String
+pub devlaunch_core::api::LaunchNotice::DerivedImageKept(devlaunch_core::flows::launch::DerivedImageKept)
+pub devlaunch_core::api::LaunchNotice::DerivedImageRemoved
+pub devlaunch_core::api::LaunchNotice::DerivedImageRemoved::image: alloc::string::String
+pub devlaunch_core::api::LaunchNotice::DerivedImageRemoved::workspace_id: alloc::string::String
 pub devlaunch_core::api::LaunchNotice::DevcontainerIgnoredRunning
 pub devlaunch_core::api::LaunchNotice::DevcontainerIgnoredRunning::spec: alloc::string::String
 pub devlaunch_core::api::LaunchNotice::DevcontainerIgnoredRunning::workspace_id: alloc::string::String
 pub devlaunch_core::api::LaunchNotice::DevpodSessionFailed
 pub devlaunch_core::api::LaunchNotice::DevpodSessionFailed::exit: devlaunch_runner::Exit
+pub devlaunch_core::api::LaunchNotice::DotfilesForwarded
+pub devlaunch_core::api::LaunchNotice::DotfilesForwarded::script: core::option::Option<alloc::string::String>
+pub devlaunch_core::api::LaunchNotice::DotfilesForwarded::url: alloc::string::String
+pub devlaunch_core::api::LaunchNotice::DotfilesNotConfigured
 pub devlaunch_core::api::LaunchNotice::HerdrTab(devlaunch_core::flows::launch::HerdrTabRename)
 pub devlaunch_core::api::LaunchNotice::LaunchLockUnavailable
 pub devlaunch_core::api::LaunchNotice::LaunchLockUnavailable::reason: alloc::string::String
 pub devlaunch_core::api::LaunchNotice::LaunchLockUnavailable::workspace_id: alloc::string::String
+pub devlaunch_core::api::LaunchNotice::LeftoverContainersNotListed
+pub devlaunch_core::api::LaunchNotice::LeftoverContainersNotListed::reason: alloc::string::String
+pub devlaunch_core::api::LaunchNotice::LeftoverContainersNotListed::workspace_id: alloc::string::String
+pub devlaunch_core::api::LaunchNotice::LeftoverContainersNotRemoved
+pub devlaunch_core::api::LaunchNotice::LeftoverContainersNotRemoved::names: devlaunch_core::domain::workspace_state::NonEmpty<alloc::string::String>
+pub devlaunch_core::api::LaunchNotice::LeftoverContainersNotRemoved::reason: alloc::string::String
+pub devlaunch_core::api::LaunchNotice::LeftoverContainersNotRemoved::workspace_id: alloc::string::String
+pub devlaunch_core::api::LaunchNotice::LeftoverContainersRemoved
+pub devlaunch_core::api::LaunchNotice::LeftoverContainersRemoved::names: devlaunch_core::domain::workspace_state::NonEmpty<alloc::string::String>
+pub devlaunch_core::api::LaunchNotice::LeftoverContainersRemoved::workspace_id: alloc::string::String
 pub devlaunch_core::api::LaunchNotice::Lifecycle(devlaunch_core::flows::lifecycle::LifecycleNotice)
+pub devlaunch_core::api::LaunchNotice::MountSourceEmpty
+pub devlaunch_core::api::LaunchNotice::MountSourceMissing
+pub devlaunch_core::api::LaunchNotice::MountSourceMissing::path: alloc::string::String
 pub devlaunch_core::api::LaunchNotice::NoDevpodSshConfig
 pub devlaunch_core::api::LaunchNotice::NoDevpodSshConfig::looked_in: std::path::PathBuf
 pub devlaunch_core::api::LaunchNotice::NoDevpodSshConfig::workspace_id: alloc::string::String
 pub devlaunch_core::api::LaunchNotice::NoGitHubToken(devlaunch_core::clients::gh::GhEvent)
+pub devlaunch_core::api::LaunchNotice::NoSshAgent
+pub devlaunch_core::api::LaunchNotice::NoSshAgent::named: core::option::Option<alloc::string::String>
 pub devlaunch_core::api::LaunchNotice::NoTerminalAlias
 pub devlaunch_core::api::LaunchNotice::NoTerminalAlias::config: std::path::PathBuf
 pub devlaunch_core::api::LaunchNotice::NoTerminalAlias::workspace_id: alloc::string::String
@@ -67,19 +121,29 @@ pub devlaunch_core::api::LaunchNotice::PixiCacheNotADirectory::source: std::path
 pub devlaunch_core::api::LaunchNotice::PixiCacheNotCreated
 pub devlaunch_core::api::LaunchNotice::PixiCacheNotCreated::reason: alloc::string::String
 pub devlaunch_core::api::LaunchNotice::PixiCacheNotCreated::source: std::path::PathBuf
+pub devlaunch_core::api::LaunchNotice::ProviderGuardFailed(devlaunch_core::clients::devpod::EnsureProviderFailed)
+pub devlaunch_core::api::LaunchNotice::ProviderRegistered
+pub devlaunch_core::api::LaunchNotice::ProviderRegistered::name: alloc::string::String
 pub devlaunch_core::api::LaunchNotice::SessionManagerReady
 pub devlaunch_core::api::LaunchNotice::SessionManagerReady::pane_id: alloc::string::String
 pub devlaunch_core::api::LaunchNotice::SessionManagerReady::socket: alloc::string::String
 pub devlaunch_core::api::LaunchNotice::SessionManagerUnavailable
 pub devlaunch_core::api::LaunchNotice::SessionManagerUnavailable::reason: alloc::string::String
+pub devlaunch_core::api::LaunchNotice::SetupPassNeverFinished
+pub devlaunch_core::api::LaunchNotice::SetupPassNeverFinished::workspace_id: alloc::string::String
 pub devlaunch_core::api::LaunchNotice::SshCommand
 pub devlaunch_core::api::LaunchNotice::SshCommand::argv: alloc::vec::Vec<alloc::string::String>
 pub devlaunch_core::api::LaunchNotice::SshConfigUnlocatable
 pub devlaunch_core::api::LaunchNotice::StartingForDotfiles
 pub devlaunch_core::api::LaunchNotice::StartingForDotfiles::workspace_id: alloc::string::String
+pub devlaunch_core::api::LaunchNotice::SweptTheLockHolders
+pub devlaunch_core::api::LaunchNotice::SweptTheLockHolders::released: devlaunch_core::flows::kill::Released
+pub devlaunch_core::api::LaunchNotice::SweptTheLockHolders::workspace_id: alloc::string::String
 pub devlaunch_core::api::LaunchNotice::TerminalTitle(devlaunch_core::flows::launch::TerminalTitle)
 pub devlaunch_core::api::LaunchNotice::TokenNotStaged
 pub devlaunch_core::api::LaunchNotice::TokenNotStaged::reason: alloc::string::String
+pub devlaunch_core::api::LaunchNotice::UpBlockedOnTheLock
+pub devlaunch_core::api::LaunchNotice::UpBlockedOnTheLock::workspace_id: alloc::string::String
 pub devlaunch_core::api::LaunchNotice::UpHasGoneQuiet
 pub devlaunch_core::api::LaunchNotice::UpHasGoneQuiet::quiet: core::time::Duration
 pub devlaunch_core::api::LaunchNotice::WaitingForSiblingLaunch
@@ -94,10 +158,11 @@ pub fn devlaunch_core::flows::launch::LaunchNotice::fmt(&self, &mut core::fmt::F
 impl core::marker::StructuralPartialEq for devlaunch_core::flows::launch::LaunchNotice
 pub enum devlaunch_core::api::LaunchVerb
 pub devlaunch_core::api::LaunchVerb::Attach
-pub devlaunch_core::api::LaunchVerb::Attach::command: core::option::Option<alloc::string::String>
+pub devlaunch_core::api::LaunchVerb::Attach::command: core::option::Option<devlaunch_core::flows::launch::RemoteCommand>
 pub devlaunch_core::api::LaunchVerb::Code
 pub devlaunch_core::api::LaunchVerb::Dotfiles
 pub devlaunch_core::api::LaunchVerb::Recreate
+pub devlaunch_core::api::LaunchVerb::RecreateUnattended
 pub devlaunch_core::api::LaunchVerb::Reset
 pub devlaunch_core::api::LaunchVerb::Restart
 pub devlaunch_core::api::LaunchVerb::Up
@@ -117,11 +182,23 @@ pub devlaunch_core::api::LifecycleNotice::AddressingRecordedWorkspace::owner: al
 pub devlaunch_core::api::LifecycleNotice::AddressingRecordedWorkspace::recorded: alloc::string::String
 pub devlaunch_core::api::LifecycleNotice::AddressingRecordedWorkspace::repo: alloc::string::String
 pub devlaunch_core::api::LifecycleNotice::Cache(devlaunch_core::flows::repo_manager::CacheNotice)
+pub devlaunch_core::api::LifecycleNotice::CheckingRemote
+pub devlaunch_core::api::LifecycleNotice::CheckingRemote::workspace_id: alloc::string::String
 pub devlaunch_core::api::LifecycleNotice::CloneNotRemoved
 pub devlaunch_core::api::LifecycleNotice::CloneNotRemoved::refusal: devlaunch_core::flows::workspace_clone::RemoveWorkspaceError
 pub devlaunch_core::api::LifecycleNotice::CloneNotRemoved::workspace_id: alloc::string::String
 pub devlaunch_core::api::LifecycleNotice::CloneRemoved
 pub devlaunch_core::api::LifecycleNotice::CloneRemoved::workspace_id: alloc::string::String
+pub devlaunch_core::api::LifecycleNotice::LeftoverContainersNotListed
+pub devlaunch_core::api::LifecycleNotice::LeftoverContainersNotListed::reason: alloc::string::String
+pub devlaunch_core::api::LifecycleNotice::LeftoverContainersNotListed::workspace_id: alloc::string::String
+pub devlaunch_core::api::LifecycleNotice::LeftoverContainersNotRemoved
+pub devlaunch_core::api::LifecycleNotice::LeftoverContainersNotRemoved::names: devlaunch_core::domain::workspace_state::NonEmpty<alloc::string::String>
+pub devlaunch_core::api::LifecycleNotice::LeftoverContainersNotRemoved::reason: alloc::string::String
+pub devlaunch_core::api::LifecycleNotice::LeftoverContainersNotRemoved::workspace_id: alloc::string::String
+pub devlaunch_core::api::LifecycleNotice::LeftoverContainersRemoved
+pub devlaunch_core::api::LifecycleNotice::LeftoverContainersRemoved::names: devlaunch_core::domain::workspace_state::NonEmpty<alloc::string::String>
+pub devlaunch_core::api::LifecycleNotice::LeftoverContainersRemoved::workspace_id: alloc::string::String
 pub devlaunch_core::api::LifecycleNotice::RecordNotDropped
 pub devlaunch_core::api::LifecycleNotice::RecordNotDropped::path: std::path::PathBuf
 pub devlaunch_core::api::LifecycleNotice::RecordNotDropped::refusal: devlaunch_core::domain::metadata::MetadataError
@@ -133,6 +210,19 @@ pub devlaunch_core::api::LifecycleNotice::VolumesNotRemoved
 pub devlaunch_core::api::LifecycleNotice::VolumesNotRemoved::occasion: devlaunch_core::flows::lifecycle::SweepOccasion
 pub devlaunch_core::api::LifecycleNotice::VolumesNotRemoved::refusal: devlaunch_core::flows::lifecycle::VolumeRefusal
 pub devlaunch_core::api::LifecycleNotice::VolumesNotRemoved::workspace_id: alloc::string::String
+pub devlaunch_core::api::LifecycleNotice::WorkspaceVolumeInUse
+pub devlaunch_core::api::LifecycleNotice::WorkspaceVolumeInUse::name: alloc::string::String
+pub devlaunch_core::api::LifecycleNotice::WorkspaceVolumeInUse::workspace_id: alloc::string::String
+pub devlaunch_core::api::LifecycleNotice::WorkspaceVolumeNotRemoved
+pub devlaunch_core::api::LifecycleNotice::WorkspaceVolumeNotRemoved::name: alloc::string::String
+pub devlaunch_core::api::LifecycleNotice::WorkspaceVolumeNotRemoved::reason: alloc::string::String
+pub devlaunch_core::api::LifecycleNotice::WorkspaceVolumeNotRemoved::workspace_id: alloc::string::String
+pub devlaunch_core::api::LifecycleNotice::WorkspaceVolumesNotRead
+pub devlaunch_core::api::LifecycleNotice::WorkspaceVolumesNotRead::reason: alloc::string::String
+pub devlaunch_core::api::LifecycleNotice::WorkspaceVolumesNotRead::workspace_id: alloc::string::String
+pub devlaunch_core::api::LifecycleNotice::WorkspaceVolumesRemoved
+pub devlaunch_core::api::LifecycleNotice::WorkspaceVolumesRemoved::names: devlaunch_core::domain::workspace_state::NonEmpty<alloc::string::String>
+pub devlaunch_core::api::LifecycleNotice::WorkspaceVolumesRemoved::workspace_id: alloc::string::String
 impl core::clone::Clone for devlaunch_core::flows::lifecycle::LifecycleNotice
 pub fn devlaunch_core::flows::lifecycle::LifecycleNotice::clone(&self) -> devlaunch_core::flows::lifecycle::LifecycleNotice
 impl core::cmp::Eq for devlaunch_core::flows::lifecycle::LifecycleNotice
@@ -183,6 +273,19 @@ pub fn devlaunch_core::flows::records::RecordsNotice::eq(&self, &devlaunch_core:
 impl core::fmt::Debug for devlaunch_core::flows::records::RecordsNotice
 pub fn devlaunch_core::flows::records::RecordsNotice::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 impl core::marker::StructuralPartialEq for devlaunch_core::flows::records::RecordsNotice
+pub enum devlaunch_core::api::RemoteCheck
+pub devlaunch_core::api::RemoteCheck::Fetched
+pub devlaunch_core::api::RemoteCheck::NotAsked
+pub devlaunch_core::api::RemoteCheck::Unreachable
+pub devlaunch_core::api::RemoteCheck::Unreachable::reason: alloc::string::String
+impl core::clone::Clone for devlaunch_core::flows::lifecycle::RemoteCheck
+pub fn devlaunch_core::flows::lifecycle::RemoteCheck::clone(&self) -> devlaunch_core::flows::lifecycle::RemoteCheck
+impl core::cmp::Eq for devlaunch_core::flows::lifecycle::RemoteCheck
+impl core::cmp::PartialEq for devlaunch_core::flows::lifecycle::RemoteCheck
+pub fn devlaunch_core::flows::lifecycle::RemoteCheck::eq(&self, &devlaunch_core::flows::lifecycle::RemoteCheck) -> bool
+impl core::fmt::Debug for devlaunch_core::flows::lifecycle::RemoteCheck
+pub fn devlaunch_core::flows::lifecycle::RemoteCheck::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::StructuralPartialEq for devlaunch_core::flows::lifecycle::RemoteCheck
 pub enum devlaunch_core::api::Removal
 pub devlaunch_core::api::Removal::Guarded
 pub devlaunch_core::api::Removal::Insisted
@@ -277,6 +380,17 @@ impl<'a> core::fmt::Debug for devlaunch_core::domain::spec::WorkspaceSpec<'a>
 pub fn devlaunch_core::domain::spec::WorkspaceSpec<'a>::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 impl<'a> core::marker::Copy for devlaunch_core::domain::spec::WorkspaceSpec<'a>
 impl<'a> core::marker::StructuralPartialEq for devlaunch_core::domain::spec::WorkspaceSpec<'a>
+pub struct devlaunch_core::api::AgentResume
+impl devlaunch_core::clients::AgentResume
+pub fn devlaunch_core::clients::AgentResume::new(alloc::vec::Vec<alloc::string::String>, core::option::Option<alloc::vec::Vec<alloc::string::String>>) -> core::option::Option<Self>
+impl core::clone::Clone for devlaunch_core::clients::AgentResume
+pub fn devlaunch_core::clients::AgentResume::clone(&self) -> devlaunch_core::clients::AgentResume
+impl core::cmp::Eq for devlaunch_core::clients::AgentResume
+impl core::cmp::PartialEq for devlaunch_core::clients::AgentResume
+pub fn devlaunch_core::clients::AgentResume::eq(&self, &devlaunch_core::clients::AgentResume) -> bool
+impl core::fmt::Debug for devlaunch_core::clients::AgentResume
+pub fn devlaunch_core::clients::AgentResume::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::StructuralPartialEq for devlaunch_core::clients::AgentResume
 pub struct devlaunch_core::api::Cold<'a, 'r>
 pub devlaunch_core::api::Cold::clones: &'a devlaunch_core::flows::workspace_clone::WorkspaceCloneManager<'r>
 pub devlaunch_core::api::Cold::storage: &'a mut devlaunch_core::domain::metadata::MetadataStorage
@@ -319,6 +433,7 @@ impl core::marker::StructuralPartialEq for devlaunch_core::clients::devpod_home:
 pub struct devlaunch_core::api::Host
 impl devlaunch_core::flows::launch::Host
 pub fn devlaunch_core::flows::launch::Host::from_process(impl core::convert::Into<std::path::PathBuf>) -> Self
+pub fn devlaunch_core::flows::launch::Host::with_agent_resume(self, core::option::Option<devlaunch_core::clients::AgentResume>) -> Self
 pub fn devlaunch_core::flows::launch::Host::with_claude_profile(self, core::option::Option<alloc::string::String>) -> Self
 impl core::clone::Clone for devlaunch_core::flows::launch::Host
 pub fn devlaunch_core::flows::launch::Host::clone(&self) -> devlaunch_core::flows::launch::Host
@@ -366,6 +481,7 @@ pub fn devlaunch_core::flows::lifecycle::Refresh<'a>::rearm(&mut self)
 pub fn devlaunch_core::flows::lifecycle::Refresh<'a>::spawned(&self) -> bool
 pub struct devlaunch_core::api::RemovalRefused
 pub devlaunch_core::api::RemovalRefused::because: devlaunch_core::flows::lifecycle::RemovalGrounds
+pub devlaunch_core::api::RemovalRefused::remote: devlaunch_core::flows::lifecycle::RemoteCheck
 pub devlaunch_core::api::RemovalRefused::workspace_id: alloc::string::String
 impl core::clone::Clone for devlaunch_core::flows::lifecycle::RemovalRefused
 pub fn devlaunch_core::flows::lifecycle::RemovalRefused::clone(&self) -> devlaunch_core::flows::lifecycle::RemovalRefused
@@ -388,10 +504,13 @@ pub fn devlaunch_core::flows::lifecycle::SelfInvocation::fmt(&self, &mut core::f
 impl core::marker::StructuralPartialEq for devlaunch_core::flows::lifecycle::SelfInvocation
 pub struct devlaunch_core::api::ToolProvisioning<'e>
 impl<'e> devlaunch_core::flows::launch::ToolProvisioning<'e>
+pub fn devlaunch_core::flows::launch::ToolProvisioning<'e>::for_verb(self, &devlaunch_core::flows::launch::LaunchVerb) -> Self
 pub fn devlaunch_core::flows::launch::ToolProvisioning<'e>::from_env(&std::path::Path, &'e mut dyn devlaunch_core::notices::Notices<devlaunch_core::flows::provision::ProvisionEvent>) -> Self
 impl devlaunch_core::flows::launch::Provision for devlaunch_core::flows::launch::ToolProvisioning<'_>
+pub fn devlaunch_core::flows::launch::ToolProvisioning<'_>::pass_never_finished(&self, &str) -> bool
 pub fn devlaunch_core::flows::launch::ToolProvisioning<'_>::provision_tools(&self, &dyn devlaunch_runner::Runner, &str, devlaunch_core::flows::provision::PassOccasion, core::option::Option<&str>) -> core::result::Result<core::option::Option<devlaunch_core::flows::provision::ClaudeConfig>, devlaunch_core::flows::provision::DevpodMissing>
 pub fn devlaunch_core::flows::launch::ToolProvisioning<'_>::remembered_claude(&self, &str) -> core::option::Option<devlaunch_core::flows::provision::ClaudeConfig>
+pub fn devlaunch_core::flows::launch::ToolProvisioning<'_>::stage_missing_for_this_launch(&self, &str) -> bool
 pub struct devlaunch_core::api::WorkspaceCloneManager<'r>
 impl<'r> devlaunch_core::flows::workspace_clone::WorkspaceCloneManager<'r>
 pub fn devlaunch_core::flows::workspace_clone::WorkspaceCloneManager<'r>::in_cache(&std::path::Path, &devlaunch_core::domain::config::WorktreeConfig, devlaunch_core::clients::git::Git<'r>) -> Self
@@ -411,11 +530,15 @@ pub trait devlaunch_core::api::Notices<T>
 pub fn devlaunch_core::api::Notices::say(&mut self, T)
 impl<T> devlaunch_core::notices::Notices<T> for alloc::vec::Vec<T>
 pub trait devlaunch_core::api::Provision
+pub fn devlaunch_core::api::Provision::pass_never_finished(&self, &str) -> bool
 pub fn devlaunch_core::api::Provision::provision_tools(&self, &dyn devlaunch_runner::Runner, &str, devlaunch_core::flows::provision::PassOccasion, core::option::Option<&str>) -> core::result::Result<core::option::Option<devlaunch_core::flows::provision::ClaudeConfig>, devlaunch_core::flows::provision::DevpodMissing>
 pub fn devlaunch_core::api::Provision::remembered_claude(&self, &str) -> core::option::Option<devlaunch_core::flows::provision::ClaudeConfig>
+pub fn devlaunch_core::api::Provision::stage_missing_for_this_launch(&self, &str) -> bool
 impl devlaunch_core::flows::launch::Provision for devlaunch_core::flows::launch::ToolProvisioning<'_>
+pub fn devlaunch_core::flows::launch::ToolProvisioning<'_>::pass_never_finished(&self, &str) -> bool
 pub fn devlaunch_core::flows::launch::ToolProvisioning<'_>::provision_tools(&self, &dyn devlaunch_runner::Runner, &str, devlaunch_core::flows::provision::PassOccasion, core::option::Option<&str>) -> core::result::Result<core::option::Option<devlaunch_core::flows::provision::ClaudeConfig>, devlaunch_core::flows::provision::DevpodMissing>
 pub fn devlaunch_core::flows::launch::ToolProvisioning<'_>::remembered_claude(&self, &str) -> core::option::Option<devlaunch_core::flows::provision::ClaudeConfig>
+pub fn devlaunch_core::flows::launch::ToolProvisioning<'_>::stage_missing_for_this_launch(&self, &str) -> bool
 pub fn devlaunch_core::api::enriched_listing(&mut devlaunch_core::flows::listing::CommandContext<'_>, &devlaunch_core::flows::listing::DlView<'_>, devlaunch_core::flows::listing::Sizes) -> core::result::Result<alloc::vec::Vec<devlaunch_core::flows::listing::ListedWorkspace>, devlaunch_core::clients::devpod::ListingUnreadable>
 pub fn devlaunch_core::api::identity(&str) -> core::result::Result<devlaunch_core::domain::spec::SpecIdentity<'_>, devlaunch_core::domain::workspace_id::UnsafeName>
 pub fn devlaunch_core::api::json_document(&[devlaunch_core::flows::listing::ListedWorkspace]) -> serde_json::value::Value
@@ -436,6 +559,17 @@ pub fn devlaunch_core::clients::devpod_home::DevpodHome::eq(&self, &devlaunch_co
 impl core::fmt::Debug for devlaunch_core::clients::devpod_home::DevpodHome
 pub fn devlaunch_core::clients::devpod_home::DevpodHome::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 impl core::marker::StructuralPartialEq for devlaunch_core::clients::devpod_home::DevpodHome
+pub struct devlaunch_core::clients::AgentResume
+impl devlaunch_core::clients::AgentResume
+pub fn devlaunch_core::clients::AgentResume::new(alloc::vec::Vec<alloc::string::String>, core::option::Option<alloc::vec::Vec<alloc::string::String>>) -> core::option::Option<Self>
+impl core::clone::Clone for devlaunch_core::clients::AgentResume
+pub fn devlaunch_core::clients::AgentResume::clone(&self) -> devlaunch_core::clients::AgentResume
+impl core::cmp::Eq for devlaunch_core::clients::AgentResume
+impl core::cmp::PartialEq for devlaunch_core::clients::AgentResume
+pub fn devlaunch_core::clients::AgentResume::eq(&self, &devlaunch_core::clients::AgentResume) -> bool
+impl core::fmt::Debug for devlaunch_core::clients::AgentResume
+pub fn devlaunch_core::clients::AgentResume::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::StructuralPartialEq for devlaunch_core::clients::AgentResume
 impl core::convert::From<devlaunch_core::domain::config::ConfigError> for devlaunch_core::flows::records::StartupError
 pub fn devlaunch_core::flows::records::StartupError::from(devlaunch_core::domain::config::ConfigError) -> Self
 impl core::convert::From<devlaunch_core::domain::metadata::MetadataError> for devlaunch_core::flows::records::StartupError
@@ -519,6 +653,28 @@ impl core::fmt::Debug for devlaunch_core::flows::launch::ColdRefused
 pub fn devlaunch_core::flows::launch::ColdRefused::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 impl core::marker::StructuralPartialEq for devlaunch_core::flows::launch::ColdRefused
 pub enum devlaunch_core::flows::launch::LaunchNotice
+pub devlaunch_core::flows::launch::LaunchNotice::AgentSessionInThisPane
+pub devlaunch_core::flows::launch::LaunchNotice::AgentSessionInThisPane::line: alloc::string::String
+pub devlaunch_core::flows::launch::LaunchNotice::AgentSessionLineNotKept
+pub devlaunch_core::flows::launch::LaunchNotice::AgentSessionLineNotKept::pane_id: alloc::string::String
+pub devlaunch_core::flows::launch::LaunchNotice::AgentSessionLineUnchecked
+pub devlaunch_core::flows::launch::LaunchNotice::AgentSessionLineUnchecked::pane_id: alloc::string::String
+pub devlaunch_core::flows::launch::LaunchNotice::AgentSessionNotRestarted
+pub devlaunch_core::flows::launch::LaunchNotice::AgentSessionNotRestarted::line: alloc::string::String
+pub devlaunch_core::flows::launch::LaunchNotice::AgentSessionNotRestarted::pane_id: alloc::string::String
+pub devlaunch_core::flows::launch::LaunchNotice::AgentSessionRestarted
+pub devlaunch_core::flows::launch::LaunchNotice::AgentSessionRestarted::pane_id: alloc::string::String
+pub devlaunch_core::flows::launch::LaunchNotice::AgentSessionUnresumable
+pub devlaunch_core::flows::launch::LaunchNotice::AgentSessionUnresumable::agent: alloc::string::String
+pub devlaunch_core::flows::launch::LaunchNotice::AgentSessionUnresumable::pane_id: alloc::string::String
+pub devlaunch_core::flows::launch::LaunchNotice::AgentSessionUnresumable::workspace_id: alloc::string::String
+pub devlaunch_core::flows::launch::LaunchNotice::AgentSessionsHeld
+pub devlaunch_core::flows::launch::LaunchNotice::AgentSessionsHeld::panes: alloc::vec::Vec<alloc::string::String>
+pub devlaunch_core::flows::launch::LaunchNotice::AgentSessionsHeld::workspace_id: alloc::string::String
+pub devlaunch_core::flows::launch::LaunchNotice::AgentSessionsUnanswered
+pub devlaunch_core::flows::launch::LaunchNotice::AgentSessionsUnanswered::workspace_id: alloc::string::String
+pub devlaunch_core::flows::launch::LaunchNotice::AgentSessionsUnseen
+pub devlaunch_core::flows::launch::LaunchNotice::AgentSessionsUnseen::workspace_id: alloc::string::String
 pub devlaunch_core::flows::launch::LaunchNotice::AlreadyRunning
 pub devlaunch_core::flows::launch::LaunchNotice::AlreadyRunning::workspace_id: alloc::string::String
 pub devlaunch_core::flows::launch::LaunchNotice::AlreadyRunningAttaching
@@ -526,24 +682,56 @@ pub devlaunch_core::flows::launch::LaunchNotice::AlreadyRunningAttaching::worksp
 pub devlaunch_core::flows::launch::LaunchNotice::BroughtUpBySibling
 pub devlaunch_core::flows::launch::LaunchNotice::BroughtUpBySibling::workspace_id: alloc::string::String
 pub devlaunch_core::flows::launch::LaunchNotice::Cache(devlaunch_core::flows::repo_manager::CacheNotice)
+pub devlaunch_core::flows::launch::LaunchNotice::CheckoutBehind
+pub devlaunch_core::flows::launch::LaunchNotice::CheckoutBehind::ahead: u32
+pub devlaunch_core::flows::launch::LaunchNotice::CheckoutBehind::behind: u32
+pub devlaunch_core::flows::launch::LaunchNotice::CheckoutBehind::branch: alloc::string::String
+pub devlaunch_core::flows::launch::LaunchNotice::CheckoutBehind::workspace_id: alloc::string::String
 pub devlaunch_core::flows::launch::LaunchNotice::ClaudeProfileNotForwarded
 pub devlaunch_core::flows::launch::LaunchNotice::ClaudeProfileNotForwarded::name: alloc::string::String
+pub devlaunch_core::flows::launch::LaunchNotice::CodexCredentialUnreadable
+pub devlaunch_core::flows::launch::LaunchNotice::CodexCredentialUnreadable::path: alloc::string::String
+pub devlaunch_core::flows::launch::LaunchNotice::CodexStageMissing
+pub devlaunch_core::flows::launch::LaunchNotice::CodexStageMissing::workspace_id: alloc::string::String
 pub devlaunch_core::flows::launch::LaunchNotice::CreateNeverFinished
 pub devlaunch_core::flows::launch::LaunchNotice::CreateNeverFinished::workspace_id: alloc::string::String
+pub devlaunch_core::flows::launch::LaunchNotice::DerivedImageKept(devlaunch_core::flows::launch::DerivedImageKept)
+pub devlaunch_core::flows::launch::LaunchNotice::DerivedImageRemoved
+pub devlaunch_core::flows::launch::LaunchNotice::DerivedImageRemoved::image: alloc::string::String
+pub devlaunch_core::flows::launch::LaunchNotice::DerivedImageRemoved::workspace_id: alloc::string::String
 pub devlaunch_core::flows::launch::LaunchNotice::DevcontainerIgnoredRunning
 pub devlaunch_core::flows::launch::LaunchNotice::DevcontainerIgnoredRunning::spec: alloc::string::String
 pub devlaunch_core::flows::launch::LaunchNotice::DevcontainerIgnoredRunning::workspace_id: alloc::string::String
 pub devlaunch_core::flows::launch::LaunchNotice::DevpodSessionFailed
 pub devlaunch_core::flows::launch::LaunchNotice::DevpodSessionFailed::exit: devlaunch_runner::Exit
+pub devlaunch_core::flows::launch::LaunchNotice::DotfilesForwarded
+pub devlaunch_core::flows::launch::LaunchNotice::DotfilesForwarded::script: core::option::Option<alloc::string::String>
+pub devlaunch_core::flows::launch::LaunchNotice::DotfilesForwarded::url: alloc::string::String
+pub devlaunch_core::flows::launch::LaunchNotice::DotfilesNotConfigured
 pub devlaunch_core::flows::launch::LaunchNotice::HerdrTab(devlaunch_core::flows::launch::HerdrTabRename)
 pub devlaunch_core::flows::launch::LaunchNotice::LaunchLockUnavailable
 pub devlaunch_core::flows::launch::LaunchNotice::LaunchLockUnavailable::reason: alloc::string::String
 pub devlaunch_core::flows::launch::LaunchNotice::LaunchLockUnavailable::workspace_id: alloc::string::String
+pub devlaunch_core::flows::launch::LaunchNotice::LeftoverContainersNotListed
+pub devlaunch_core::flows::launch::LaunchNotice::LeftoverContainersNotListed::reason: alloc::string::String
+pub devlaunch_core::flows::launch::LaunchNotice::LeftoverContainersNotListed::workspace_id: alloc::string::String
+pub devlaunch_core::flows::launch::LaunchNotice::LeftoverContainersNotRemoved
+pub devlaunch_core::flows::launch::LaunchNotice::LeftoverContainersNotRemoved::names: devlaunch_core::domain::workspace_state::NonEmpty<alloc::string::String>
+pub devlaunch_core::flows::launch::LaunchNotice::LeftoverContainersNotRemoved::reason: alloc::string::String
+pub devlaunch_core::flows::launch::LaunchNotice::LeftoverContainersNotRemoved::workspace_id: alloc::string::String
+pub devlaunch_core::flows::launch::LaunchNotice::LeftoverContainersRemoved
+pub devlaunch_core::flows::launch::LaunchNotice::LeftoverContainersRemoved::names: devlaunch_core::domain::workspace_state::NonEmpty<alloc::string::String>
+pub devlaunch_core::flows::launch::LaunchNotice::LeftoverContainersRemoved::workspace_id: alloc::string::String
 pub devlaunch_core::flows::launch::LaunchNotice::Lifecycle(devlaunch_core::flows::lifecycle::LifecycleNotice)
+pub devlaunch_core::flows::launch::LaunchNotice::MountSourceEmpty
+pub devlaunch_core::flows::launch::LaunchNotice::MountSourceMissing
+pub devlaunch_core::flows::launch::LaunchNotice::MountSourceMissing::path: alloc::string::String
 pub devlaunch_core::flows::launch::LaunchNotice::NoDevpodSshConfig
 pub devlaunch_core::flows::launch::LaunchNotice::NoDevpodSshConfig::looked_in: std::path::PathBuf
 pub devlaunch_core::flows::launch::LaunchNotice::NoDevpodSshConfig::workspace_id: alloc::string::String
 pub devlaunch_core::flows::launch::LaunchNotice::NoGitHubToken(devlaunch_core::clients::gh::GhEvent)
+pub devlaunch_core::flows::launch::LaunchNotice::NoSshAgent
+pub devlaunch_core::flows::launch::LaunchNotice::NoSshAgent::named: core::option::Option<alloc::string::String>
 pub devlaunch_core::flows::launch::LaunchNotice::NoTerminalAlias
 pub devlaunch_core::flows::launch::LaunchNotice::NoTerminalAlias::config: std::path::PathBuf
 pub devlaunch_core::flows::launch::LaunchNotice::NoTerminalAlias::workspace_id: alloc::string::String
@@ -552,19 +740,29 @@ pub devlaunch_core::flows::launch::LaunchNotice::PixiCacheNotADirectory::source:
 pub devlaunch_core::flows::launch::LaunchNotice::PixiCacheNotCreated
 pub devlaunch_core::flows::launch::LaunchNotice::PixiCacheNotCreated::reason: alloc::string::String
 pub devlaunch_core::flows::launch::LaunchNotice::PixiCacheNotCreated::source: std::path::PathBuf
+pub devlaunch_core::flows::launch::LaunchNotice::ProviderGuardFailed(devlaunch_core::clients::devpod::EnsureProviderFailed)
+pub devlaunch_core::flows::launch::LaunchNotice::ProviderRegistered
+pub devlaunch_core::flows::launch::LaunchNotice::ProviderRegistered::name: alloc::string::String
 pub devlaunch_core::flows::launch::LaunchNotice::SessionManagerReady
 pub devlaunch_core::flows::launch::LaunchNotice::SessionManagerReady::pane_id: alloc::string::String
 pub devlaunch_core::flows::launch::LaunchNotice::SessionManagerReady::socket: alloc::string::String
 pub devlaunch_core::flows::launch::LaunchNotice::SessionManagerUnavailable
 pub devlaunch_core::flows::launch::LaunchNotice::SessionManagerUnavailable::reason: alloc::string::String
+pub devlaunch_core::flows::launch::LaunchNotice::SetupPassNeverFinished
+pub devlaunch_core::flows::launch::LaunchNotice::SetupPassNeverFinished::workspace_id: alloc::string::String
 pub devlaunch_core::flows::launch::LaunchNotice::SshCommand
 pub devlaunch_core::flows::launch::LaunchNotice::SshCommand::argv: alloc::vec::Vec<alloc::string::String>
 pub devlaunch_core::flows::launch::LaunchNotice::SshConfigUnlocatable
 pub devlaunch_core::flows::launch::LaunchNotice::StartingForDotfiles
 pub devlaunch_core::flows::launch::LaunchNotice::StartingForDotfiles::workspace_id: alloc::string::String
+pub devlaunch_core::flows::launch::LaunchNotice::SweptTheLockHolders
+pub devlaunch_core::flows::launch::LaunchNotice::SweptTheLockHolders::released: devlaunch_core::flows::kill::Released
+pub devlaunch_core::flows::launch::LaunchNotice::SweptTheLockHolders::workspace_id: alloc::string::String
 pub devlaunch_core::flows::launch::LaunchNotice::TerminalTitle(devlaunch_core::flows::launch::TerminalTitle)
 pub devlaunch_core::flows::launch::LaunchNotice::TokenNotStaged
 pub devlaunch_core::flows::launch::LaunchNotice::TokenNotStaged::reason: alloc::string::String
+pub devlaunch_core::flows::launch::LaunchNotice::UpBlockedOnTheLock
+pub devlaunch_core::flows::launch::LaunchNotice::UpBlockedOnTheLock::workspace_id: alloc::string::String
 pub devlaunch_core::flows::launch::LaunchNotice::UpHasGoneQuiet
 pub devlaunch_core::flows::launch::LaunchNotice::UpHasGoneQuiet::quiet: core::time::Duration
 pub devlaunch_core::flows::launch::LaunchNotice::WaitingForSiblingLaunch
@@ -579,10 +777,11 @@ pub fn devlaunch_core::flows::launch::LaunchNotice::fmt(&self, &mut core::fmt::F
 impl core::marker::StructuralPartialEq for devlaunch_core::flows::launch::LaunchNotice
 pub enum devlaunch_core::flows::launch::LaunchVerb
 pub devlaunch_core::flows::launch::LaunchVerb::Attach
-pub devlaunch_core::flows::launch::LaunchVerb::Attach::command: core::option::Option<alloc::string::String>
+pub devlaunch_core::flows::launch::LaunchVerb::Attach::command: core::option::Option<devlaunch_core::flows::launch::RemoteCommand>
 pub devlaunch_core::flows::launch::LaunchVerb::Code
 pub devlaunch_core::flows::launch::LaunchVerb::Dotfiles
 pub devlaunch_core::flows::launch::LaunchVerb::Recreate
+pub devlaunch_core::flows::launch::LaunchVerb::RecreateUnattended
 pub devlaunch_core::flows::launch::LaunchVerb::Reset
 pub devlaunch_core::flows::launch::LaunchVerb::Restart
 pub devlaunch_core::flows::launch::LaunchVerb::Up
@@ -607,6 +806,7 @@ pub fn devlaunch_core::flows::launch::ColdPath<'r, '_>::recorded(&mut self) -> c
 pub struct devlaunch_core::flows::launch::Host
 impl devlaunch_core::flows::launch::Host
 pub fn devlaunch_core::flows::launch::Host::from_process(impl core::convert::Into<std::path::PathBuf>) -> Self
+pub fn devlaunch_core::flows::launch::Host::with_agent_resume(self, core::option::Option<devlaunch_core::clients::AgentResume>) -> Self
 pub fn devlaunch_core::flows::launch::Host::with_claude_profile(self, core::option::Option<alloc::string::String>) -> Self
 impl core::clone::Clone for devlaunch_core::flows::launch::Host
 pub fn devlaunch_core::flows::launch::Host::clone(&self) -> devlaunch_core::flows::launch::Host
@@ -625,10 +825,13 @@ pub fn devlaunch_core::flows::launch::Launch<'a, 'r, 'l>::recognised_as(self, co
 pub fn devlaunch_core::flows::launch::Launch<'a, 'r, 'l>::run(&mut self, &str, &devlaunch_core::flows::launch::LaunchVerb, core::option::Option<&devlaunch_core::domain::spec::DevcontainerPath>) -> core::result::Result<devlaunch_core::flows::launch::Launched, devlaunch_core::flows::launch::LaunchAborted>
 pub struct devlaunch_core::flows::launch::ToolProvisioning<'e>
 impl<'e> devlaunch_core::flows::launch::ToolProvisioning<'e>
+pub fn devlaunch_core::flows::launch::ToolProvisioning<'e>::for_verb(self, &devlaunch_core::flows::launch::LaunchVerb) -> Self
 pub fn devlaunch_core::flows::launch::ToolProvisioning<'e>::from_env(&std::path::Path, &'e mut dyn devlaunch_core::notices::Notices<devlaunch_core::flows::provision::ProvisionEvent>) -> Self
 impl devlaunch_core::flows::launch::Provision for devlaunch_core::flows::launch::ToolProvisioning<'_>
+pub fn devlaunch_core::flows::launch::ToolProvisioning<'_>::pass_never_finished(&self, &str) -> bool
 pub fn devlaunch_core::flows::launch::ToolProvisioning<'_>::provision_tools(&self, &dyn devlaunch_runner::Runner, &str, devlaunch_core::flows::provision::PassOccasion, core::option::Option<&str>) -> core::result::Result<core::option::Option<devlaunch_core::flows::provision::ClaudeConfig>, devlaunch_core::flows::provision::DevpodMissing>
 pub fn devlaunch_core::flows::launch::ToolProvisioning<'_>::remembered_claude(&self, &str) -> core::option::Option<devlaunch_core::flows::provision::ClaudeConfig>
+pub fn devlaunch_core::flows::launch::ToolProvisioning<'_>::stage_missing_for_this_launch(&self, &str) -> bool
 pub trait devlaunch_core::flows::launch::ColdMachinery<'r>
 pub fn devlaunch_core::flows::launch::ColdMachinery::open(&mut self) -> core::result::Result<devlaunch_core::flows::launch::Cold<'_, 'r>, devlaunch_core::flows::launch::ColdRefused>
 pub fn devlaunch_core::flows::launch::ColdMachinery::recorded(&mut self) -> core::option::Option<&devlaunch_core::domain::metadata::MetadataStorage>
@@ -636,13 +839,18 @@ impl<'r> devlaunch_core::flows::launch::ColdMachinery<'r> for devlaunch_core::fl
 pub fn devlaunch_core::flows::launch::ColdPath<'r, '_>::open(&mut self) -> core::result::Result<devlaunch_core::flows::launch::Cold<'_, 'r>, devlaunch_core::flows::launch::ColdRefused>
 pub fn devlaunch_core::flows::launch::ColdPath<'r, '_>::recorded(&mut self) -> core::option::Option<&devlaunch_core::domain::metadata::MetadataStorage>
 pub trait devlaunch_core::flows::launch::Provision
+pub fn devlaunch_core::flows::launch::Provision::pass_never_finished(&self, &str) -> bool
 pub fn devlaunch_core::flows::launch::Provision::provision_tools(&self, &dyn devlaunch_runner::Runner, &str, devlaunch_core::flows::provision::PassOccasion, core::option::Option<&str>) -> core::result::Result<core::option::Option<devlaunch_core::flows::provision::ClaudeConfig>, devlaunch_core::flows::provision::DevpodMissing>
 pub fn devlaunch_core::flows::launch::Provision::remembered_claude(&self, &str) -> core::option::Option<devlaunch_core::flows::provision::ClaudeConfig>
+pub fn devlaunch_core::flows::launch::Provision::stage_missing_for_this_launch(&self, &str) -> bool
 impl devlaunch_core::flows::launch::Provision for devlaunch_core::flows::launch::ToolProvisioning<'_>
+pub fn devlaunch_core::flows::launch::ToolProvisioning<'_>::pass_never_finished(&self, &str) -> bool
 pub fn devlaunch_core::flows::launch::ToolProvisioning<'_>::provision_tools(&self, &dyn devlaunch_runner::Runner, &str, devlaunch_core::flows::provision::PassOccasion, core::option::Option<&str>) -> core::result::Result<core::option::Option<devlaunch_core::flows::provision::ClaudeConfig>, devlaunch_core::flows::provision::DevpodMissing>
 pub fn devlaunch_core::flows::launch::ToolProvisioning<'_>::remembered_claude(&self, &str) -> core::option::Option<devlaunch_core::flows::provision::ClaudeConfig>
+pub fn devlaunch_core::flows::launch::ToolProvisioning<'_>::stage_missing_for_this_launch(&self, &str) -> bool
 pub enum devlaunch_core::flows::lifecycle::DeleteStalled
 pub devlaunch_core::flows::lifecycle::DeleteStalled::OnTheLock
+pub devlaunch_core::flows::lifecycle::DeleteStalled::Swept(devlaunch_core::flows::kill::Released)
 impl core::clone::Clone for devlaunch_core::flows::lifecycle::DeleteStalled
 pub fn devlaunch_core::flows::lifecycle::DeleteStalled::clone(&self) -> devlaunch_core::flows::lifecycle::DeleteStalled
 impl core::cmp::Eq for devlaunch_core::flows::lifecycle::DeleteStalled
@@ -650,7 +858,6 @@ impl core::cmp::PartialEq for devlaunch_core::flows::lifecycle::DeleteStalled
 pub fn devlaunch_core::flows::lifecycle::DeleteStalled::eq(&self, &devlaunch_core::flows::lifecycle::DeleteStalled) -> bool
 impl core::fmt::Debug for devlaunch_core::flows::lifecycle::DeleteStalled
 pub fn devlaunch_core::flows::lifecycle::DeleteStalled::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
-impl core::marker::Copy for devlaunch_core::flows::lifecycle::DeleteStalled
 impl core::marker::StructuralPartialEq for devlaunch_core::flows::lifecycle::DeleteStalled
 pub enum devlaunch_core::flows::lifecycle::Insistence
 pub devlaunch_core::flows::lifecycle::Insistence::Insisted
@@ -672,11 +879,23 @@ pub devlaunch_core::flows::lifecycle::LifecycleNotice::AddressingRecordedWorkspa
 pub devlaunch_core::flows::lifecycle::LifecycleNotice::AddressingRecordedWorkspace::recorded: alloc::string::String
 pub devlaunch_core::flows::lifecycle::LifecycleNotice::AddressingRecordedWorkspace::repo: alloc::string::String
 pub devlaunch_core::flows::lifecycle::LifecycleNotice::Cache(devlaunch_core::flows::repo_manager::CacheNotice)
+pub devlaunch_core::flows::lifecycle::LifecycleNotice::CheckingRemote
+pub devlaunch_core::flows::lifecycle::LifecycleNotice::CheckingRemote::workspace_id: alloc::string::String
 pub devlaunch_core::flows::lifecycle::LifecycleNotice::CloneNotRemoved
 pub devlaunch_core::flows::lifecycle::LifecycleNotice::CloneNotRemoved::refusal: devlaunch_core::flows::workspace_clone::RemoveWorkspaceError
 pub devlaunch_core::flows::lifecycle::LifecycleNotice::CloneNotRemoved::workspace_id: alloc::string::String
 pub devlaunch_core::flows::lifecycle::LifecycleNotice::CloneRemoved
 pub devlaunch_core::flows::lifecycle::LifecycleNotice::CloneRemoved::workspace_id: alloc::string::String
+pub devlaunch_core::flows::lifecycle::LifecycleNotice::LeftoverContainersNotListed
+pub devlaunch_core::flows::lifecycle::LifecycleNotice::LeftoverContainersNotListed::reason: alloc::string::String
+pub devlaunch_core::flows::lifecycle::LifecycleNotice::LeftoverContainersNotListed::workspace_id: alloc::string::String
+pub devlaunch_core::flows::lifecycle::LifecycleNotice::LeftoverContainersNotRemoved
+pub devlaunch_core::flows::lifecycle::LifecycleNotice::LeftoverContainersNotRemoved::names: devlaunch_core::domain::workspace_state::NonEmpty<alloc::string::String>
+pub devlaunch_core::flows::lifecycle::LifecycleNotice::LeftoverContainersNotRemoved::reason: alloc::string::String
+pub devlaunch_core::flows::lifecycle::LifecycleNotice::LeftoverContainersNotRemoved::workspace_id: alloc::string::String
+pub devlaunch_core::flows::lifecycle::LifecycleNotice::LeftoverContainersRemoved
+pub devlaunch_core::flows::lifecycle::LifecycleNotice::LeftoverContainersRemoved::names: devlaunch_core::domain::workspace_state::NonEmpty<alloc::string::String>
+pub devlaunch_core::flows::lifecycle::LifecycleNotice::LeftoverContainersRemoved::workspace_id: alloc::string::String
 pub devlaunch_core::flows::lifecycle::LifecycleNotice::RecordNotDropped
 pub devlaunch_core::flows::lifecycle::LifecycleNotice::RecordNotDropped::path: std::path::PathBuf
 pub devlaunch_core::flows::lifecycle::LifecycleNotice::RecordNotDropped::refusal: devlaunch_core::domain::metadata::MetadataError
@@ -688,6 +907,19 @@ pub devlaunch_core::flows::lifecycle::LifecycleNotice::VolumesNotRemoved
 pub devlaunch_core::flows::lifecycle::LifecycleNotice::VolumesNotRemoved::occasion: devlaunch_core::flows::lifecycle::SweepOccasion
 pub devlaunch_core::flows::lifecycle::LifecycleNotice::VolumesNotRemoved::refusal: devlaunch_core::flows::lifecycle::VolumeRefusal
 pub devlaunch_core::flows::lifecycle::LifecycleNotice::VolumesNotRemoved::workspace_id: alloc::string::String
+pub devlaunch_core::flows::lifecycle::LifecycleNotice::WorkspaceVolumeInUse
+pub devlaunch_core::flows::lifecycle::LifecycleNotice::WorkspaceVolumeInUse::name: alloc::string::String
+pub devlaunch_core::flows::lifecycle::LifecycleNotice::WorkspaceVolumeInUse::workspace_id: alloc::string::String
+pub devlaunch_core::flows::lifecycle::LifecycleNotice::WorkspaceVolumeNotRemoved
+pub devlaunch_core::flows::lifecycle::LifecycleNotice::WorkspaceVolumeNotRemoved::name: alloc::string::String
+pub devlaunch_core::flows::lifecycle::LifecycleNotice::WorkspaceVolumeNotRemoved::reason: alloc::string::String
+pub devlaunch_core::flows::lifecycle::LifecycleNotice::WorkspaceVolumeNotRemoved::workspace_id: alloc::string::String
+pub devlaunch_core::flows::lifecycle::LifecycleNotice::WorkspaceVolumesNotRead
+pub devlaunch_core::flows::lifecycle::LifecycleNotice::WorkspaceVolumesNotRead::reason: alloc::string::String
+pub devlaunch_core::flows::lifecycle::LifecycleNotice::WorkspaceVolumesNotRead::workspace_id: alloc::string::String
+pub devlaunch_core::flows::lifecycle::LifecycleNotice::WorkspaceVolumesRemoved
+pub devlaunch_core::flows::lifecycle::LifecycleNotice::WorkspaceVolumesRemoved::names: devlaunch_core::domain::workspace_state::NonEmpty<alloc::string::String>
+pub devlaunch_core::flows::lifecycle::LifecycleNotice::WorkspaceVolumesRemoved::workspace_id: alloc::string::String
 impl core::clone::Clone for devlaunch_core::flows::lifecycle::LifecycleNotice
 pub fn devlaunch_core::flows::lifecycle::LifecycleNotice::clone(&self) -> devlaunch_core::flows::lifecycle::LifecycleNotice
 impl core::cmp::Eq for devlaunch_core::flows::lifecycle::LifecycleNotice
@@ -696,6 +928,19 @@ pub fn devlaunch_core::flows::lifecycle::LifecycleNotice::eq(&self, &devlaunch_c
 impl core::fmt::Debug for devlaunch_core::flows::lifecycle::LifecycleNotice
 pub fn devlaunch_core::flows::lifecycle::LifecycleNotice::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 impl core::marker::StructuralPartialEq for devlaunch_core::flows::lifecycle::LifecycleNotice
+pub enum devlaunch_core::flows::lifecycle::RemoteCheck
+pub devlaunch_core::flows::lifecycle::RemoteCheck::Fetched
+pub devlaunch_core::flows::lifecycle::RemoteCheck::NotAsked
+pub devlaunch_core::flows::lifecycle::RemoteCheck::Unreachable
+pub devlaunch_core::flows::lifecycle::RemoteCheck::Unreachable::reason: alloc::string::String
+impl core::clone::Clone for devlaunch_core::flows::lifecycle::RemoteCheck
+pub fn devlaunch_core::flows::lifecycle::RemoteCheck::clone(&self) -> devlaunch_core::flows::lifecycle::RemoteCheck
+impl core::cmp::Eq for devlaunch_core::flows::lifecycle::RemoteCheck
+impl core::cmp::PartialEq for devlaunch_core::flows::lifecycle::RemoteCheck
+pub fn devlaunch_core::flows::lifecycle::RemoteCheck::eq(&self, &devlaunch_core::flows::lifecycle::RemoteCheck) -> bool
+impl core::fmt::Debug for devlaunch_core::flows::lifecycle::RemoteCheck
+pub fn devlaunch_core::flows::lifecycle::RemoteCheck::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::StructuralPartialEq for devlaunch_core::flows::lifecycle::RemoteCheck
 pub enum devlaunch_core::flows::lifecycle::Removal
 pub devlaunch_core::flows::lifecycle::Removal::Guarded
 pub devlaunch_core::flows::lifecycle::Removal::Insisted
@@ -748,6 +993,7 @@ pub fn devlaunch_core::flows::lifecycle::Refresh<'a>::rearm(&mut self)
 pub fn devlaunch_core::flows::lifecycle::Refresh<'a>::spawned(&self) -> bool
 pub struct devlaunch_core::flows::lifecycle::RemovalRefused
 pub devlaunch_core::flows::lifecycle::RemovalRefused::because: devlaunch_core::flows::lifecycle::RemovalGrounds
+pub devlaunch_core::flows::lifecycle::RemovalRefused::remote: devlaunch_core::flows::lifecycle::RemoteCheck
 pub devlaunch_core::flows::lifecycle::RemovalRefused::workspace_id: alloc::string::String
 impl core::clone::Clone for devlaunch_core::flows::lifecycle::RemovalRefused
 pub fn devlaunch_core::flows::lifecycle::RemovalRefused::clone(&self) -> devlaunch_core::flows::lifecycle::RemovalRefused

@@ -6,6 +6,7 @@ pub fn devlaunch_runner::interrupt::Registration::fmt(&self, &mut core::fmt::For
 impl core::ops::drop::Drop for devlaunch_runner::interrupt::Registration
 pub fn devlaunch_runner::interrupt::Registration::drop(&mut self)
 pub unsafe fn devlaunch_runner::interrupt::cleanup_and_exit(i32) -> never
+pub fn devlaunch_runner::interrupt::ends_with_this_process(&mut std::process::Command, i32)
 pub fn devlaunch_runner::interrupt::register_dir(&std::path::Path) -> core::option::Option<devlaunch_runner::interrupt::Registration>
 pub fn devlaunch_runner::interrupt::register_file(&std::path::Path) -> core::option::Option<devlaunch_runner::interrupt::Registration>
 pub fn devlaunch_runner::interrupt::register_pid(i32) -> core::option::Option<devlaunch_runner::interrupt::Registration>
@@ -51,6 +52,18 @@ impl core::fmt::Debug for devlaunch_runner::Exit
 pub fn devlaunch_runner::Exit::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 impl core::marker::Copy for devlaunch_runner::Exit
 impl core::marker::StructuralPartialEq for devlaunch_runner::Exit
+pub enum devlaunch_runner::Heard<'a>
+pub devlaunch_runner::Heard::Line(&'a str)
+pub devlaunch_runner::Heard::Quiet(core::time::Duration)
+impl<'a> core::clone::Clone for devlaunch_runner::Heard<'a>
+pub fn devlaunch_runner::Heard<'a>::clone(&self) -> devlaunch_runner::Heard<'a>
+impl<'a> core::cmp::Eq for devlaunch_runner::Heard<'a>
+impl<'a> core::cmp::PartialEq for devlaunch_runner::Heard<'a>
+pub fn devlaunch_runner::Heard<'a>::eq(&self, &devlaunch_runner::Heard<'a>) -> bool
+impl<'a> core::fmt::Debug for devlaunch_runner::Heard<'a>
+pub fn devlaunch_runner::Heard<'a>::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl<'a> core::marker::Copy for devlaunch_runner::Heard<'a>
+impl<'a> core::marker::StructuralPartialEq for devlaunch_runner::Heard<'a>
 pub enum devlaunch_runner::Outcome<T>
 pub devlaunch_runner::Outcome::NotStarted(devlaunch_runner::OsFailure)
 pub devlaunch_runner::Outcome::ProgramNotFound
@@ -137,11 +150,6 @@ pub fn devlaunch_runner::Invocation::default() -> devlaunch_runner::Invocation
 impl core::fmt::Debug for devlaunch_runner::Invocation
 pub fn devlaunch_runner::Invocation::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 impl core::marker::StructuralPartialEq for devlaunch_runner::Invocation
-pub struct devlaunch_runner::Lines<F>(pub F)
-impl<F: core::ops::function::FnMut(&str)> devlaunch_runner::SessionOutput for devlaunch_runner::Lines<F>
-pub fn devlaunch_runner::Lines<F>::line(&mut self, &str)
-pub fn devlaunch_runner::Lines<F>::quiet(&mut self, core::time::Duration)
-pub fn devlaunch_runner::Lines<F>::quiet_interval(&self) -> core::option::Option<core::time::Duration>
 pub struct devlaunch_runner::OsFailure
 pub devlaunch_runner::OsFailure::errno: core::option::Option<i32>
 pub devlaunch_runner::OsFailure::kind: core::io::error::ErrorKind
@@ -171,11 +179,14 @@ pub fn devlaunch_runner::ProcessRunner::capture(&self, &devlaunch_runner::SpawnS
 pub fn devlaunch_runner::ProcessRunner::detach(&self, &devlaunch_runner::Invocation) -> devlaunch_runner::DetachOutcome
 pub fn devlaunch_runner::ProcessRunner::passthrough(&self, &devlaunch_runner::SpawnSpec) -> devlaunch_runner::Outcome
 pub fn devlaunch_runner::ProcessRunner::session(&self, &devlaunch_runner::SpawnSpec, &mut dyn core::ops::function::FnMut(&str)) -> devlaunch_runner::Outcome
-pub fn devlaunch_runner::ProcessRunner::watched_session(&self, &devlaunch_runner::SpawnSpec, &mut dyn devlaunch_runner::SessionOutput) -> devlaunch_runner::Outcome
+pub fn devlaunch_runner::ProcessRunner::watched(&self, &devlaunch_runner::SpawnSpec, &mut dyn core::ops::function::FnMut(&str)) -> devlaunch_runner::Outcome
+pub fn devlaunch_runner::ProcessRunner::watched_for_silence(&self, &devlaunch_runner::SpawnSpec, core::time::Duration, &mut dyn core::ops::function::FnMut(devlaunch_runner::Heard<'_>)) -> devlaunch_runner::Outcome
 pub struct devlaunch_runner::SpawnSpec
 pub devlaunch_runner::SpawnSpec::invocation: devlaunch_runner::Invocation
 pub devlaunch_runner::SpawnSpec::own_group: bool
+pub devlaunch_runner::SpawnSpec::quiet_lines: alloc::vec::Vec<alloc::string::String>
 pub devlaunch_runner::SpawnSpec::stdin: devlaunch_runner::StdinPlan
+pub devlaunch_runner::SpawnSpec::stdout_is_log: bool
 pub devlaunch_runner::SpawnSpec::timeout: core::option::Option<core::time::Duration>
 impl devlaunch_runner::SpawnSpec
 pub fn devlaunch_runner::SpawnSpec::args(&self) -> &[alloc::string::String]
@@ -184,6 +195,7 @@ pub fn devlaunch_runner::SpawnSpec::new(devlaunch_runner::Invocation) -> Self
 pub fn devlaunch_runner::SpawnSpec::program(&self) -> &str
 pub fn devlaunch_runner::SpawnSpec::with_stdin_file(self, impl core::convert::Into<std::path::PathBuf>) -> Self
 pub fn devlaunch_runner::SpawnSpec::with_stdin_null(self) -> Self
+pub fn devlaunch_runner::SpawnSpec::with_stdout_as_log(self) -> Self
 pub fn devlaunch_runner::SpawnSpec::with_timeout(self, core::time::Duration) -> Self
 impl core::clone::Clone for devlaunch_runner::SpawnSpec
 pub fn devlaunch_runner::SpawnSpec::clone(&self) -> devlaunch_runner::SpawnSpec
@@ -202,18 +214,12 @@ pub fn devlaunch_runner::Runner::capture(&self, &devlaunch_runner::SpawnSpec) ->
 pub fn devlaunch_runner::Runner::detach(&self, &devlaunch_runner::Invocation) -> devlaunch_runner::DetachOutcome
 pub fn devlaunch_runner::Runner::passthrough(&self, &devlaunch_runner::SpawnSpec) -> devlaunch_runner::Outcome
 pub fn devlaunch_runner::Runner::session(&self, &devlaunch_runner::SpawnSpec, &mut dyn core::ops::function::FnMut(&str)) -> devlaunch_runner::Outcome
-pub fn devlaunch_runner::Runner::watched_session(&self, &devlaunch_runner::SpawnSpec, &mut dyn devlaunch_runner::SessionOutput) -> devlaunch_runner::Outcome
+pub fn devlaunch_runner::Runner::watched(&self, &devlaunch_runner::SpawnSpec, &mut dyn core::ops::function::FnMut(&str)) -> devlaunch_runner::Outcome
+pub fn devlaunch_runner::Runner::watched_for_silence(&self, &devlaunch_runner::SpawnSpec, core::time::Duration, &mut dyn core::ops::function::FnMut(devlaunch_runner::Heard<'_>)) -> devlaunch_runner::Outcome
 impl devlaunch_runner::Runner for devlaunch_runner::ProcessRunner
 pub fn devlaunch_runner::ProcessRunner::capture(&self, &devlaunch_runner::SpawnSpec) -> devlaunch_runner::Outcome<devlaunch_runner::CapturedText>
 pub fn devlaunch_runner::ProcessRunner::detach(&self, &devlaunch_runner::Invocation) -> devlaunch_runner::DetachOutcome
 pub fn devlaunch_runner::ProcessRunner::passthrough(&self, &devlaunch_runner::SpawnSpec) -> devlaunch_runner::Outcome
 pub fn devlaunch_runner::ProcessRunner::session(&self, &devlaunch_runner::SpawnSpec, &mut dyn core::ops::function::FnMut(&str)) -> devlaunch_runner::Outcome
-pub fn devlaunch_runner::ProcessRunner::watched_session(&self, &devlaunch_runner::SpawnSpec, &mut dyn devlaunch_runner::SessionOutput) -> devlaunch_runner::Outcome
-pub trait devlaunch_runner::SessionOutput
-pub fn devlaunch_runner::SessionOutput::line(&mut self, &str)
-pub fn devlaunch_runner::SessionOutput::quiet(&mut self, core::time::Duration)
-pub fn devlaunch_runner::SessionOutput::quiet_interval(&self) -> core::option::Option<core::time::Duration>
-impl<F: core::ops::function::FnMut(&str)> devlaunch_runner::SessionOutput for devlaunch_runner::Lines<F>
-pub fn devlaunch_runner::Lines<F>::line(&mut self, &str)
-pub fn devlaunch_runner::Lines<F>::quiet(&mut self, core::time::Duration)
-pub fn devlaunch_runner::Lines<F>::quiet_interval(&self) -> core::option::Option<core::time::Duration>
+pub fn devlaunch_runner::ProcessRunner::watched(&self, &devlaunch_runner::SpawnSpec, &mut dyn core::ops::function::FnMut(&str)) -> devlaunch_runner::Outcome
+pub fn devlaunch_runner::ProcessRunner::watched_for_silence(&self, &devlaunch_runner::SpawnSpec, core::time::Duration, &mut dyn core::ops::function::FnMut(devlaunch_runner::Heard<'_>)) -> devlaunch_runner::Outcome

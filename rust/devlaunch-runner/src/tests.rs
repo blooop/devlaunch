@@ -525,145 +525,6 @@ fn a_session_hands_each_line_over_as_it_arrives() {
     assert_eq!(lines, ["one", "two"]);
 }
 
-/// A watcher that records both halves of what a session tells it, in order.
-///
-/// The order is the interesting part: a report of a silence that arrived after
-/// the line ending it would be a report about a step that is already over.
-#[derive(Default)]
-struct Heard {
-    events: Vec<String>,
-    interval: Option<Duration>,
-}
-
-impl SessionOutput for Heard {
-    fn line(&mut self, line: &str) {
-        self.events.push(format!("line {line}"));
-    }
-
-    fn quiet_interval(&self) -> Option<Duration> {
-        self.interval
-    }
-
-    fn quiet(&mut self, _quiet: Duration) {
-        self.events.push("quiet".to_owned());
-    }
-}
-
-#[test]
-fn a_watched_session_reports_the_silence_between_two_lines() {
-    // devlaunch#576's shape in miniature: two lines with a gap between them, and
-    // a caller that could not tell a live gap from a hung one because a line sink
-    // that is not being called says nothing at all.
-    let mut heard = Heard {
-        interval: Some(Duration::from_millis(60)),
-        ..Heard::default()
-    };
-
-    let outcome = ProcessRunner.watched_session(
-        &sh("echo one >&2; sleep 0.4; echo two >&2").into(),
-        &mut heard,
-    );
-
-    assert_eq!(exit_of(outcome), Exit::Code(0));
-    assert_eq!(heard.events.first().map(String::as_str), Some("line one"));
-    assert_eq!(heard.events.last().map(String::as_str), Some("line two"));
-    // Bounded rather than counted exactly: the number of ticks in 0.4s is the
-    // scheduler's business. That there were some, and that they landed between
-    // the two lines rather than after both, is this test's.
-    let quiets = heard.events.iter().filter(|it| *it == "quiet").count();
-    assert!(quiets >= 1, "no silence was reported: {:?}", heard.events);
-    assert_eq!(
-        heard.events.iter().position(|it| it == "line two"),
-        Some(heard.events.len() - 1),
-        "a silence was reported after the line that ended it: {:?}",
-        heard.events
-    );
-}
-
-#[test]
-fn a_silence_is_measured_from_the_last_line_and_not_from_the_call() {
-    // What makes a tick worth printing: the number restarts at every line, so it
-    // is the age of *this step* and not the age of the launch. A gap of 0.3s
-    // after 0.6s of chatter must report about 0.3s.
-    let mut reported = Vec::new();
-    let mut watcher = Reporting {
-        interval: Duration::from_millis(100),
-        quiets: &mut reported,
-    };
-
-    let outcome = ProcessRunner.watched_session(
-        &sh("for i in 1 2 3 4 5 6; do echo tick >&2; sleep 0.1; done; sleep 0.3").into(),
-        &mut watcher,
-    );
-
-    assert_eq!(exit_of(outcome), Exit::Code(0));
-    let longest = reported.iter().copied().max().unwrap_or_default();
-    assert!(
-        longest < Duration::from_secs(1),
-        "a silence was measured from the start of the call, not the last line: {reported:?}"
-    );
-}
-
-/// A watcher that keeps the durations it was told, for the measurement above.
-struct Reporting<'a> {
-    interval: Duration,
-    quiets: &'a mut Vec<Duration>,
-}
-
-impl SessionOutput for Reporting<'_> {
-    fn line(&mut self, _line: &str) {}
-
-    fn quiet_interval(&self) -> Option<Duration> {
-        Some(self.interval)
-    }
-
-    fn quiet(&mut self, quiet: Duration) {
-        self.quiets.push(quiet);
-    }
-}
-
-#[test]
-fn a_watcher_that_asks_for_no_interval_is_never_told_about_a_silence() {
-    // The default, and what every caller that only wants the lines keeps: the
-    // read blocks with no deadline of its own, so a session that runs for an hour
-    // wakes for its output and nothing else.
-    let mut heard = Heard::default();
-
-    let outcome = ProcessRunner.watched_session(
-        &sh("echo one >&2; sleep 0.3; echo two >&2").into(),
-        &mut heard,
-    );
-
-    assert_eq!(exit_of(outcome), Exit::Code(0));
-    assert_eq!(heard.events, ["line one", "line two"]);
-}
-
-#[test]
-fn a_timeout_still_kills_a_child_that_is_being_watched_for_silence() {
-    // The two clocks against each other. The tick fires several times over
-    // before the deadline does, and each one must leave the child running -- and
-    // then the deadline must still kill it, rather than being reset by them.
-    let mut heard = Heard {
-        interval: Some(Duration::from_millis(40)),
-        ..Heard::default()
-    };
-    let mut spec: SpawnSpec = sh("sleep 30").into();
-    spec.timeout = Some(Duration::from_millis(300));
-    let started = Instant::now();
-
-    let outcome = ProcessRunner.watched_session(&spec, &mut heard);
-
-    assert_eq!(outcome, Outcome::TimedOut);
-    assert!(
-        started.elapsed() < Duration::from_secs(5),
-        "the ticks pushed the deadline back"
-    );
-    assert!(
-        heard.events.iter().any(|it| it == "quiet"),
-        "the ticks fired while the deadline was pending"
-    );
-}
-
 #[test]
 fn a_session_leaves_stdin_and_stdout_alone() {
     // devpod puts the real terminal into raw mode through them and asks for a
@@ -847,6 +708,109 @@ fn passthrough_keeps_the_child_in_our_group_by_default() {
     );
 }
 
+/// `session` honours the same flag. It used to spawn every child in this
+/// process's group whatever the spec said, which was fine while its only caller
+/// was an interactive `ssh -t` that must stay there. `devpod up` goes through it
+/// now, to be watched for devpod's lock line (devlaunch#600), and an `up` that
+/// silently lost its own group would be the very orphan the interrupt drain kills
+/// by `killpg` (devlaunch#304).
+#[test]
+fn session_gives_the_child_its_own_group_when_asked() {
+    let dir = tmp();
+    let out = dir.path().join("group");
+    let spec = SpawnSpec::from(sh(&pgrp_probe(&out))).leading_its_own_group();
+    let outcome = ProcessRunner.session(&spec, &mut |_| {});
+    assert!(matches!(outcome, Outcome::Ran { exit, .. } if exit.is_success()));
+
+    let recorded = fs::read_to_string(&out).expect("the child wrote its group");
+    let (pgrp, pid) = recorded.split_once(':').expect("pgrp:pid");
+    assert_eq!(pgrp.trim(), pid.trim(), "the child leads its own group");
+
+    // SAFETY: `getpgrp` reads this process's own process group; it cannot fail.
+    let ours = unsafe { libc::getpgrp() };
+    assert_ne!(
+        pgrp.trim().parse::<i32>().expect("a numeric pgrp"),
+        ours,
+        "the child's group is not this process's"
+    );
+}
+
+/// And a default-spec `session` stays where it always was: the interactive
+/// `ssh -t` reads the PTY from this process's foreground group.
+#[test]
+fn session_keeps_the_child_in_our_group_by_default() {
+    let dir = tmp();
+    let out = dir.path().join("group");
+    let outcome = ProcessRunner.session(&SpawnSpec::from(sh(&pgrp_probe(&out))), &mut |_| {});
+    assert!(matches!(outcome, Outcome::Ran { exit, .. } if exit.is_success()));
+
+    let recorded = fs::read_to_string(&out).expect("the child wrote its group");
+    let (pgrp, _pid) = recorded.split_once(':').expect("pgrp:pid");
+
+    // SAFETY: `getpgrp` reads this process's own process group; it cannot fail.
+    let ours = unsafe { libc::getpgrp() };
+    assert_eq!(
+        pgrp.trim().parse::<i32>().expect("a numeric pgrp"),
+        ours,
+        "the child stays in this process's group"
+    );
+}
+
+/// `watched` reads both of the child's streams and hands every line over, which is
+/// the whole reason it exists beside `session`: devpod logs `info` to stdout, and
+/// the line a launch acts on is an `info` (devlaunch#600).
+#[test]
+fn watched_hands_over_lines_from_both_streams() {
+    let mut seen = Vec::new();
+    let outcome = ProcessRunner.watched(
+        &SpawnSpec::from(sh("echo out-1; echo err-1 >&2; echo out-2")),
+        &mut |line| seen.push(line.to_owned()),
+    );
+    assert!(matches!(outcome, Outcome::Ran { exit, .. } if exit.is_success()));
+
+    seen.sort();
+    assert_eq!(seen, ["err-1", "out-1", "out-2"]);
+}
+
+/// And it keeps each stream's own order: two pipes, one reader thread each, and
+/// the lines of one pipe cannot overtake each other.
+#[test]
+fn watched_keeps_the_order_within_a_stream() {
+    let mut seen = Vec::new();
+    let outcome = ProcessRunner.watched(
+        &SpawnSpec::from(sh("for i in 1 2 3 4 5; do echo out-$i; done")),
+        &mut |line| seen.push(line.to_owned()),
+    );
+    assert!(matches!(outcome, Outcome::Ran { exit, .. } if exit.is_success()));
+
+    assert_eq!(seen, ["out-1", "out-2", "out-3", "out-4", "out-5"]);
+}
+
+/// `watched` honours the group flag as `session` and `passthrough` do: it is the
+/// route `devpod up` takes now, and the interrupt drain `killpg`s that build.
+#[test]
+fn watched_gives_the_child_its_own_group_when_asked() {
+    let dir = tmp();
+    let out = dir.path().join("group");
+    let spec = SpawnSpec::from(sh(&pgrp_probe(&out))).leading_its_own_group();
+    let outcome = ProcessRunner.watched(&spec, &mut |_| {});
+    assert!(matches!(outcome, Outcome::Ran { exit, .. } if exit.is_success()));
+
+    let recorded = fs::read_to_string(&out).expect("the child wrote its group");
+    let (pgrp, pid) = recorded.split_once(':').expect("pgrp:pid");
+    assert_eq!(pgrp.trim(), pid.trim(), "the child leads its own group");
+}
+
+/// A `watched` child that outlives its timeout is killed, as a `session`'s is.
+#[test]
+fn a_watched_timeout_kills_the_child() {
+    let spec = SpawnSpec::from(sh("sleep 30")).with_timeout(Duration::from_millis(200));
+    let started = Instant::now();
+    let outcome = ProcessRunner.watched(&spec, &mut |_| {});
+    assert!(matches!(outcome, Outcome::TimedOut), "{outcome:?}");
+    assert!(started.elapsed() < Duration::from_secs(10));
+}
+
 /// A reader that yields its pieces in order, raising `EINTR` between them.
 ///
 /// Not a mock of a pipe — a pipe is what every other test here uses — but the
@@ -897,5 +861,93 @@ fn a_drain_treats_an_interrupted_read_as_a_retry_not_an_ending() {
     assert_eq!(
         drained, "abcdef",
         "an interrupted read ended the drain and truncated the output"
+    );
+}
+
+/// What a [`Runner::watched_for_silence`] run reported, in order. The order is the
+/// point: a silence reported after the line that ended it is about a step that is
+/// already over.
+fn heard_in_order(spec: &SpawnSpec, every: Duration) -> (Outcome, Vec<String>) {
+    let mut events = Vec::new();
+    let outcome = ProcessRunner.watched_for_silence(spec, every, &mut |heard| {
+        events.push(match heard {
+            Heard::Line(line) => format!("line {line}"),
+            Heard::Quiet(_) => "quiet".to_owned(),
+        });
+    });
+    (outcome, events)
+}
+
+#[test]
+fn a_silence_between_two_lines_is_reported_between_them() {
+    // devlaunch#576 in miniature: two lines with a gap, and a caller that could
+    // not tell a live gap from a hung one, because a line callback that is not
+    // being called says nothing.
+    let (outcome, events) = heard_in_order(
+        &sh("echo one >&2; sleep 0.4; echo two >&2").into(),
+        Duration::from_millis(60),
+    );
+    assert_eq!(exit_of(outcome), Exit::Code(0));
+    assert_eq!(events.first().map(String::as_str), Some("line one"));
+    assert_eq!(events.last().map(String::as_str), Some("line two"));
+    assert!(
+        events.iter().any(|it| it == "quiet"),
+        "no silence was reported: {events:?}"
+    );
+}
+
+#[test]
+fn a_line_on_stdout_restarts_the_silence_as_a_line_on_stderr_does() {
+    // devpod logs its progress at `info`, which goes to **stdout**. A timer that
+    // only stderr restarted counted the whole `up` and printed a rising number
+    // under a launch that was talking all along. 0.6s of stdout chatter then 0.3s
+    // of silence must report about 0.3s, never the 0.9s since the start.
+    let mut reported = Vec::new();
+    let spec = SpawnSpec::from(sh(
+        "for i in 1 2 3 4 5 6; do echo tick; sleep 0.1; done; sleep 0.3",
+    ))
+    .with_stdout_as_log();
+    let outcome =
+        ProcessRunner.watched_for_silence(&spec, Duration::from_millis(100), &mut |heard| {
+            if let Heard::Quiet(quiet) = heard {
+                reported.push(quiet);
+            }
+        });
+    assert_eq!(exit_of(outcome), Exit::Code(0));
+    assert!(!reported.is_empty(), "the closing silence was not reported");
+    let longest = reported.iter().copied().max().unwrap_or_default();
+    assert!(
+        longest < Duration::from_millis(700),
+        "a silence was measured from the start of the call, not the last line: {reported:?}"
+    );
+}
+
+#[test]
+fn plain_watched_never_reports_a_silence() {
+    // What every other `watched` caller keeps: the read blocks on the lines alone.
+    let mut lines = Vec::new();
+    let outcome = ProcessRunner.watched(
+        &sh("echo one >&2; sleep 0.3; echo two >&2").into(),
+        &mut |line| lines.push(line.to_owned()),
+    );
+    assert_eq!(exit_of(outcome), Exit::Code(0));
+    assert_eq!(lines, ["one", "two"]);
+}
+
+#[test]
+fn a_timeout_still_kills_a_child_that_is_watched_for_silence() {
+    // The two clocks against each other: the reports fire several times before
+    // the deadline, each leaves the child running, and the deadline still kills it.
+    let spec = SpawnSpec::from(sh("exec sleep 30")).with_timeout(Duration::from_millis(300));
+    let started = Instant::now();
+    let (outcome, events) = heard_in_order(&spec, Duration::from_millis(40));
+    assert_eq!(outcome, Outcome::TimedOut);
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "the reports pushed the deadline back"
+    );
+    assert!(
+        events.iter().any(|it| it == "quiet"),
+        "no report fired while the deadline was pending"
     );
 }

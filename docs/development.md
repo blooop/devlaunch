@@ -5,12 +5,12 @@ image, and what a branch workspace costs on disk.
 
 ## Development
 
-`dl` and `aid` are Rust. `rust/` is what ships: one cargo workspace, built and tested with cargo,
+`dl` and `dla` are Rust. `rust/` is what ships: one cargo workspace, built and tested with cargo,
 and it is where the tests of `dl`'s own behaviour live.
 
 ```bash
 cd rust
-cargo build --release                          # target/release/{dl,aid}
+cargo build --release                          # target/release/{dl,dla}
 cargo test
 cargo clippy --all-targets -- -D warnings
 cargo fmt --check
@@ -28,12 +28,12 @@ judges the shipped binaries from outside, spawning them against a real devpod or
 one in `test/fixtures/devpod_shim.py`, and imports nothing that ships:
 
 ```bash
-pixi run ci                                    # ruff, pylint, ty, and the harness under coverage
+pixi run ci                                    # ruff, ty, and the harness under coverage
 pixi run test-e2e                              # the real-devpod tier: builds real containers
 ```
 
-Both build `rust/target/release/{dl,aid}` first, because that is what the harness runs.
-`DEVLAUNCH_DL_CMD` / `DEVLAUNCH_AID_CMD` are the seams that point it somewhere else: a debug build,
+Both build `rust/target/release/{dl,dla}` first, because that is what the harness runs.
+`DEVLAUNCH_DL_CMD` / `DEVLAUNCH_DLA_CMD` are the seams that point it somewhere else: a debug build,
 an installed release, the wheel's binary.
 
 ```bash
@@ -69,7 +69,7 @@ once under the `api` section and once under the module that owns them.
 
 **What it still does not reach, and it is not one type.** A type `api` never re-exports but a
 promised signature hands back is reachable from outside and classified as binary surface. Counted
-on the checked-in files rather than guessed at, that is **37 types owning close to six hundred rows** in
+on the checked-in files rather than guessed at, that is **42 types owning close to six hundred rows** in
 `public-api.rest.txt`, and the command that lists them needs no toolchain:
 
 **A falling count is not automatically a win, and it is worth knowing which kind you are looking
@@ -93,10 +93,10 @@ file that moves is the one this page calls freely regenerated.
 section used to give on its own, which made six hundred rows read as one.
 
 So a diff in `public-api.rest.txt` is routine for a row whose subject nothing promised names, and a
-contract change for a row whose subject is one of the 39. `--print-residual` is how you tell the two
+contract change for a row whose subject is one of the 38. `--print-residual` is how you tell the two
 apart, and `test/test_public_api_snapshots_doc.py` diffs the count of types in this paragraph
 against it, so the sentence goes red rather than stale. The row total is left round on purpose: it
-moves whenever anything is added to any one of the 39 and says nothing about the scale of the
+moves whenever anything is added to any one of the 38 and says nothing about the scale of the
 limit, where the count of types moves only when the residual really grows.
 
 The `-ss` flag also omits blanket and auto-trait impls from both files,
@@ -118,13 +118,18 @@ scripts/public-api-snapshots.sh
 
 That script is also what CI runs, into a scratch tree and then diffing the files it names via
 `--print-files`, so the filter that decides which row is a promise, the `-ss` flag, the pinned
-`cargo-public-api` version and the list of snapshots all exist in exactly one place. Two
-prerequisites, and this repository's devcontainer has neither, so it is a host command: a nightly
-toolchain (cargo-public-api's rustdoc-JSON backend is nightly-only; the crates themselves still
-build on the stable pin) and the pinned tool.
+`cargo-public-api` version, the pinned nightly and the list of snapshots all exist in exactly one
+place. Two prerequisites, and this repository's devcontainer has neither, so it is a host command:
+the pinned nightly toolchain (cargo-public-api's rustdoc-JSON backend is nightly-only; the crates
+themselves still build on the stable pin) and the pinned tool.
+
+The nightly is pinned because rustdoc renders the rows. A new one moves them with no crate change:
+the 2026-09-24 nightly printed `clone(&self) -> Self` where 2026-09-17 printed the full path, and
+every snapshot went red on a pull request that touched none of those types. Bump it in the script,
+together with regenerated files.
 
 ```bash
-rustup toolchain install nightly
+rustup toolchain install "$(scripts/public-api-snapshots.sh --print-nightly)"
 cargo install cargo-public-api --locked --version "$(scripts/public-api-snapshots.sh --print-pin)"
 ```
 
@@ -176,7 +181,7 @@ after #267 retired the Python `dl` what it measured was `scripts/`: the shipped 
 nobody's for two releases.
 
 **One thing to know if you write a boundary test.** The suites in `rust/dl/tests` and
-`rust/aid/tests` spawn the real binary with `env_clear()`, so the child gets exactly the world the
+`rust/dla/tests` spawn the real binary with `env_clear()`, so the child gets exactly the world the
 test built and nothing from your shell. An instrumented binary needs `LLVM_PROFILE_FILE` to write
 its counters anywhere `cargo llvm-cov` will read them, so every one of those spawns calls
 `.keeping_coverage()` straight after `.env_clear()`, the one variable that is allowed back in.
@@ -188,8 +193,8 @@ Two cargo tests are outside the CI measurement on purpose: `cargo test -p dl --t
 and `--test lock_wait` kill real process trees, and a SIGKILLed process writes no counters. They run in
 the `rust` job like everything else, and `pixi run coverage-rust` includes them locally.
 
-Inside this repository's devcontainer, `pixi run dl` and `pixi run aid` are `cargo run` over the
-working tree; on a host, `./dev.sh` installs it as `dl-next`/`aid-next` beside the released pair. Both
+Inside this repository's devcontainer, `pixi run dl` and `pixi run dla` are `cargo run` over the
+working tree; on a host, `./dev.sh` installs it as `dl-next`/`dla-next` beside the released pair. Both
 print a `-dev` version so a working-tree build is never mistaken for a released one. See
 [AGENTS.md](../AGENTS.md).
 
@@ -227,7 +232,7 @@ The two published artifacts are built from the same cargo package, both taking t
 `rust/Cargo.toml`, the only place it is written down:
 
 ```bash
-cd packaging/wheel && maturin build --release --locked -o dist    # the PyPI wheel: two binaries
+cd packaging/wheel && maturin build --release --locked -o dist    # the PyPI wheel: dl and dla
 rattler-build build --experimental --recipe conda.recipe/recipe.yaml   # the conda package
 ```
 
@@ -396,14 +401,26 @@ Two consequences worth knowing:
   what makes the tag usable. The Dockerfile copies nothing out of the context,
   so the root was never needed, but it was hashed, which meant a different tag
   on every commit to any file and a prebuilt image that never matched one.
-  Scoped to `.devcontainer`, the tag moves when `.devcontainer/**` moves, the
-  Dockerfile and the local feature's scripts included.
-- **A commit whose `.devcontainer/` differs from the last prebuild builds
-  locally.** That is the correct answer rather than a gap: the alternative is a
-  container built from something other than what the branch asks for. The pull
-  comes back once the change is on `main`. What the tag does not promise is the
-  converse, that one `.devcontainer/` tree always yields one image; see "What
-  the prebuild tag does not promise" below.
+- **Inside `.devcontainer/`, only the files the image is built from are
+  hashed**, and `.devcontainer/.dockerignore` is what draws that line. Scoping
+  the context to this directory was not enough on its own: a Dockerfile with no
+  `COPY` leaves devpod's `includeFiles` empty and it hashes the whole directory,
+  so the feature's `README.md`, its `TROUBLESHOOTING.md`, the host-side
+  `initializeCommand` and `devcontainer.json`'s own comments all moved the tag
+  without changing the image. Measured on devpod 0.26.1 at `4db3427`: one
+  comment line appended to `claude-code/README.md` and one to
+  `claude-code/init-host.sh` moved the tag off the published
+  `devpod-5bf7be3e3e7e1b3f4fbb01a9b3ab88e7` and onto a tag nothing had ever
+  built. What still moves it: the Dockerfile, `claude-code/install.sh`,
+  `claude-code/devcontainer-feature.json`, and the build inputs
+  `devcontainer.json` declares -- `build`, `features`, `image`, `name` -- which
+  devpod hashes from the parsed config rather than from the file.
+- **A commit that changes what the image is built from builds locally until it
+  reaches `main`.** That is the correct answer rather than a gap: the
+  alternative is a container built from something other than what the branch
+  asks for. The pull comes back once the change is on `main`. What the tag does
+  not promise is the converse, that one `.devcontainer/` tree always yields one
+  image; see "What the prebuild tag does not promise" below.
 
 `.github/workflows/devcontainer-prebuild.yml` publishes it, on pushes to `main`
 that touch `.devcontainer/**` and on manual dispatch. Its path filter is exactly
@@ -526,15 +543,17 @@ would need, instead of succeeding into the wrong environment.
 #### What the prebuild tag does not promise
 
 The tag is a hash of the build *recipe*, the config and the context, and not of
-the image the recipe produces. Three of the recipe's inputs float, so the same
+the image the recipe produces. Four of the recipe's inputs float, so the same
 `.devcontainer/` tree published on two different days is two different images:
-the base `mcr.microsoft.com/devcontainers/base:ubuntu-24.04` is a moving tag,
+the base `mcr.microsoft.com/devcontainers/base:3-ubuntu26.04` is a moving tag,
+the Dockerfile's `apt-get install --only-upgrade ca-certificates` takes whatever
+the Ubuntu mirror holds that day,
 `ghcr.io/devcontainers/features/docker-in-docker:2` is a moving major, and the
 local feature's `pixi global install … claude-shim` names no version. (The
 Dockerfile's `ARG PIXI_VERSION` is the one that is pinned.) A prebuild pulled
 today and a local build of the identical tree tomorrow can therefore differ, and
 the direction they differ in is forwards: a republish picks up whatever those
-three point at now.
+four point at now.
 
 That is written down rather than fixed, and the shim is the case that shows why.
 **`claude-shim` is deliberately unversioned**, and pinning it was considered and
@@ -569,7 +588,7 @@ trampoline exists and returns non-zero if it does not, which fails
 
 If image contents ever do need pinning, the base image tag is the input that
 carries the packages; pinning the shim alone would be precision about the
-smallest of the three.
+smallest of the four.
 
 ### Disk cost of the dev container
 

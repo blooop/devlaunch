@@ -50,7 +50,10 @@ use super::*;
 use crate::clients::devpod::{
     ContainerState, ListingUnreadable, NotRun, Patience, Workspace, WorkspaceSource,
 };
-use crate::clients::devpod_home::{DevpodHome, RepointFailure, ScratchHome, devpod_home_with};
+use crate::clients::devpod_home::{
+    Damage, DamagedRecord, DevpodHome, RepointFailure, ScratchHome, agent_compose_file,
+    devpod_home_with,
+};
 use crate::clients::git::Git;
 use crate::clients::{devpod, docker};
 use crate::domain::locks;
@@ -61,6 +64,8 @@ use crate::domain::workspace_state::{self, NonEmpty};
 use crate::flows::agent_worktrees::{self, Standing, Verdict};
 use crate::flows::completion_cache;
 use crate::flows::kept_copies::KeptCopies;
+use crate::flows::kill;
+use crate::flows::launch_locks::LaunchLocks;
 use crate::flows::listing::CommandContext;
 use crate::flows::repo_manager::tests::{refusing_reads, refusing_writes, run_git};
 use crate::flows::repo_manager::{
@@ -89,7 +94,7 @@ fn devpod_home_recording(
     std::fs::write(
         &result,
         serde_json::json!({
-            "ContainerDetails": { "Id": "container-id" },
+            "ContainerDetails": { "ID": "container-id" },
             "MergedConfig": {},
             "SubstitutionContext": {
                 "LocalWorkspaceFolder": local_workspace_folder,
@@ -159,6 +164,10 @@ fn a_devpod_that_cannot_be_run_fails_the_stage_but_one_that_refuses_does_not() {
 struct Devpod {
     fake: FakeRunner,
     processes: ProcessRunner,
+    /// Every argv a real process was run for, through any of the four methods,
+    /// git above all, so a test can say a fetch did not happen as well as that
+    /// one did.
+    ran: std::sync::Mutex<Vec<Vec<String>>>,
     /// See [`timing::exclusive`]. Last field, so it is dropped last.
     _serialized: timing::Exclusive,
 }
@@ -176,6 +185,7 @@ impl Devpod {
         Self {
             fake: FakeRunner::new(),
             processes: ProcessRunner,
+            ran: std::sync::Mutex::new(Vec::new()),
             _serialized: timing::exclusive(),
         }
     }
@@ -205,8 +215,26 @@ impl Devpod {
             .script(["devpod", "list"], Response::failed(1, stderr));
     }
 
+    fn record(&self, spec: &SpawnSpec) {
+        self.ran
+            .lock()
+            .expect("the call log")
+            .push(spec.invocation.argv());
+    }
+
     fn devpod_argvs(&self) -> Vec<Vec<String>> {
         self.fake.args_to(devpod::PROGRAM)
+    }
+
+    /// Every real `git fetch` this runner was asked for, whatever flags came first.
+    fn git_fetches(&self) -> Vec<Vec<String>> {
+        self.ran
+            .lock()
+            .expect("the call log")
+            .iter()
+            .filter(|argv| argv[0] == "git" && argv.iter().any(|word| word == "fetch"))
+            .cloned()
+            .collect()
     }
 
     /// Every id `devpod delete` was called about, in order.
@@ -241,8 +269,12 @@ impl Devpod {
 /// `docker` is on the list for the reason `devpod` is: a delete spawns it now,
 /// and a unit test that reached the developer's own docker daemon would be
 /// removing real volumes named after a fixture.
+///
+/// `ps` and `kill` for the same reason: a delete blocked on devpod's lock sweeps
+/// the lock now, as a launch does, and a unit test that read the host's process
+/// table could signal a real process that happens to name a fixture's workspace.
 fn faked(program: &str) -> bool {
-    program == devpod::PROGRAM || program == docker::PROGRAM
+    [devpod::PROGRAM, docker::PROGRAM, "ps", "kill"].contains(&program)
 }
 
 impl Runner for Devpod {
@@ -250,6 +282,7 @@ impl Runner for Devpod {
         if faked(&spec.invocation.program) {
             self.fake.capture(spec)
         } else {
+            self.record(spec);
             self.processes.capture(spec)
         }
     }
@@ -258,6 +291,7 @@ impl Runner for Devpod {
         if faked(&spec.invocation.program) {
             self.fake.passthrough(spec)
         } else {
+            self.record(spec);
             self.processes.passthrough(spec)
         }
     }
@@ -266,7 +300,17 @@ impl Runner for Devpod {
         if faked(&spec.invocation.program) {
             self.fake.session(spec, on_stderr_line)
         } else {
+            self.record(spec);
             self.processes.session(spec, on_stderr_line)
+        }
+    }
+
+    fn watched(&self, spec: &SpawnSpec, on_line: &mut dyn FnMut(&str)) -> Outcome {
+        if faked(&spec.invocation.program) {
+            self.fake.watched(spec, on_line)
+        } else {
+            self.record(spec);
+            self.processes.watched(spec, on_line)
         }
     }
 
@@ -481,6 +525,11 @@ impl World {
         KeptCopies::under(&self.cache)
     }
 
+    /// The per-workspace launch locks, under that same cache.
+    fn launch_locks(&self) -> LaunchLocks {
+        LaunchLocks::under(&self.cache)
+    }
+
     fn branches_on_record(&self) -> Vec<String> {
         let mut branches: Vec<String> = self
             .storage
@@ -529,6 +578,7 @@ fn plan_insisting(world: &World, insisted: Insisted) -> PrunePlan {
         &world.storage,
         &workspaces,
         &world.copies(),
+        &world.launch_locks(),
         &placement,
         insisted,
         &mut ignoring(),
@@ -1709,6 +1759,64 @@ fn a_plain_delete_names_the_workspace_and_no_flags() {
     assert_eq!(world.devpod.devpod_argvs(), [vec!["delete", "myws"]]);
 }
 
+/// The delete drops devpod's warnings about exactly the records its command
+/// named (devlaunch#705), not about whatever the devpod home holds by the time
+/// the delete runs: dl scans once, names what it found, and quiets that. A
+/// record damaged after the scan was not named, so its warning is devpod's to
+/// show.
+#[test]
+fn a_delete_quiets_the_records_its_command_named_and_no_others() {
+    let world = a_stopping_world();
+    let mut world_cache = World::empty();
+    let clones = clones_for(&world_cache.repos_dir, &world_cache.devpod);
+    let home = devpod_home_with(&[]);
+    let late = home.record("default", "damaged-after-the-scan");
+    std::fs::create_dir_all(late.parent().expect("a record directory"))
+        .expect("a record directory");
+    std::fs::write(&late, "").expect("an empty record");
+    let named = DamagedRecord {
+        workspace_id: "named-at-the-scan".to_owned(),
+        path: home.record("default", "named-at-the-scan"),
+        damage: Damage::Empty,
+    };
+    let mut context = CommandContext::new(&world.devpod);
+    crate::flows::listing::quiet_damaged_records(&mut context, &[named]);
+    let mut refresh = Refresh::new(&world.updater, &world.cache_path);
+
+    let copies = world_cache.copies();
+    workspace_delete(
+        &mut context,
+        &mut refresh,
+        &clones,
+        &mut world_cache.storage,
+        Some(&home),
+        &copies,
+        "myws",
+        Insistence::NotInsisted,
+        Persistence::Ordinary,
+        &mut unblocked(),
+        &mut ignoring(),
+    )
+    .expect("devpod ran");
+
+    let quiet: Vec<Vec<String>> = world
+        .devpod
+        .fake
+        .calls()
+        .into_iter()
+        .filter_map(|call| match call {
+            devlaunch_test_support::Call::Watched(spec) => Some(spec.quiet_lines),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        quiet,
+        [vec![
+            "could not load workspace: workspace=named-at-the-scan,".to_owned()
+        ]]
+    );
+}
+
 #[test]
 fn a_forced_delete_passes_devpods_own_ignore_not_found() {
     // `rm -f` semantics: the contract is the state afterwards, not the work done.
@@ -1819,8 +1927,8 @@ fn deadline_on_a_delete(persistence: Persistence) -> Option<Duration> {
     .expect("devpod ran");
 
     match world.devpod.fake.calls().first() {
-        Some(devlaunch_test_support::Call::Session(spec)) => spec.timeout,
-        other => panic!("the delete was not a passthrough: {other:?}"),
+        Some(devlaunch_test_support::Call::Watched(spec)) => spec.timeout,
+        other => panic!("the delete was not a watched passthrough: {other:?}"),
     }
 }
 
@@ -1858,7 +1966,55 @@ fn a_delete_blocked_on_the_workspace_lock_says_so_while_it_is_blocked() {
         "myws",
         Insistence::NotInsisted,
         Persistence::Ordinary,
-        &mut |DeleteStalled::OnTheLock| stalls += 1,
+        &mut |stalled| {
+            if stalled == DeleteStalled::OnTheLock {
+                stalls += 1;
+            }
+        },
+        &mut ignoring(),
+    )
+    .expect("devpod ran");
+
+    assert_eq!(stalls, 1);
+}
+
+/// And it is seen where devpod actually writes it. devpod's logger sends `info` to
+/// **stdout** and only `error` and `fatal` to stderr, and the lock line is an
+/// `info`: the stderr-only watch this delete used from devlaunch#484 until
+/// devlaunch#600 never fired against a real devpod, and the test above, with its
+/// line on stderr, could not tell.
+#[test]
+fn a_delete_blocked_on_the_workspace_lock_sees_the_line_on_stdout() {
+    let world = a_stopping_world();
+    world.devpod.fake.script(
+        ["devpod", "delete"],
+        Response::exited(0).and_stdout(
+            "info Trying to lock workspace, seems like another process is running that \
+             blocks this workspace machine_client.go:311\n",
+        ),
+    );
+    let mut world_cache = World::empty();
+    let clones = clones_for(&world_cache.repos_dir, &world_cache.devpod);
+    let mut context = CommandContext::new(&world.devpod);
+    let mut refresh = Refresh::new(&world.updater, &world.cache_path);
+    let mut stalls = 0;
+
+    let copies = world_cache.copies();
+    workspace_delete(
+        &mut context,
+        &mut refresh,
+        &clones,
+        &mut world_cache.storage,
+        None,
+        &copies,
+        "myws",
+        Insistence::NotInsisted,
+        Persistence::Ordinary,
+        &mut |stalled| {
+            if stalled == DeleteStalled::OnTheLock {
+                stalls += 1;
+            }
+        },
         &mut ignoring(),
     )
     .expect("devpod ran");
@@ -1895,12 +2051,318 @@ fn a_delete_that_stays_blocked_says_it_once() {
         "myws",
         Insistence::NotInsisted,
         Persistence::Ordinary,
-        &mut |DeleteStalled::OnTheLock| stalls += 1,
+        &mut |stalled| {
+            if stalled == DeleteStalled::OnTheLock {
+                stalls += 1;
+            }
+        },
         &mut ignoring(),
     )
     .expect("devpod ran");
 
     assert_eq!(stalls, 1);
+}
+
+/// A delete parked behind an orphan **clears it**, as a launch does
+/// (devlaunch#602). Before this the delete said the right thing and told the
+/// reader to run `kill` in another terminal, then waited for as long as the
+/// orphan lived, which for an init-reparented `devpod up` is until the machine
+/// reboots. Two of them held a host for four hours that way.
+#[test]
+fn a_delete_blocked_behind_an_orphan_sweeps_it_and_reports_the_sweep() {
+    let world = a_stopping_world();
+    world.devpod.fake.script(
+        ["devpod", "delete"],
+        Response::exited(0).and_stdout(
+            "info Trying to lock workspace, seems like another process is running that \
+             blocks this workspace machine_client.go:311\n",
+        ),
+    );
+    world.devpod.fake.script(
+        ["ps"],
+        Response::stdout(
+            "    1       0 /sbin/init\n732721       1 devpod up myws --ide none\n".to_owned(),
+        ),
+    );
+    let mut world_cache = World::empty();
+    let clones = clones_for(&world_cache.repos_dir, &world_cache.devpod);
+    let mut context = CommandContext::new(&world.devpod);
+    let mut refresh = Refresh::new(&world.updater, &world.cache_path);
+    let mut said = Vec::new();
+
+    let copies = world_cache.copies();
+    workspace_delete(
+        &mut context,
+        &mut refresh,
+        &clones,
+        &mut world_cache.storage,
+        None,
+        &copies,
+        "myws",
+        Insistence::NotInsisted,
+        Persistence::Ordinary,
+        &mut |stalled| said.push(stalled),
+        &mut ignoring(),
+    )
+    .expect("devpod ran");
+
+    assert_eq!(
+        world.devpod.fake.args_to("kill").first().map(Vec::as_slice),
+        Some(["-TERM".to_owned(), "732721".to_owned()].as_slice()),
+        "the delete signalled the orphan holding its workspace",
+    );
+    assert!(
+        matches!(
+            said.as_slice(),
+            [
+                DeleteStalled::OnTheLock,
+                DeleteStalled::Swept(kill::Released::Swept(_))
+            ]
+        ),
+        "the block is said, then its sweep: {said:?}",
+    );
+}
+
+/// A runner that answers `ps` with `tables` in turn, the last one for every read
+/// after it, and hands every other spawn to `rest`. For a sweep whose second
+/// reading of the host is not its first.
+struct TablesInTurn<'a> {
+    rest: &'a dyn Runner,
+    tables: Vec<FakeRunner>,
+    read: std::sync::Mutex<usize>,
+}
+
+impl<'a> TablesInTurn<'a> {
+    fn new(rest: &'a dyn Runner, tables: &[&str]) -> Self {
+        assert!(!tables.is_empty(), "at least one table to answer with");
+        Self {
+            rest,
+            tables: tables
+                .iter()
+                .map(|table| FakeRunner::new().with_script(["ps"], Response::stdout(*table)))
+                .collect(),
+            read: std::sync::Mutex::new(0),
+        }
+    }
+
+    fn tables_read(&self) -> usize {
+        *self
+            .read
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
+impl Runner for TablesInTurn<'_> {
+    fn capture(&self, spec: &SpawnSpec) -> Outcome<CapturedText> {
+        if spec.invocation.program != "ps" {
+            return self.rest.capture(spec);
+        }
+        let mut read = self
+            .read
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let table = &self.tables[(*read).min(self.tables.len() - 1)];
+        *read += 1;
+        table.capture(spec)
+    }
+
+    fn passthrough(&self, spec: &SpawnSpec) -> Outcome {
+        self.rest.passthrough(spec)
+    }
+
+    fn session(&self, spec: &SpawnSpec, on_stderr_line: &mut dyn FnMut(&str)) -> Outcome {
+        self.rest.session(spec, on_stderr_line)
+    }
+
+    fn watched(&self, spec: &SpawnSpec, on_line: &mut dyn FnMut(&str)) -> Outcome {
+        self.rest.watched(spec, on_line)
+    }
+
+    fn detach(&self, what: &RawInvocation) -> DetachOutcome {
+        self.rest.detach(what)
+    }
+}
+
+/// What one blocked delete did, beyond deleting.
+struct DeleteBlocked {
+    said: Vec<DeleteStalled>,
+    /// Every `kill` the delete ran, in order.
+    signals: Vec<Vec<String>>,
+    /// How many times it read the host's process table.
+    tables_read: usize,
+}
+
+/// One delete of `myws` that devpod parks on its workspace lock for `lines` of
+/// its lock line, against a host whose process table reads `tables` in turn.
+fn delete_blocked_for_lines(tables: &[&str], lines: usize) -> DeleteBlocked {
+    let world = a_stopping_world();
+    world.devpod.fake.script(
+        ["devpod", "delete"],
+        Response::exited(0).and_stdout(
+            "info Trying to lock workspace, seems like another process is running that \
+             blocks this workspace machine_client.go:311\n"
+                .repeat(lines),
+        ),
+    );
+    let runner = TablesInTurn::new(&world.devpod, tables);
+    let mut world_cache = World::empty();
+    let clones = clones_for(&world_cache.repos_dir, &world_cache.devpod);
+    let mut context = CommandContext::new(&runner);
+    let mut refresh = Refresh::new(&world.updater, &world.cache_path);
+    let mut said = Vec::new();
+
+    let copies = world_cache.copies();
+    workspace_delete(
+        &mut context,
+        &mut refresh,
+        &clones,
+        &mut world_cache.storage,
+        None,
+        &copies,
+        "myws",
+        Insistence::NotInsisted,
+        Persistence::Ordinary,
+        &mut |stalled| said.push(stalled),
+        &mut ignoring(),
+    )
+    .expect("devpod ran");
+
+    DeleteBlocked {
+        said,
+        signals: world.devpod.fake.args_to("kill"),
+        tables_read: runner.tables_read(),
+    }
+}
+
+/// Somebody else's live `dl`, building `myws` through its own `devpod up`.
+const A_LIVE_BUILD_HOLDING_MYWS: &str =
+    "    1       0 /sbin/init\n 5000       1 dl myws\n 5001    5000 devpod up myws\n";
+
+/// A wait that goes on is swept again, once a minute of devpod's lines, as a
+/// launch's is. The repeat says nothing when it took nothing.
+#[test]
+fn a_delete_that_stays_blocked_sweeps_again_and_repeats_no_finding() {
+    let lines = 1 + usize::try_from(devpod::SWEEP_AGAIN_EVERY).expect("a small count");
+
+    let blocked = delete_blocked_for_lines(&[A_LIVE_BUILD_HOLDING_MYWS], lines);
+
+    assert_eq!(
+        blocked.tables_read, 2,
+        "the delete swept on the first lock line and once more a minute later",
+    );
+    assert!(blocked.signals.is_empty(), "{:?}", blocked.signals);
+    assert!(
+        matches!(
+            blocked.said.as_slice(),
+            [DeleteStalled::OnTheLock, DeleteStalled::Swept(_)]
+        ),
+        "a repeat that took nothing is not said: {:?}",
+        blocked.said,
+    );
+}
+
+/// A holder the first sweep spared, because a live `dl` was behind it, is an
+/// orphan once that `dl` dies. The later sweep that takes it is said, because
+/// this time the sweep did something.
+#[test]
+fn a_delete_whose_spared_holder_is_orphaned_later_reports_the_later_sweep() {
+    let lines = 1 + usize::try_from(devpod::SWEEP_AGAIN_EVERY).expect("a small count");
+
+    let blocked = delete_blocked_for_lines(
+        &[
+            A_LIVE_BUILD_HOLDING_MYWS,
+            "    1       0 /sbin/init\n 5001       1 devpod up myws\n",
+            "    1       0 /sbin/init\n",
+        ],
+        lines,
+    );
+
+    assert_eq!(
+        blocked.signals.first().map(Vec::as_slice),
+        Some(["-TERM".to_owned(), "5001".to_owned()].as_slice()),
+        "the second sweep signalled the holder its `dl` left behind: {:?}",
+        blocked.signals,
+    );
+    let [
+        DeleteStalled::OnTheLock,
+        DeleteStalled::Swept(kill::Released::Swept(spared)),
+        DeleteStalled::Swept(kill::Released::Swept(taken)),
+    ] = blocked.said.as_slice()
+    else {
+        panic!(
+            "the block, its first sweep, then the sweep that took something: {:?}",
+            blocked.said
+        );
+    };
+    assert!(spared.signalled.is_empty(), "{spared:?}");
+    assert!(
+        matches!(taken.freed(), kill::Freed::Entirely { .. }),
+        "{taken:?}"
+    );
+}
+
+/// Somebody else's `devpod up`, with a live `dl` behind it, is a build in flight.
+/// A delete that wants its lock waits for it, as a launch does, and says the
+/// sweep found it and signalled nothing.
+#[test]
+fn a_delete_blocked_behind_somebody_elses_live_build_signals_nothing() {
+    let blocked = delete_blocked_for_lines(&[A_LIVE_BUILD_HOLDING_MYWS], 1);
+
+    assert!(
+        blocked.signals.is_empty(),
+        "a live build must not be signalled by a delete that wants its lock: {:?}",
+        blocked.signals,
+    );
+    assert_eq!(blocked.tables_read, 1, "the sweep ran and spared the build");
+    let [
+        DeleteStalled::OnTheLock,
+        DeleteStalled::Swept(kill::Released::Swept(release)),
+    ] = blocked.said.as_slice()
+    else {
+        panic!("the block, then its sweep: {:?}", blocked.said);
+    };
+    assert!(
+        matches!(release.freed(), kill::Freed::Nothing { .. }),
+        "{release:?}"
+    );
+    assert!(
+        release.holding.any_attended(),
+        "the build is reported as the live holder it is: {release:?}",
+    );
+}
+
+/// The delete's own `devpod delete` is the process waiting for the lock, not
+/// one holding it. It names the workspace in its own argv and its parent is
+/// this live `dl`, so the sweep's own reading finds it unless the sweep leaves
+/// out this process's children, as a launch leaves out its own `devpod up`.
+#[test]
+fn a_delete_does_not_count_its_own_blocked_delete_among_the_holders() {
+    let table = format!(
+        "    1       0 /sbin/init\n{:>7} {:>7} devpod delete myws\n",
+        4711,
+        std::process::id(),
+    );
+
+    let blocked = delete_blocked_for_lines(&[&table], 1);
+
+    assert!(
+        blocked.signals.is_empty(),
+        "a delete must never signal its own devpod delete: {:?}",
+        blocked.signals,
+    );
+    let [
+        DeleteStalled::OnTheLock,
+        DeleteStalled::Swept(kill::Released::Swept(release)),
+    ] = blocked.said.as_slice()
+    else {
+        panic!("the block, then its sweep: {:?}", blocked.said);
+    };
+    assert_eq!(
+        release.holding,
+        kill::Holding::Free,
+        "the delete's own devpod delete was reported as holding the workspace it waits for",
+    );
 }
 
 /// The deadline firing is a devpod that *ran* — for a minute, and was then
@@ -1944,6 +2406,60 @@ fn a_delete_killed_at_its_deadline_still_invalidates_the_listing() {
         world.devpod.detached(),
         [vec!["dl", "--update-cache", "--force"]],
         "the completion cache was left offering a workspace that may be gone"
+    );
+}
+
+/// A delete killed at its deadline may still have dropped devpod's record, and
+/// the containers it was composing down with it. With no record left, the
+/// leftovers are swept on this arm too, not only when devpod answered.
+#[test]
+fn a_delete_killed_at_its_deadline_still_removes_the_containers_left_behind() {
+    let world = a_stopping_world();
+    world
+        .devpod
+        .fake
+        .script(["devpod", "delete"], Response::TimedOut);
+    let home = devpod_home_with(&[]);
+    let override_file = agent_compose_file(&home, "default", "myws");
+    world.devpod.fake.script(
+        ["docker", "ps"],
+        Response::stdout(format!(
+            "aaa\tmyws_dev\t/elsewhere\t{}\n",
+            override_file.display()
+        )),
+    );
+    let mut world_cache = World::empty();
+    let clones = clones_for(&world_cache.repos_dir, &world_cache.devpod);
+    let mut context = CommandContext::new(&world.devpod);
+    let mut refresh = Refresh::new(&world.updater, &world.cache_path);
+    let mut notices = Vec::new();
+
+    let copies = world_cache.copies();
+    let outcome = workspace_delete(
+        &mut context,
+        &mut refresh,
+        &clones,
+        &mut world_cache.storage,
+        Some(&home),
+        &copies,
+        "myws",
+        Insistence::Insisted,
+        Persistence::Wedged,
+        &mut unblocked(),
+        &mut notices,
+    );
+
+    assert_eq!(outcome, Err(NotRun::TimedOut));
+    assert_eq!(
+        world.devpod.docker_argvs().last().expect("a removal"),
+        &["rm", "--force", "aaa"]
+    );
+    assert!(
+        notices.contains(&LifecycleNotice::LeftoverContainersRemoved {
+            workspace_id: "myws".to_owned(),
+            names: NonEmpty::one("myws_dev".to_owned()),
+        }),
+        "{notices:?}"
     );
 }
 
@@ -2229,7 +2745,7 @@ fn a_delete_removes_both_volumes_the_workspaces_devcontainer_created() {
     let (outcome, notices) = deleting.delete();
 
     assert_eq!(
-        deleting.world.devpod.docker_argvs(),
+        deleting.world.devpod.docker_argvs()[3..],
         [[
             "volume",
             "rm",
@@ -2279,15 +2795,36 @@ fn the_volumes_are_removed_after_devpod_has_let_go_of_the_workspace() {
     assert_eq!(
         argvs,
         [
-            vec!["devpod", "delete", "r-main-aa"],
-            vec![
+            // What the containers mount, read while they are there; nothing
+            // mounts anything in this world, so only the compose volume labels
+            // are asked, for a volume of the project no container is left to
+            // mount.
+            ps_filtered("label=dev.containers.id=dc9a8b7c"),
+            ps_filtered("label=com.docker.compose.project=dc9a8b7c"),
+            [
+                "docker",
+                "volume",
+                "ls",
+                "--filter",
+                "label=com.docker.compose.project",
+                "--format",
+                "{{.Name}}\t{{.Label \"com.docker.compose.project\"}}\t{{.Label \"com.docker.compose.volume\"}}",
+            ]
+            .map(str::to_owned)
+            .to_vec(),
+            ["devpod", "delete", "r-main-aa"]
+                .map(str::to_owned)
+                .to_vec(),
+            [
                 "docker",
                 "volume",
                 "rm",
                 "--force",
                 "opened-as-pixi",
                 "dind-var-lib-docker-dc9a8b7c",
-            ],
+            ]
+            .map(str::to_owned)
+            .to_vec(),
         ]
     );
 }
@@ -2390,6 +2927,503 @@ fn a_workspace_whose_up_never_finished_names_nothing_and_runs_no_docker() {
     );
 }
 
+// =======================================================================
+// delete: every volume only the workspace's containers used
+// =======================================================================
+
+/// `docker ps` for the containers carrying one filter, argv-exact.
+fn ps_filtered(filter: &str) -> Vec<String> {
+    [
+        "docker",
+        "ps",
+        "--all",
+        "--quiet",
+        "--no-trunc",
+        "--filter",
+        filter,
+    ]
+    .map(str::to_owned)
+    .to_vec()
+}
+
+impl Deleting {
+    /// The workspace's dev container `aaa` mounts its own cache volume and the
+    /// shared `team-tracker-pixi`; `dc9a8b7c` is the uid the result records.
+    fn with_containers_mounting_a_cache(self) -> Self {
+        let fake = &self.world.devpod.fake;
+        fake.script(
+            ps_filtered("label=dev.containers.id=dc9a8b7c"),
+            Response::stdout("aaa\n"),
+        );
+        fake.script(
+            ["docker", "inspect"],
+            Response::stdout(
+                "<no value>\t<no value>\t<no value>\tr-main-aa-cache\tteam-tracker-pixi\t\n",
+            ),
+        );
+        self
+    }
+}
+
+/// devpod's own delete leaves every named volume; the workspace's own cache goes
+/// after it, by what its container mounted, and is named.
+#[test]
+fn a_delete_removes_the_volumes_only_its_containers_used_and_names_them() {
+    let mut deleting = a_world_ready_to_delete().with_containers_mounting_a_cache();
+
+    let (outcome, notices) = deleting.delete();
+
+    assert!(
+        matches!(outcome, RemoveOutcome::Deleted { .. }),
+        "{outcome:?}"
+    );
+    assert!(
+        notices.contains(&LifecycleNotice::WorkspaceVolumesRemoved {
+            workspace_id: "r-main-aa".to_owned(),
+            names: NonEmpty::of(["r-main-aa-cache".to_owned()]).expect("a name"),
+        }),
+        "{notices:?}"
+    );
+    let argvs: Vec<String> = deleting
+        .world
+        .devpod
+        .fake
+        .calls()
+        .into_iter()
+        .filter(|call| !matches!(call, devlaunch_test_support::Call::Detach(_)))
+        .map(|call| call.argv().join(" "))
+        .collect();
+    let at = |prefix: &str| {
+        argvs
+            .iter()
+            .position(|argv| argv.starts_with(prefix))
+            .unwrap_or_else(|| panic!("no {prefix} in {argvs:?}"))
+    };
+    // Read while the container is there, removed once devpod has let go.
+    assert!(at("docker inspect") < at("devpod delete"), "{argvs:?}");
+    assert!(
+        at("docker ps --all --quiet --no-trunc --filter volume=r-main-aa-cache")
+            > at("devpod delete"),
+        "{argvs:?}"
+    );
+    assert!(at("docker volume rm r-main-aa-cache") > at("devpod delete"));
+    // The shared volume is never asked about, let alone removed.
+    assert!(
+        !argvs
+            .iter()
+            .any(|argv| argv.contains("team-tracker-pixi") && !argv.starts_with("docker inspect")),
+        "{argvs:?}"
+    );
+}
+
+#[test]
+fn a_volume_something_else_still_uses_is_kept() {
+    let mut deleting = a_world_ready_to_delete().with_containers_mounting_a_cache();
+    deleting.world.devpod.fake.script(
+        ps_filtered("volume=r-main-aa-cache"),
+        Response::stdout("other\n"),
+    );
+
+    let (_, notices) = deleting.delete();
+
+    // The sweep ran and asked docker who uses the volume, after devpod let go:
+    // without this the negatives below hold for a sweep that never ran.
+    let argvs: Vec<String> = deleting
+        .world
+        .devpod
+        .fake
+        .argvs()
+        .into_iter()
+        .map(|argv| argv.join(" "))
+        .collect();
+    let at = |prefix: &str| {
+        argvs
+            .iter()
+            .position(|argv| argv.starts_with(prefix))
+            .unwrap_or_else(|| panic!("no {prefix} in {argvs:?}"))
+    };
+    assert!(
+        at("docker ps --all --quiet --no-trunc --filter volume=r-main-aa-cache")
+            > at("devpod delete"),
+        "{argvs:?}"
+    );
+    assert!(
+        !deleting
+            .world
+            .devpod
+            .docker_argvs()
+            .iter()
+            .any(|argv| argv == &["volume", "rm", "r-main-aa-cache"]),
+    );
+    assert!(
+        !notices
+            .iter()
+            .any(|n| matches!(n, LifecycleNotice::WorkspaceVolumesRemoved { .. })),
+        "{notices:?}"
+    );
+}
+
+/// A volume of the workspace's own that something else still uses stays, and the
+/// delete says so. It used to stay in silence, which read as "nothing to remove".
+#[test]
+fn a_volume_something_else_still_uses_is_named() {
+    let mut deleting = a_world_ready_to_delete().with_containers_mounting_a_cache();
+    deleting.world.devpod.fake.script(
+        ps_filtered("volume=r-main-aa-cache"),
+        Response::stdout("other\n"),
+    );
+
+    let (_, notices) = deleting.delete();
+
+    assert!(
+        notices.contains(&LifecycleNotice::WorkspaceVolumeInUse {
+            workspace_id: "r-main-aa".to_owned(),
+            name: "r-main-aa-cache".to_owned(),
+        }),
+        "{notices:?}"
+    );
+}
+
+/// `volume ls` rows for project `project`: its own `bazel-output`, a volume
+/// compose named on purpose, and another project's `bazel-output`.
+fn bazel_output_rows(project: &str) -> String {
+    format!(
+        "{project}_bazel-output\t{project}\tbazel-output\n\
+         named-cache\t{project}\tcache\n\
+         someone-else_bazel-output\tsomeone-else\tbazel-output\n"
+    )
+}
+
+/// The leak from the field: the workspace's containers are gone (dl shows it
+/// `NotFound`), so nothing mounts its compose volume. The volume still carries
+/// compose's label for the workspace's project, and goes with the delete.
+#[test]
+fn a_delete_removes_the_compose_volume_of_a_workspace_with_no_container_left() {
+    let mut deleting = a_world_ready_to_delete();
+    deleting.world.devpod.fake.script(
+        ["docker", "volume", "ls"],
+        Response::stdout(bazel_output_rows("dc9a8b7c")),
+    );
+
+    let (_, notices) = deleting.delete();
+
+    assert!(
+        notices.contains(&LifecycleNotice::WorkspaceVolumesRemoved {
+            workspace_id: "r-main-aa".to_owned(),
+            names: NonEmpty::one("dc9a8b7c_bazel-output".to_owned()),
+        }),
+        "{notices:?}"
+    );
+    let docker = deleting.world.devpod.docker_argvs();
+    assert!(
+        docker.contains(&vec![
+            "volume".to_owned(),
+            "rm".to_owned(),
+            "dc9a8b7c_bazel-output".to_owned()
+        ]),
+        "{docker:?}"
+    );
+    assert!(
+        !docker.iter().any(|argv| argv
+            .iter()
+            .any(|a| a == "named-cache" || a.starts_with("someone-else"))),
+        "{docker:?}"
+    );
+}
+
+/// devpod made the record again under a new uid. The uid an earlier `up` kept
+/// still names the old project's volume, and the delete removes it too.
+#[test]
+fn a_delete_removes_the_compose_volume_of_a_uid_the_workspace_had_before() {
+    let mut deleting = a_world_ready_to_delete();
+    let before = devpod_home_recording("r-main-aa", "/host/clones/opened-as", "dc0ld000");
+    deleting.world.copies().keep("r-main-aa", Some(&before));
+    deleting.world.devpod.fake.script(
+        ["docker", "volume", "ls"],
+        Response::stdout(bazel_output_rows("dc0ld000")),
+    );
+
+    let (_, notices) = deleting.delete();
+
+    assert!(
+        notices.contains(&LifecycleNotice::WorkspaceVolumesRemoved {
+            workspace_id: "r-main-aa".to_owned(),
+            names: NonEmpty::one("dc0ld000_bazel-output".to_owned()),
+        }),
+        "{notices:?}"
+    );
+}
+
+/// The delete removed a leftover container of another compose project (a uid
+/// devlaunch kept no copy of). That project's compose volume goes with it.
+#[test]
+fn a_delete_removes_the_compose_volumes_of_the_leftovers_it_swept() {
+    let (outcome, notices) = delete_over_a_leftover(None);
+
+    assert!(
+        matches!(outcome, Ok(RemoveOutcome::Deleted { .. })),
+        "{outcome:?}"
+    );
+    assert_leftover_and_its_volume_removed(&notices);
+}
+
+/// `devpod delete` failed after the leftover sweep removed the containers. The
+/// containers are gone by dl's hand all the same, so their volumes go too.
+#[test]
+fn a_delete_devpod_refused_still_removes_the_volumes_of_the_leftovers_it_swept() {
+    let (outcome, notices) = delete_over_a_leftover(Some(Response::exited(1)));
+
+    assert!(
+        matches!(outcome, Ok(RemoveOutcome::DevpodRefused { .. })),
+        "{outcome:?}"
+    );
+    assert_leftover_and_its_volume_removed(&notices);
+}
+
+fn assert_leftover_and_its_volume_removed(notices: &[LifecycleNotice]) {
+    assert!(
+        notices.contains(&LifecycleNotice::LeftoverContainersRemoved {
+            workspace_id: "myws".to_owned(),
+            names: NonEmpty::one("myws_dev".to_owned()),
+        }),
+        "{notices:?}"
+    );
+    assert!(
+        notices.contains(&LifecycleNotice::WorkspaceVolumesRemoved {
+            workspace_id: "myws".to_owned(),
+            names: NonEmpty::one("dc0ld000_bazel-output".to_owned()),
+        }),
+        "{notices:?}"
+    );
+}
+
+/// Delete `myws`, which devpod holds no record of, over a leftover container of
+/// project `dc0ld000` whose compose volume nothing else uses. `devpod_delete`
+/// is how `devpod delete` answers, when not the fake's default.
+fn delete_over_a_leftover(
+    devpod_delete: Option<Response>,
+) -> (Result<RemoveOutcome, NotRun>, Vec<LifecycleNotice>) {
+    let world = a_stopping_world();
+    let home = devpod_home_with(&[]);
+    let override_file = agent_compose_file(&home, "default", "myws");
+    if let Some(response) = devpod_delete {
+        world.devpod.fake.script(["devpod", "delete"], response);
+    }
+    world.devpod.fake.script(
+        ps_filtered("volume=dc0ld000_bazel-output"),
+        Response::stdout(""),
+    );
+    world.devpod.fake.script(
+        ["docker", "ps"],
+        Response::stdout(format!(
+            "aaa\tmyws_dev\t/elsewhere\t{}\tdc0ld000\n",
+            override_file.display()
+        )),
+    );
+    world.devpod.fake.script(
+        ["docker", "volume", "ls"],
+        Response::stdout(bazel_output_rows("dc0ld000")),
+    );
+    let mut world_cache = World::empty();
+    let clones = clones_for(&world_cache.repos_dir, &world_cache.devpod);
+    let mut context = CommandContext::new(&world.devpod);
+    let mut refresh = Refresh::new(&world.updater, &world.cache_path);
+    let mut notices = Vec::new();
+
+    let copies = world_cache.copies();
+    let outcome = workspace_delete(
+        &mut context,
+        &mut refresh,
+        &clones,
+        &mut world_cache.storage,
+        Some(&home),
+        &copies,
+        "myws",
+        Insistence::Insisted,
+        Persistence::Ordinary,
+        &mut unblocked(),
+        &mut notices,
+    );
+    (outcome, notices)
+}
+
+/// docker will not list the workspace's containers, so what they mount is
+/// unknown: the delete goes on, says so, and removes none of their volumes.
+#[test]
+fn a_docker_that_cannot_read_the_mounts_is_said_and_the_workspace_is_still_deleted() {
+    let deleting = a_world_ready_to_delete();
+    deleting
+        .world
+        .devpod
+        .fake
+        .script(["docker", "ps"], Response::failed(1, "daemon down"));
+    let mut deleting = deleting.with_containers_mounting_a_cache();
+
+    let (outcome, notices) = deleting.delete();
+
+    assert!(
+        matches!(outcome, RemoveOutcome::Deleted { .. }),
+        "{outcome:?}"
+    );
+    assert!(
+        notices.iter().any(|n| matches!(
+            n,
+            LifecycleNotice::WorkspaceVolumesNotRead { workspace_id, reason }
+                if workspace_id == "r-main-aa" && reason.contains("docker ps failed")
+        )),
+        "{notices:?}"
+    );
+    let removals: Vec<_> = deleting
+        .world
+        .devpod
+        .docker_argvs()
+        .into_iter()
+        .filter(|argv| {
+            argv.starts_with(&["volume".to_owned(), "rm".to_owned()])
+                && argv.iter().any(|arg| arg.starts_with("r-main-aa-"))
+        })
+        .collect();
+    assert_eq!(removals, Vec::<Vec<String>>::new());
+}
+
+#[test]
+fn a_volume_docker_will_not_remove_is_said_and_the_workspace_is_still_deleted() {
+    let mut deleting = a_world_ready_to_delete().with_containers_mounting_a_cache();
+    deleting.world.devpod.fake.script(
+        ["docker", "volume", "rm", "r-main-aa-cache"],
+        Response::failed(1, "Error response from daemon: busy\n"),
+    );
+
+    let (outcome, notices) = deleting.delete();
+
+    assert!(
+        matches!(
+            outcome,
+            RemoveOutcome::Deleted {
+                clone: Ok(Removed::Clone),
+                ..
+            }
+        ),
+        "{outcome:?}"
+    );
+    assert!(
+        notices.iter().any(|n| matches!(
+            n,
+            LifecycleNotice::WorkspaceVolumeNotRemoved { workspace_id, name, reason }
+                if workspace_id == "r-main-aa" && name == "r-main-aa-cache" && reason.contains("busy")
+        )),
+        "{notices:?}"
+    );
+}
+
+/// A volume both sweeps name — the mount read and devpod's template — is tried
+/// once and reported once: a refusal is one line, not a second forced attempt
+/// and a second line about the same volume.
+#[test]
+fn a_volume_docker_refused_is_tried_once_and_said_once() {
+    let mut deleting = a_world_ready_to_delete();
+    let fake = &deleting.world.devpod.fake;
+    fake.script(
+        ps_filtered("label=dev.containers.id=dc9a8b7c"),
+        Response::stdout("aaa\n"),
+    );
+    fake.script(
+        ["docker", "inspect"],
+        Response::stdout("<no value>\t<no value>\t<no value>\tdind-var-lib-docker-dc9a8b7c\t\n"),
+    );
+    fake.script(
+        ["docker", "volume", "rm", "dind-var-lib-docker-dc9a8b7c"],
+        Response::failed(1, "Error response from daemon: busy\n"),
+    );
+    fake.script(
+        [
+            "docker",
+            "volume",
+            "rm",
+            "--force",
+            "opened-as-pixi",
+            "dind-var-lib-docker-dc9a8b7c",
+        ],
+        Response::failed(1, "Error response from daemon: busy\n"),
+    );
+
+    let (_, notices) = deleting.delete();
+
+    let removals: Vec<Vec<String>> = deleting
+        .world
+        .devpod
+        .docker_argvs()
+        .into_iter()
+        .filter(|argv| argv.starts_with(&["volume".to_owned(), "rm".to_owned()]))
+        .collect();
+    assert_eq!(
+        removals,
+        [
+            vec!["volume", "rm", "dind-var-lib-docker-dc9a8b7c"],
+            vec!["volume", "rm", "--force", "opened-as-pixi"],
+        ]
+    );
+    let said: Vec<&LifecycleNotice> = notices
+        .iter()
+        .filter(|n| {
+            matches!(
+                n,
+                LifecycleNotice::WorkspaceVolumeNotRemoved { .. }
+                    | LifecycleNotice::VolumesNotRemoved { .. }
+            )
+        })
+        .collect();
+    assert!(
+        matches!(
+            said.as_slice(),
+            [LifecycleNotice::WorkspaceVolumeNotRemoved { name, .. }]
+                if name == "dind-var-lib-docker-dc9a8b7c"
+        ),
+        "{notices:?}"
+    );
+}
+
+#[test]
+fn a_delete_devpod_refused_removes_no_volume() {
+    let mut deleting = a_world_ready_to_delete().with_containers_mounting_a_cache();
+    deleting
+        .world
+        .devpod
+        .fake
+        .script(["devpod", "delete"], Response::exited(1));
+
+    let (outcome, _) = deleting.delete();
+
+    assert!(
+        matches!(outcome, RemoveOutcome::DevpodRefused { .. }),
+        "{outcome:?}"
+    );
+    assert!(
+        !deleting
+            .world
+            .devpod
+            .docker_argvs()
+            .iter()
+            .any(|argv| argv.starts_with(&["volume".to_owned(), "rm".to_owned()])),
+        "{:?}",
+        deleting.world.devpod.docker_argvs()
+    );
+}
+
+/// An `rm` the guard refuses has deleted nothing, volumes included: docker is
+/// not even asked what the containers mount.
+#[test]
+fn a_refused_rm_reads_and_removes_no_volume() {
+    let (mut world, clone) = a_world_ready_to_remove();
+    std::fs::write(clone.join("notes.md"), "an hour of work\n").expect("a file");
+    let home = devpod_home_recording("r-main-aa", "/host/clones/opened-as", "dc9a8b7c");
+
+    let (outcome, _) = remove_with(&mut world, Removal::Guarded, Some(&home));
+
+    assert!(matches!(outcome, RemoveOutcome::Refused(_)), "{outcome:?}");
+    assert_eq!(world.devpod.docker_argvs(), Vec::<Vec<String>>::new());
+}
+
 /// One id under two contexts: devpod's ids are unique per context, so a record
 /// found twice cannot say which workspace's volumes these are — and guessing
 /// would remove the other one's. The ambiguity is the answer, as it is for
@@ -2448,7 +3482,12 @@ fn stands_holding(losses: workspace_state::Losses) -> Standing {
 #[test]
 fn a_collectable_verdict_is_the_only_answer_that_is_permission() {
     assert_eq!(
-        guard_removal("ws", Verdict::test_collectable(), Insistence::NotInsisted),
+        guard_removal(
+            "ws",
+            Verdict::test_collectable(),
+            RemoteCheck::NotAsked,
+            Insistence::NotInsisted
+        ),
         Guarded::MayRemove
     );
 }
@@ -2464,13 +3503,15 @@ fn work_saved_nowhere_else_stops_the_delete_and_names_what_it_is() {
     let guarded = guard_removal(
         "ws",
         Verdict::Stands(standing.clone()),
+        RemoteCheck::NotAsked,
         Insistence::NotInsisted,
     );
     assert_eq!(
         guarded,
         Guarded::Refused(RemovalRefused {
             workspace_id: "ws".to_owned(),
-            because: refusal_from(&standing)
+            because: refusal_from(&standing),
+            remote: RemoteCheck::NotAsked,
         })
     );
 }
@@ -2491,13 +3532,15 @@ fn an_answer_git_would_not_give_stops_the_delete_too() {
     let guarded = guard_removal(
         "ws",
         Verdict::Stands(standing.clone()),
+        RemoteCheck::NotAsked,
         Insistence::NotInsisted,
     );
     assert_eq!(
         guarded,
         Guarded::Refused(RemovalRefused {
             workspace_id: "ws".to_owned(),
-            because: refusal_from(&standing)
+            because: refusal_from(&standing),
+            remote: RemoteCheck::NotAsked,
         })
     );
 }
@@ -2519,7 +3562,7 @@ fn force_gets_past_both_refusals() {
         }]),
     ] {
         assert_eq!(
-            guard_removal("ws", verdict, Insistence::Insisted),
+            guard_removal("ws", verdict, RemoteCheck::NotAsked, Insistence::Insisted),
             Guarded::MayRemove
         );
     }
@@ -2576,6 +3619,62 @@ fn a_commit_on_a_branch_the_clone_is_not_on_would_be_lost_too() {
     run_git(&clone, &["checkout", "main"]);
 
     assert!(losses_of(&guard_reads(&world, "r-main-aa")).contains("unpushed commit"));
+}
+
+/// The clone `git filter-branch` leaves: the branch rewritten, and its old tip
+/// kept under `refs/original/`.
+///
+/// `update-ref` rather than a real `filter-branch`, because the ref is the whole
+/// of what the command leaves behind that the probe can see, and filter-branch
+/// itself prints a warning and waits unless told not to.
+fn rewritten_with_a_backup(clone: &Path, branch: &str) {
+    let before = run_git(clone, &["rev-parse", "HEAD"]);
+    run_git(clone, &["commit", "--amend", "-m", "reworded"]);
+    run_git(
+        clone,
+        &[
+            "update-ref",
+            &format!("refs/original/refs/heads/{branch}"),
+            before.trim(),
+        ],
+    );
+}
+
+#[test]
+fn a_filter_branch_backup_of_a_pushed_rewrite_is_nothing_to_lose() {
+    // A kinisi_ros workspace refused `rm` over "5 unpushed commit(s)" that were
+    // every one on the remote, rewritten. `refs/original/` is filter-branch's
+    // backup of the refs it moved, the same kind of thing as the reflog, which
+    // the probe has never counted. Counting it is #485's shape again: a guard
+    // that fires on a clone with nothing to lose teaches `--force`.
+    let mut world = World::empty();
+    let clone = world.clone_at("r-main-aa", "main");
+    world.record("r-main-aa", "main", &clone);
+    rewritten_with_a_backup(&clone, "main");
+    run_git(&clone, &["push", "--force", "origin", "main"]);
+
+    assert!(matches!(
+        guard_reads(&world, "r-main-aa"),
+        Verdict::Collectable(_)
+    ));
+}
+
+#[test]
+fn a_rewrite_that_was_never_pushed_still_stops_the_delete() {
+    // What leaving `refs/original/` out of the probe does not give up: the
+    // rewritten branch is an ordinary local branch, and the commits on it that
+    // no remote holds are still the only copy.
+    let mut world = World::empty();
+    let clone = world.clone_at("r-main-aa", "main");
+    world.record("r-main-aa", "main", &clone);
+    std::fs::write(clone.join("local.txt"), "not pushed\n").expect("a file");
+    commit(&clone, "local");
+    rewritten_with_a_backup(&clone, "main");
+
+    assert_eq!(
+        losses_of(&guard_reads(&world, "r-main-aa")),
+        "1 unpushed commit(s)"
+    );
 }
 
 #[test]
@@ -2676,6 +3775,422 @@ fn a_clone_already_removed_by_hand_is_still_deletable() {
         guard_reads(&world, "r-main-aa"),
         Verdict::Collectable(_)
     ));
+}
+
+// =======================================================================
+// the guard asks the remote before it refuses (devlaunch#638)
+// =======================================================================
+
+/// One recorded, running workspace `r-main-aa`, fully pushed, ready for `rm`.
+fn a_world_ready_to_remove() -> (World, PathBuf) {
+    let mut world = World::empty();
+    let clone = world.clone_at("r-main-aa", "main");
+    world.record("r-main-aa", "main", &clone);
+    world.devpod.knows("r-main-aa");
+    (world, clone)
+}
+
+/// Commit `count` new files in *clone*, pushed nowhere.
+fn commit_locally(clone: &Path, count: usize) {
+    for n in 0..count {
+        std::fs::write(clone.join(format!("later-{n}.txt")), "later\n").expect("a file");
+        commit(clone, &format!("later {n}"));
+    }
+}
+
+/// Push *clone*'s HEAD to the remote **by URL**, not through `origin`.
+///
+/// What an agent does when SSH fails inside the container and it falls back to
+/// the HTTPS URL. The commits land on the remote and `refs/remotes/origin/*` in
+/// the clone does not move, which is the whole of devlaunch#638.
+fn push_by_url(world: &World, clone: &Path) {
+    push_by_url_leaving_tracking_refs_stale(clone, &world.origin, "HEAD:main");
+}
+
+/// `git push <url> <refspec>` in *repo*, with `refs/remotes/origin/*` put back
+/// the way they were before it.
+///
+/// The stale tracking refs are the trap these tests set, so the fixture sets
+/// them itself. git 2.51 left them alone on a push by URL; git 2.56 moves them
+/// when the URL is the one `origin` names, as if the push had gone through
+/// `origin`. An agent's HTTPS push from inside a container names a URL that
+/// differs from the clone's `origin`, so the refs stay stale there on every git.
+fn push_by_url_leaving_tracking_refs_stale(repo: &Path, url: &Path, refspec: &str) {
+    let tracking = |repo: &Path| {
+        run_git(
+            repo,
+            &[
+                "for-each-ref",
+                "--format=%(refname) %(objectname)",
+                "refs/remotes/origin/",
+            ],
+        )
+    };
+    let before = tracking(repo);
+    run_git(repo, &["push", &url.display().to_string(), refspec]);
+    for line in tracking(repo).lines() {
+        let (name, _) = line.split_once(' ').expect("a ref and its object");
+        run_git(repo, &["update-ref", "-d", name]);
+    }
+    for line in before.lines() {
+        let (name, object) = line.split_once(' ').expect("a ref and its object");
+        run_git(repo, &["update-ref", name, object]);
+    }
+}
+
+/// `dl r-main-aa <removal>`, through the one call the binary makes.
+fn remove(world: &mut World, removal: Removal) -> (RemoveOutcome, Vec<LifecycleNotice>) {
+    remove_with(world, removal, None)
+}
+
+/// [`remove`], with a devpod home to read the workspace's records from.
+fn remove_with(
+    world: &mut World,
+    removal: Removal,
+    devpod_home: Option<&DevpodHome>,
+) -> (RemoveOutcome, Vec<LifecycleNotice>) {
+    let clones = clones_for(&world.repos_dir, &world.devpod);
+    let mut context = CommandContext::new(&world.devpod);
+    let updater = SelfInvocation::new("dl");
+    let cache_path = fresh_cache(world.tmp());
+    let mut refresh = Refresh::new(&updater, &cache_path);
+    let copies = world.copies();
+    let mut notices = Vec::new();
+    let outcome = workspace_remove(
+        &mut context,
+        &mut refresh,
+        &clones,
+        &mut world.storage,
+        &world.cache,
+        devpod_home,
+        &copies,
+        "r-main-aa",
+        removal,
+        &mut unblocked(),
+        &mut notices,
+    )
+    .expect("devpod ran");
+    (outcome, notices)
+}
+
+fn checked_the_remote(notices: &[LifecycleNotice]) -> bool {
+    notices
+        .iter()
+        .any(|notice| matches!(notice, LifecycleNotice::CheckingRemote { .. }))
+}
+
+/// **The ticket, as a test.** The commits are on the remote and the clone does
+/// not know, so the first reading counts them as unpushed. One fetch later the
+/// guard asks again, finds nothing to lose, and `rm` deletes with no `--force`.
+#[test]
+fn commits_pushed_by_url_do_not_stop_a_plain_rm() {
+    let (mut world, clone) = a_world_ready_to_remove();
+    commit_locally(&clone, 4);
+    push_by_url(&world, &clone);
+    // The trap is really set: asked offline, the clone reads four unpushed.
+    assert!(
+        losses_of(&guard_reads(&world, "r-main-aa")).contains("4 unpushed commit(s)"),
+        "the fixture has to leave the clone's tracking refs stale"
+    );
+
+    let (outcome, notices) = remove(&mut world, Removal::Guarded);
+
+    assert!(
+        matches!(outcome, RemoveOutcome::Deleted { .. }),
+        "the commits are on the remote, so nothing would be lost: {outcome:?}"
+    );
+    assert_eq!(world.devpod.deleted(), ["r-main-aa"]);
+    assert!(!clone.exists(), "the clone goes with the workspace");
+    assert!(
+        checked_the_remote(&notices),
+        "the fetch is said before it runs"
+    );
+}
+
+/// Commits the remote really has not got still refuse, with the count they
+/// had before the fetch. The fetch only takes out what the remote has.
+#[test]
+fn commits_the_remote_has_not_got_still_refuse_with_the_same_count() {
+    let (mut world, clone) = a_world_ready_to_remove();
+    commit_locally(&clone, 2);
+    let before = losses_of(&guard_reads(&world, "r-main-aa"));
+
+    let (outcome, _) = remove(&mut world, Removal::Guarded);
+
+    let RemoveOutcome::Refused(refusal) = outcome else {
+        panic!("two commits exist only here: {outcome:?}");
+    };
+    assert_eq!(refusal.because, RemovalGrounds::WouldLose(before.clone()));
+    assert!(before.contains("2 unpushed commit(s)"), "{before}");
+    assert_eq!(refusal.remote, RemoteCheck::Fetched);
+    assert_eq!(world.devpod.git_fetches().len(), 1);
+    assert!(world.devpod.deleted().is_empty(), "devpod is never asked");
+    assert!(clone.exists());
+}
+
+/// A host with `fetch.prune` set does not get to prune the guard's fetch. A
+/// branch merged and deleted upstream keeps the tracking ref that counts its
+/// commits as pushed, so the only unpushed-looking commits are the ones the
+/// remote has by URL, and `rm` deletes.
+#[test]
+fn a_host_that_prunes_on_fetch_does_not_turn_a_merged_branch_into_unpushed_work() {
+    let (mut world, clone) = a_world_ready_to_remove();
+    run_git(&clone, &["checkout", "-b", "side"]);
+    std::fs::write(clone.join("side.txt"), "merged upstream\n").expect("a file");
+    commit(&clone, "side");
+    run_git(&clone, &["push", "-u", "origin", "side"]);
+    run_git(&clone, &["checkout", "main"]);
+    push_by_url_leaving_tracking_refs_stale(&clone, &world.origin, ":side");
+    run_git(&clone, &["config", "fetch.prune", "true"]);
+    commit_locally(&clone, 2);
+    push_by_url(&world, &clone);
+
+    let (outcome, _) = remove(&mut world, Removal::Guarded);
+
+    assert!(
+        matches!(outcome, RemoveOutcome::Deleted { .. }),
+        "side's commit was on the remote and main's are there now: {outcome:?}"
+    );
+    assert_eq!(world.devpod.deleted(), ["r-main-aa"]);
+}
+
+/// Some of the commits pushed, some not: the pushed ones drop out and the rest
+/// still refuse. The count after the fetch is the smaller one.
+#[test]
+fn only_the_commits_the_remote_now_has_drop_out_of_the_count() {
+    let (mut world, clone) = a_world_ready_to_remove();
+    commit_locally(&clone, 3);
+    push_by_url(&world, &clone);
+    std::fs::write(clone.join("unpushed.txt"), "mine\n").expect("a file");
+    commit(&clone, "unpushed");
+
+    let (outcome, _) = remove(&mut world, Removal::Guarded);
+
+    let RemoveOutcome::Refused(refusal) = outcome else {
+        panic!("one commit exists only here: {outcome:?}");
+    };
+    assert_eq!(
+        refusal.because,
+        RemovalGrounds::WouldLose("1 unpushed commit(s)".to_owned())
+    );
+    assert_eq!(refusal.remote, RemoteCheck::Fetched);
+}
+
+/// **Fail towards keeping.** The commits are in fact on the remote, but the
+/// remote cannot be reached, so nothing has shown it. The first reading stands,
+/// and the refusal says why it could not be checked.
+#[test]
+fn a_remote_that_cannot_be_reached_leaves_the_refusal_standing() {
+    let (mut world, clone) = a_world_ready_to_remove();
+    commit_locally(&clone, 1);
+    push_by_url(&world, &clone);
+    let nowhere = world.tmp().join("no-such-remote.git");
+    run_git(
+        &clone,
+        &[
+            "remote",
+            "set-url",
+            "origin",
+            &nowhere.display().to_string(),
+        ],
+    );
+    let before = losses_of(&guard_reads(&world, "r-main-aa"));
+
+    let (outcome, _) = remove(&mut world, Removal::Guarded);
+
+    let RemoveOutcome::Refused(refusal) = outcome else {
+        panic!("a fetch that failed must never become permission: {outcome:?}");
+    };
+    assert_eq!(refusal.because, RemovalGrounds::WouldLose(before));
+    let RemoteCheck::Unreachable { reason } = &refusal.remote else {
+        panic!("the refusal has to say the remote was not reached: {refusal:?}");
+    };
+    assert!(!reason.is_empty(), "git's words are carried");
+    assert!(world.devpod.deleted().is_empty());
+    assert!(clone.exists());
+}
+
+/// devlaunch#707: devpod writes into the clone. A repository with no devcontainer
+/// config gets the `.devcontainer.json` devpod saves for its fallback image, and a
+/// config with features gets devpod's build files under `.devpod-internal/` in its
+/// build context. Neither is work, so a plain `rm` deletes.
+#[test]
+fn what_devpod_wrote_into_the_clone_does_not_stop_a_plain_rm() {
+    let (mut world, clone) = a_world_ready_to_remove();
+    std::fs::write(
+        clone.join(".devcontainer.json"),
+        r#"{"image":"mcr.microsoft.com/devcontainers/base:ubuntu"}"#,
+    )
+    .expect("devpod's file");
+    // And the build files devpod writes when the config has features.
+    let internal = clone.join(".devcontainer").join(".devpod-internal");
+    std::fs::create_dir_all(&internal).expect("devpod's build directory");
+    std::fs::write(internal.join("Dockerfile-with-features"), "FROM a:1\n")
+        .expect("devpod's Dockerfile");
+
+    let (outcome, _) = remove(&mut world, Removal::Guarded);
+
+    assert!(
+        matches!(outcome, RemoveOutcome::Deleted { .. }),
+        "devpod wrote the only change: {outcome:?}"
+    );
+    assert!(!clone.exists());
+}
+
+/// A clean clone is permission already, so `rm` stays offline.
+#[test]
+fn a_clean_clone_is_removed_without_a_fetch() {
+    let (mut world, clone) = a_world_ready_to_remove();
+
+    let (outcome, notices) = remove(&mut world, Removal::Guarded);
+
+    assert!(matches!(outcome, RemoveOutcome::Deleted { .. }));
+    assert!(!clone.exists());
+    assert_eq!(world.devpod.git_fetches(), Vec::<Vec<String>>::new());
+    assert!(!checked_the_remote(&notices));
+}
+
+/// A dirty tree refuses whatever the remote says, so a fetch for it would be a
+/// wait that cannot change the answer. Beside an unpushed commit too: the dirty
+/// tree alone keeps the clone.
+#[test]
+fn uncommitted_work_is_refused_without_a_fetch() {
+    for unpushed in [0, 1] {
+        let (mut world, clone) = a_world_ready_to_remove();
+        commit_locally(&clone, unpushed);
+        std::fs::write(clone.join("notes.md"), "an hour of work\n").expect("a file");
+
+        let (outcome, notices) = remove(&mut world, Removal::Guarded);
+
+        let RemoveOutcome::Refused(refusal) = outcome else {
+            panic!("a dirty tree is work: {outcome:?}");
+        };
+        assert_eq!(refusal.remote, RemoteCheck::NotAsked);
+        assert_eq!(world.devpod.git_fetches(), Vec::<Vec<String>>::new());
+        assert!(!checked_the_remote(&notices));
+    }
+}
+
+/// `kill` promises not to wait, and a fetch is a wait. It reports the stale
+/// count it has and deletes.
+#[test]
+fn kill_does_not_ask_the_remote() {
+    let (mut world, clone) = a_world_ready_to_remove();
+    commit_locally(&clone, 1);
+
+    let (outcome, notices) = remove(&mut world, Removal::Wedged);
+
+    assert!(matches!(outcome, RemoveOutcome::Deleted { .. }));
+    assert_eq!(world.devpod.git_fetches(), Vec::<Vec<String>>::new());
+    assert!(!checked_the_remote(&notices));
+    let reported = notices.iter().find_map(|notice| match notice {
+        LifecycleNotice::RemovingOverWork { refusal } => Some(refusal.remote.clone()),
+        _ => None,
+    });
+    assert_eq!(reported, Some(RemoteCheck::NotAsked));
+}
+
+/// `rm --force` looks at nothing, so it fetches nothing either.
+#[test]
+fn force_does_not_ask_the_remote() {
+    let (mut world, clone) = a_world_ready_to_remove();
+    commit_locally(&clone, 1);
+
+    let (outcome, notices) = remove(&mut world, Removal::Insisted);
+
+    assert!(matches!(outcome, RemoveOutcome::Deleted { .. }));
+    assert_eq!(world.devpod.git_fetches(), Vec::<Vec<String>>::new());
+    assert!(!checked_the_remote(&notices));
+}
+
+/// The fetch the guard makes, argv and all: pinned to the clone it read, no tags,
+/// no prune. The bound is `clients::git`'s test to pin.
+#[test]
+fn the_fetch_goes_to_the_clone_the_guard_read_and_prunes_nothing() {
+    let (mut world, clone) = a_world_ready_to_remove();
+    commit_locally(&clone, 1);
+
+    remove(&mut world, Removal::Guarded);
+
+    let fetches = world.devpod.git_fetches();
+    let [fetch] = fetches.as_slice() else {
+        panic!("one fetch, got {fetches:?}");
+    };
+    let root = std::fs::canonicalize(&clone).expect("the clone");
+    assert_eq!(
+        fetch,
+        &[
+            "git".to_owned(),
+            format!("--git-dir={}", root.join(".git").display()),
+            format!("--work-tree={}", root.display()),
+            "fetch".to_owned(),
+            "--no-tags".to_owned(),
+            "--no-prune".to_owned(),
+            "--refmap=".to_owned(),
+            "origin".to_owned(),
+            "+refs/heads/*:refs/remotes/origin/*".to_owned(),
+        ]
+    );
+}
+
+/// One pushed agent worktree `agent-one` inside *clone*, with `.claude/`
+/// gitignored and pushed the way a real clone has it.
+fn a_site_in(clone: &Path) -> PathBuf {
+    std::fs::write(clone.join(".gitignore"), ".claude/\n").expect("a gitignore");
+    commit(clone, "ignore the agent worktrees");
+    run_git(clone, &["push", "origin", "main"]);
+    an_agent_worktree(clone, "agent-one")
+}
+
+/// The same trap one level down: an agent worktree inside the clone pushed its
+/// branch by URL. The bare cache never saw that branch, so only the clone's
+/// fetch can show the commits are safe.
+#[test]
+fn a_site_pushed_by_url_does_not_stop_a_plain_rm() {
+    let (mut world, clone) = a_world_ready_to_remove();
+    let site = a_site_in(&clone);
+    commit_locally(&site, 2);
+    push_by_url_leaving_tracking_refs_stale(&site, &world.origin, "HEAD:agent-one");
+    as_a_host_sees_them(&clone);
+    assert!(
+        run_git(&world.bare, &["branch", "--list", "agent-one"])
+            .trim()
+            .is_empty(),
+        "the bare cache must not know the site's branch"
+    );
+    assert!(
+        losses_of(&guard_reads(&world, "r-main-aa")).contains("2 unpushed commit(s)"),
+        "the fixture has to leave the site's tracking ref stale"
+    );
+
+    let (outcome, notices) = remove(&mut world, Removal::Guarded);
+
+    assert!(
+        matches!(outcome, RemoveOutcome::Deleted { .. }),
+        "the site's commits are on the remote: {outcome:?}"
+    );
+    assert_eq!(world.devpod.git_fetches().len(), 1);
+    assert!(checked_the_remote(&notices));
+    assert!(!clone.exists());
+}
+
+/// A dirty site refuses whatever the remote says, so it is not asked.
+#[test]
+fn a_dirty_site_is_refused_without_a_fetch() {
+    let (mut world, clone) = a_world_ready_to_remove();
+    let site = a_site_in(&clone);
+    std::fs::write(site.join("notes.md"), "an hour of work\n").expect("a file");
+    as_a_host_sees_them(&clone);
+
+    let (outcome, notices) = remove(&mut world, Removal::Guarded);
+
+    let RemoveOutcome::Refused(refusal) = outcome else {
+        panic!("a dirty site is work: {outcome:?}");
+    };
+    assert_eq!(refusal.remote, RemoteCheck::NotAsked);
+    assert_eq!(world.devpod.git_fetches(), Vec::<Vec<String>>::new());
+    assert!(!checked_the_remote(&notices));
+    assert!(clone.exists());
 }
 
 // =======================================================================
@@ -4084,6 +5599,7 @@ fn a_machine_with_no_clone_directories_has_nothing_to_prune() {
         &storage,
         &workspaces,
         &KeptCopies::under(dir.path()),
+        &LaunchLocks::under(dir.path()),
         &placement,
         Insisted::nothing(),
         &mut ignoring(),
@@ -4249,11 +5765,13 @@ fn the_acting_pass_removes_the_directories_and_forgets_their_records() {
     let mut context = CommandContext::new(&four.world.devpod);
 
     let copies = four.world.copies();
+    let launch_locks = four.world.launch_locks();
     let outcome = prune_clones(
         &mut context,
         &clones,
         &mut four.world.storage,
         &copies,
+        &launch_locks,
         &plan,
         &mut ignoring(),
     )
@@ -4290,11 +5808,13 @@ fn work_written_while_the_question_was_open_is_not_destroyed() {
     let mut context = CommandContext::new(&four.world.devpod);
 
     let copies = four.world.copies();
+    let launch_locks = four.world.launch_locks();
     let outcome = prune_clones(
         &mut context,
         &clones,
         &mut four.world.storage,
         &copies,
+        &launch_locks,
         &plan,
         &mut ignoring(),
     )
@@ -4333,11 +5853,13 @@ fn a_clone_a_launch_registered_since_the_plan_is_not_removed_even_under_force() 
     let mut context = CommandContext::new(&four.world.devpod);
 
     let copies = four.world.copies();
+    let launch_locks = four.world.launch_locks();
     let outcome = prune_clones(
         &mut context,
         &clones,
         &mut four.world.storage,
         &copies,
+        &launch_locks,
         &plan,
         &mut ignoring(),
     )
@@ -4369,11 +5891,13 @@ fn a_directory_that_refuses_is_named_and_its_siblings_still_go() {
     let mut context = CommandContext::new(&world.devpod);
 
     let copies = world.copies();
+    let launch_locks = world.launch_locks();
     let outcome = prune_clones(
         &mut context,
         &clones,
         &mut world.storage,
         &copies,
+        &launch_locks,
         &plan,
         &mut ignoring(),
     )
@@ -4413,11 +5937,13 @@ fn the_acting_pass_stops_when_a_workspace_appeared_that_it_cannot_place() {
     let mut context = CommandContext::new(&four.world.devpod);
 
     let copies = four.world.copies();
+    let launch_locks = four.world.launch_locks();
     let outcome = prune_clones(
         &mut context,
         &clones,
         &mut four.world.storage,
         &copies,
+        &launch_locks,
         &plan,
         &mut ignoring(),
     )
@@ -4438,11 +5964,13 @@ fn a_second_run_finds_nothing_left_to_do() {
     {
         let mut context = CommandContext::new(&four.world.devpod);
         let copies = four.world.copies();
+        let launch_locks = four.world.launch_locks();
         prune_clones(
             &mut context,
             &clones,
             &mut four.world.storage,
             &copies,
+            &launch_locks,
             &plan,
             &mut ignoring(),
         )
@@ -4466,11 +5994,13 @@ fn the_acting_pass_pays_a_second_devpod_list() {
     let mut context = CommandContext::new(&four.world.devpod);
 
     let copies = four.world.copies();
+    let launch_locks = four.world.launch_locks();
     prune_clones(
         &mut context,
         &clones,
         &mut four.world.storage,
         &copies,
+        &launch_locks,
         &plan,
         &mut ignoring(),
     )
@@ -4568,6 +6098,7 @@ fn a_prune_over_a_cache_with_no_copies_names_no_volume() {
     let plan = plan_for(&world, Insistence::NotInsisted);
     let clones = clones_for(&world.repos_dir, &world.devpod);
     let copies = world.copies();
+    let launch_locks = world.launch_locks();
     let mut context = CommandContext::new(&world.devpod);
 
     prune_clones(
@@ -4575,6 +6106,7 @@ fn a_prune_over_a_cache_with_no_copies_names_no_volume() {
         &clones,
         &mut world.storage,
         &copies,
+        &launch_locks,
         &plan,
         &mut ignoring(),
     )
@@ -4618,6 +6150,7 @@ fn a_prune_reclaims_the_volumes_of_a_workspace_devpod_forgot_and_drops_the_copy(
     let plan = plan_for(&world, Insistence::NotInsisted);
     let clones = clones_for(&world.repos_dir, &world.devpod);
     let copies = world.copies();
+    let launch_locks = world.launch_locks();
     let mut context = CommandContext::new(&world.devpod);
 
     let outcome = prune_clones(
@@ -4625,6 +6158,7 @@ fn a_prune_reclaims_the_volumes_of_a_workspace_devpod_forgot_and_drops_the_copy(
         &clones,
         &mut world.storage,
         &copies,
+        &launch_locks,
         &plan,
         &mut ignoring(),
     )
@@ -4672,6 +6206,7 @@ fn a_copy_naming_a_held_volume_is_a_reported_refusal_and_the_copy_stays() {
     let plan = plan_for(&world, Insistence::NotInsisted);
     let clones = clones_for(&world.repos_dir, &world.devpod);
     let copies = world.copies();
+    let launch_locks = world.launch_locks();
     let mut context = CommandContext::new(&world.devpod);
 
     let outcome = prune_clones(
@@ -4679,6 +6214,7 @@ fn a_copy_naming_a_held_volume_is_a_reported_refusal_and_the_copy_stays() {
         &clones,
         &mut world.storage,
         &copies,
+        &launch_locks,
         &plan,
         &mut ignoring(),
     )
@@ -4719,6 +6255,7 @@ fn a_workspace_back_in_the_listing_between_the_plan_and_the_act_keeps_its_volume
     world.devpod.lists(&[listed("r-main-aa", &clone)]);
     let clones = clones_for(&world.repos_dir, &world.devpod);
     let copies = world.copies();
+    let launch_locks = world.launch_locks();
     let mut context = CommandContext::new(&world.devpod);
 
     let outcome = prune_clones(
@@ -4726,6 +6263,7 @@ fn a_workspace_back_in_the_listing_between_the_plan_and_the_act_keeps_its_volume
         &clones,
         &mut world.storage,
         &copies,
+        &launch_locks,
         &plan,
         &mut ignoring(),
     )
@@ -4757,6 +6295,7 @@ fn a_prune_on_a_machine_with_no_docker_says_nothing_about_the_volumes() {
     let plan = plan_for(&world, Insistence::NotInsisted);
     let clones = clones_for(&world.repos_dir, &world.devpod);
     let copies = world.copies();
+    let launch_locks = world.launch_locks();
     let mut context = CommandContext::new(&world.devpod);
 
     let outcome = prune_clones(
@@ -4764,6 +6303,7 @@ fn a_prune_on_a_machine_with_no_docker_says_nothing_about_the_volumes() {
         &clones,
         &mut world.storage,
         &copies,
+        &launch_locks,
         &plan,
         &mut ignoring(),
     )
@@ -4825,6 +6365,184 @@ fn a_delete_docker_refused_keeps_the_copy() {
     deleting.delete();
 
     assert_eq!(deleting.world.copies().copied(), ["r-main-aa"]);
+}
+
+// =======================================================================
+// prune: reclaiming the per-workspace launch locks (devlaunch#575)
+// =======================================================================
+
+/// The launch lock a launch of `workspace_id` would have left behind, and then
+/// let go of.
+///
+/// Written rather than taken, because what the sweep meets on a real host is
+/// exactly this: a file the `flock` was released from when the launch exited,
+/// and which nothing has unlinked since.
+fn a_launch_lock_for(world: &World, workspace_id: &str) {
+    let path = world.launch_locks().path_for(workspace_id);
+    std::fs::create_dir_all(path.parent().expect("a parent")).expect("the lock directory");
+    std::fs::write(&path, "").expect("the lock file");
+}
+
+/// Whether `workspace_id`'s launch lock is still on disk.
+fn lock_survives(world: &World, workspace_id: &str) -> bool {
+    world.launch_locks().path_for(workspace_id).exists()
+}
+
+/// The leak in one run: every workspace ever launched left an entry, and until
+/// this nothing but `--purge` -- which removes the whole cache directory --
+/// took one away.
+#[test]
+fn a_prune_reclaims_the_launch_lock_of_a_workspace_devpod_no_longer_lists() {
+    let mut world = World::empty();
+    a_launch_lock_for(&world, "r-main-aa");
+    let plan = plan_for(&world, Insistence::NotInsisted);
+    assert_eq!(plan.reclaiming_locks(), ["r-main-aa"]);
+    assert!(
+        !plan.nothing_to_do(),
+        "a run whose only work is the launch locks"
+    );
+    let clones = clones_for(&world.repos_dir, &world.devpod);
+    let copies = world.copies();
+    let launch_locks = world.launch_locks();
+    let mut context = CommandContext::new(&world.devpod);
+
+    let outcome = prune_clones(
+        &mut context,
+        &clones,
+        &mut world.storage,
+        &copies,
+        &launch_locks,
+        &plan,
+        &mut ignoring(),
+    )
+    .expect("the pass ran");
+
+    let PruneOutcome::Acted(report) = &outcome else {
+        panic!("expected the pass to act, got {outcome:?}");
+    };
+    assert_eq!(report.locks_reclaimed, ["r-main-aa"]);
+    assert!(report.locks_kept.is_empty());
+    assert!(!lock_survives(&world, "r-main-aa"));
+    assert!(report.finished());
+}
+
+/// The precondition, and it is the volumes' precondition: no workspace devpod
+/// lists carries that id. A live workspace's launch lock is the file its next
+/// launch serializes on.
+#[test]
+fn a_prune_plans_no_lock_for_a_workspace_devpod_still_lists() {
+    let world = World::empty();
+    a_launch_lock_for(&world, "r-main-aa");
+    let clone = world.repo_dir.join("r-main-aa");
+    std::fs::create_dir_all(&clone).expect("a clone directory");
+    world.devpod.lists(&[listed("r-main-aa", &clone)]);
+
+    let plan = plan_for(&world, Insistence::NotInsisted);
+
+    assert_eq!(plan.reclaiming_locks(), Vec::<String>::new());
+    assert!(plan.nothing_to_do());
+}
+
+/// The approved set shrinks between the report and the act and never grows. A
+/// launch of that very id can register a workspace while the question is on
+/// screen, and its lock is then the one the next `up` will queue on.
+#[test]
+fn a_lock_whose_workspace_came_back_between_the_plan_and_the_act_is_left() {
+    let mut world = World::empty();
+    a_launch_lock_for(&world, "r-main-aa");
+    let plan = plan_for(&world, Insistence::NotInsisted);
+    assert_eq!(plan.reclaiming_locks(), ["r-main-aa"]);
+
+    let clone = world.repo_dir.join("r-main-aa");
+    std::fs::create_dir_all(&clone).expect("a clone directory");
+    world.devpod.lists(&[listed("r-main-aa", &clone)]);
+    let clones = clones_for(&world.repos_dir, &world.devpod);
+    let copies = world.copies();
+    let launch_locks = world.launch_locks();
+    let mut context = CommandContext::new(&world.devpod);
+
+    let outcome = prune_clones(
+        &mut context,
+        &clones,
+        &mut world.storage,
+        &copies,
+        &launch_locks,
+        &plan,
+        &mut ignoring(),
+    )
+    .expect("the pass ran");
+
+    let PruneOutcome::Acted(report) = &outcome else {
+        panic!("expected the pass to act, got {outcome:?}");
+    };
+    assert!(report.locks_reclaimed.is_empty());
+    assert_eq!(
+        report.locks_kept,
+        [LockKept {
+            workspace_id: "r-main-aa".to_owned(),
+            because: LockKeptBecause::ListedAgain,
+        }]
+    );
+    assert!(lock_survives(&world, "r-main-aa"));
+}
+
+/// The one thing the listing cannot say, asked at the moment of the unlink: a
+/// launch is holding this lock right now. It stays, the run is still finished,
+/// and the next prune finds it free -- principle 1 of devlaunch#444, where a
+/// check that cannot prove the file abandoned fails towards keeping it.
+#[test]
+fn a_lock_a_launch_is_holding_is_left_and_does_not_fail_the_run() {
+    let mut world = World::empty();
+    a_launch_lock_for(&world, "r-main-aa");
+    let plan = plan_for(&world, Insistence::NotInsisted);
+    let held = crate::domain::locks::hold_lock(&world.launch_locks().path_for("r-main-aa"))
+        .expect("a launch holds it");
+    let clones = clones_for(&world.repos_dir, &world.devpod);
+    let copies = world.copies();
+    let launch_locks = world.launch_locks();
+    let mut context = CommandContext::new(&world.devpod);
+
+    let outcome = prune_clones(
+        &mut context,
+        &clones,
+        &mut world.storage,
+        &copies,
+        &launch_locks,
+        &plan,
+        &mut ignoring(),
+    )
+    .expect("the pass ran");
+
+    let PruneOutcome::Acted(report) = &outcome else {
+        panic!("expected the pass to act, got {outcome:?}");
+    };
+    assert!(report.locks_reclaimed.is_empty());
+    assert_eq!(
+        report.locks_kept,
+        [LockKept {
+            workspace_id: "r-main-aa".to_owned(),
+            because: LockKeptBecause::Held,
+        }]
+    );
+    assert!(lock_survives(&world, "r-main-aa"));
+    assert!(
+        report.finished(),
+        "a lock the guard is doing its job on is not unfinished business"
+    );
+    drop(held);
+}
+
+/// The same constraint the copies have, and it holds here for the same reason:
+/// a run pointed at a scratch `XDG_CACHE_HOME` reads a lock directory that is
+/// not there, so it names no workspace and unlinks nothing.
+#[test]
+fn a_prune_over_a_cache_with_no_launch_locks_names_no_workspace() {
+    let world = World::empty();
+
+    let plan = plan_for(&world, Insistence::NotInsisted);
+
+    assert_eq!(plan.reclaiming_locks(), Vec::<String>::new());
+    assert!(plan.nothing_to_do());
 }
 
 // =======================================================================
@@ -4965,12 +6683,14 @@ fn the_acting_pass_removes_the_worktree_and_forgets_its_registration() {
     let clones = clones_for(&world.repos_dir, &world.devpod);
     let mut context = CommandContext::new(&world.devpod);
     let copies = world.copies();
+    let launch_locks = world.launch_locks();
 
     let outcome = prune_clones(
         &mut context,
         &clones,
         &mut world.storage,
         &copies,
+        &launch_locks,
         &plan,
         &mut ignoring(),
     )
@@ -5011,11 +6731,13 @@ fn a_nested_worktree_holding_work_stands_the_whole_subtree_end_to_end() {
     let clones = clones_for(&world.repos_dir, &world.devpod);
     let mut context = CommandContext::new(&world.devpod);
     let copies = world.copies();
+    let launch_locks = world.launch_locks();
     prune_clones(
         &mut context,
         &clones,
         &mut world.storage,
         &copies,
+        &launch_locks,
         &plan,
         &mut ignoring(),
     )
@@ -5508,6 +7230,8 @@ fn a_subtree_that_would_not_come_away_leaves_the_run_unfinished() {
         reclaimed: Vec::new(),
         volumes_kept: Vec::new(),
         worktrees: WorktreeReport::default(),
+        locks_reclaimed: Vec::new(),
+        locks_kept: Vec::new(),
     };
 
     assert!(report.finished(), "nothing was refused");
@@ -5521,5 +7245,32 @@ fn a_subtree_that_would_not_come_away_leaves_the_run_unfinished() {
         !report.finished(),
         "a part-removed environment is not a finished run, and exiting 0 tells \
          every script that called dl that it was"
+    );
+
+    // The launch locks join the same contract, and only on the arm that is a
+    // refusal: `Held` is the guard working and `ListedAgain` is the plan being
+    // re-asked, neither of which leaves anything for anybody to do.
+    report.worktrees.refused_derivatives.clear();
+    report.locks_kept.push(LockKept {
+        workspace_id: "r-main-aa".to_owned(),
+        because: LockKeptBecause::Held,
+    });
+    report.locks_kept.push(LockKept {
+        workspace_id: "r-main-bb".to_owned(),
+        because: LockKeptBecause::ListedAgain,
+    });
+
+    assert!(report.finished(), "neither of those is unfinished business");
+
+    report.locks_kept.push(LockKept {
+        workspace_id: "r-main-cc".to_owned(),
+        because: LockKeptBecause::Refused(
+            std::io::Error::from(std::io::ErrorKind::PermissionDenied).into(),
+        ),
+    });
+
+    assert!(
+        !report.finished(),
+        "a lock file the user was told would go is still on disk"
     );
 }

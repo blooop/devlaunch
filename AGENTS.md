@@ -1,5 +1,11 @@
 # Agent Instructions
 
+This file is for an agent **working on devlaunch**: how to build the tree, which
+of the two installs to run, what the guards expect. If you are an agent or a
+script **using `dl` as a tool** to get work done in some other repository, the
+page you want is [docs/agents-using-dl.md](docs/agents-using-dl.md), which states
+the subprocess contract `dl <ws> -- <command>` keeps and what it does not.
+
 ## Development Environment
 
 This project uses a devcontainer with pixi for environment management.
@@ -18,12 +24,12 @@ For tools installed as dependencies (like `gh`), you can run them via:
 
 ## Two installs: `dl` and `dl-next`
 
-`dl` and `aid` on PATH are the **released** build, installed by pixi global from
+`dl` and `dla` on PATH are the **released** build, installed by pixi global from
 the `blooop` channel (`~/.pixi/bin/dl`). Leave them alone: they are what keeps
 working while this checkout is mid-change, and what actually opens the user's
 workspaces.
 
-`dl-next` and `aid-next` are **this working tree**, compiled by `./dev.sh` into
+`dl-next` and `dla-next` are **this working tree**, compiled by `./dev.sh` into
 `~/.local/share/devlaunch-dev/bin` and symlinked from `~/.local/bin`. Both builds
 are on PATH at once under names that cannot collide, so running the wrong one is
 not possible by accident.
@@ -93,7 +99,7 @@ Three things to know about it:
 Everything above is about the host. This repo's devcontainer carries the same Rust
 toolchain the binaries ship from — see "cargo is in the project env too" below —
 so the container can build the tree itself. **Inside, run `pixi run dl` and
-`pixi run aid`.** They are `cargo run` over this working tree, and `--version`
+`pixi run dla`.** They are `cargo run` over this working tree, and `--version`
 says so: `dl <version>-dev`.
 
 They are pixi *tasks* now, not commands that happen to be in the environment.
@@ -183,7 +189,8 @@ Four rules follow from that, and all of them are about the hash:
   leg passing it would race for a tag whose value decides whether a cache serves
   layers. arm64 publishes `latest-arm64`.
 - **The hash covers the recipe, not what the recipe pulls.** The base image tag,
-  the `docker-in-docker` major and the `claude-shim` the local feature installs
+  the `ca-certificates` the Dockerfile upgrades from the apt mirror, the
+  `docker-in-docker` major and the `claude-shim` the local feature installs
   all float, so one `.devcontainer/` tree can publish two different images. That
   is deliberate: **do not pin `claude-shim` here.** It carries no `claude` — the
   binary is downloaded on first run — a pin freezes it harder than no pin does,
@@ -202,14 +209,58 @@ public repository that published it — so there is nothing to do, but it is wor
 checking rather than trusting, because a private package fails at nothing. See
 "The prebuilt dev container image" in docs/development.md for the check.
 
+## Driving `dl` from a script
+
+Sometimes the work is in another repository and `dl` is the transport. Four
+commands do it:
+
+```bash
+dl --ls --json                  # discovery: id, repo, branch, state, unsaved
+dl <owner/repo>@<branch>        # create or start, once
+dl <ws> -- <cmd>                # run: stdout and exit status are the command's
+dl <ws> rm                      # teardown; refuses on unpushed work
+```
+
+To convert a repository so `dl` opens it fast and clean, follow
+[docs/dl-ready-repos.md](docs/dl-ready-repos.md).
+
+[docs/agents-using-dl.md](docs/agents-using-dl.md) is the contract behind those:
+what each `--ls --json` field means, why `unsaved` is not a boolean, how a
+signalled command reports, which cleanup verb to reach for, and what a workspace
+is not. Read it once. None of it is repeated here.
+
+Four things about the loop itself:
+
+- **Start once, then run many.** `dl <ws> -- true` against an already-running
+  workspace measures about 4.8s on this host, and that is paid per call. Launch
+  the workspace in its own call and keep the loop inside it.
+- **A hot inner loop can skip the transport.** The same `true` through
+  `docker exec` measures about 0.04s. When one suite is run over and over, take
+  the id from `--ls --json`, find its container with
+  `docker ps --filter name=<id>`, and `docker exec` from then on. `dl` still owns
+  the clone, the launch and the teardown. The container name is the
+  devcontainer's to choose and only *ends* with the id, so match, do not build
+  it, and expect one row per service from a compose project.
+- **Merge stderr inside the container** for any call whose stderr you parse:
+  `dl <ws> -- sh -c 'make test 2>&1'`. The merge happens before the output leaves
+  the container, so one stream comes back in the order the command wrote it and
+  the exit status is still the command's. Redirecting on the host is a different
+  operation and not a substitute for it.
+- **`--` is what asks for a command.** Without it the line is the session form,
+  which feeds stdin to the remote shell instead. Ordinary ssh semantics, but a
+  script that drops the `--` runs nothing and says so quietly.
+
+Argv after `--` is passed through verbatim: no second round of word splitting,
+globbing or expansion.
+
 ## Documentation Maintenance
 
 - **Keep README up to date**: When modifying CLI commands, flags, or usage patterns, update the README.md to reflect the current tool behavior. Run `pixi run dl --help` to see the current help output and ensure the README matches.
 
 - **README orients, `docs/` explains.** The README is deliberately short: what
   `dl` is, the quickstart, the command tables, and one environment-variable
-  table. Depth lives in `docs/` (`cli.md`, `workspaces.md`, `workspace-tools.md`,
-  `cleanup.md`, `performance.md`, `development.md`) and is linked from the README's
+  table. Depth lives in `docs/` (`cli.md`, `workspaces.md`, `workspace-tools.md`, `herdr.md`,
+  `cleanup.md`, `performance.md`, `development.md`, `agents-using-dl.md`, `dl-ready-repos.md`) and is linked from the README's
   Docs table. A new paragraph of design rationale belongs in the docs page for its
   topic, not in the README. Adding a flag still means naming it in the README,
   because `test/test_readme_cli_doc.py` requires every flag `dl --help` offers to
@@ -217,7 +268,9 @@ checking rather than trusting, because a private package fails at nothing. See
 
 - **Some guards read a specific document.** `test_readme_cli_doc.py` reads the
   README; `test_bench_doc.py` reads `docs/performance.md`;
-  `test_public_api_snapshots_doc.py` reads `docs/development.md`; and the Rust
+  `test_public_api_snapshots_doc.py` reads `docs/development.md`;
+  `test_agent_contract_doc.py` reads `docs/agents-using-dl.md` and the `--help`
+  block that points at it; and the Rust
   `flows::provision::lending_contract` module reads `docs/workspace-tools.md`,
   matching on headings. Moving one of those sections between files means moving
   the path in its guard, in the same change.

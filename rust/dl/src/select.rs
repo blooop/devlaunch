@@ -98,6 +98,7 @@
 
 use std::borrow::Cow;
 use std::collections::HashMap;
+use std::ffi::OsString;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -106,6 +107,7 @@ use devlaunch_core::domain::workspace_id::WorkspaceId;
 use devlaunch_core::domain::workspace_state::NonEmpty;
 use devlaunch_core::flows::listing::{head_branch_of, owner_of, repo_of};
 use skim::prelude::*;
+use term::terminfo::TermInfo;
 
 /// One row the picker offers, and the workspace it stands for.
 ///
@@ -129,19 +131,29 @@ pub(crate) struct Offer {
     /// The triple this row's clone is of, when the id it derives is this very
     /// workspace.
     ///
-    /// The picker is the one caller that opens a workspace **by id** and still
-    /// knows its triple: it read the owner and repo out of the cache layout and the
+    /// The picker is the one caller that opens a workspace **by id** and already
+    /// holds its triple: it read the owner and repo out of the cache layout and the
     /// branch out of the clone's `HEAD` to draw the row. A launch handed a bare id
-    /// cannot recover any of that, so without this the tab of every workspace
-    /// opened from the picker reads as the id where the same workspace opened as
-    /// `dl blooop/devlaunch@main` reads the name for a person that
-    /// `docs/workspaces.md` tabulates.
+    /// can reach a triple too now, out of `metadata.json`
+    /// (`flows::launch::recorded_label`), so this is no longer the only thing
+    /// standing between the picker and a tab that reads as the id where the same
+    /// workspace opened as `dl blooop/devlaunch@main` reads the name for a person
+    /// that `docs/workspaces.md` tabulates.
+    ///
+    /// **It earns the field twice over anyway.** The triple is in hand here, where
+    /// the records are a file to open and scan, so handing it on is an answer
+    /// already paid for rather than one bought a second time. And the records are
+    /// not the only place a workspace can be missing from: this reading comes off
+    /// the cache layout and the clone's `HEAD`, so a clone whose record went with a
+    /// cleared `metadata.json` is still drawn as a row, still opened from it, and
+    /// has nothing else that knows what it is.
     ///
     /// `None` where the row is not one of dl's clones, and **also** where the
     /// recovered triple derives some *other* id: `HEAD` is the branch checked out
     /// now, so a `git switch` inside the container leaves a triple that is no
     /// longer this workspace's. Core makes that check itself
-    /// (`flows::launch::titled`); this carries the evidence, not the verdict.
+    /// (`flows::launch::label_if_derived`); this carries the evidence, not the
+    /// verdict.
     pub(crate) triple: Option<WorkspaceId>,
 }
 
@@ -162,8 +174,9 @@ struct Naming {
     /// Kept beside [`Self::tail`] rather than read back out of it, because the two
     /// answer different questions and stop agreeing: a row that collides is
     /// *drawn* as its whole id ([`named`]) while still *being* the triple. It is
-    /// what a launch by bare id has no way to recover for itself, so it travels out
-    /// on the [`Offer`] (see [`Offer::triple`]).
+    /// what a launch by bare id would otherwise go to the records for, and the only
+    /// answer at all where no record holds the id, so it travels out on the
+    /// [`Offer`] (see [`Offer::triple`]).
     triple: Option<WorkspaceId>,
     /// The workspace's own id, kept beside the tail because it is what every
     /// fallback falls back *to* — and a fallback that had to go looking for it
@@ -620,11 +633,12 @@ pub(crate) struct Chosen {
 
 /// What the picker settled.
 ///
-/// Four arms where Python has `Optional[str]`, because its `None` covers four
-/// different situations and two of them have something to say: an empty list is
-/// reported (`No workspaces found …`), and a run with no terminal cannot draw a
-/// picker at all. All three of the non-answers end the same way — Python prints the
-/// help and exits 1 — but which one happened is the caller's to say.
+/// Five arms where Python has `Optional[str]`, because its `None` covers several
+/// different situations and some of them have something to say: an empty list is
+/// reported (`No workspaces found …`), and a run with no terminal, or with no
+/// terminfo entry to draw on it with, cannot draw a picker at all. All four of the
+/// non-answers end the same way — Python prints the help and exits 1 — but which
+/// one happened is the caller's to say.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Pick {
     /// These workspaces, in the order skim handed the rows back. One entry always
@@ -640,6 +654,10 @@ pub(crate) enum Pick {
     /// pipe. Python's fzf said `inappropriate ioctl for device` and answered
     /// nothing; this answers the same nothing without the subprocess.
     NoTerminal,
+    /// There is a terminal, but no terminfo entry here that skim can draw on it
+    /// with, under `TERM` or under [`FALLBACK_TERM`]. The clause says why, for the
+    /// caller to finish with how to name the workspace instead.
+    Undrawable(String),
 }
 
 /// Offer these workspaces and wait for one — or, under [`Arity::Several`], any
@@ -655,7 +673,17 @@ pub(crate) fn pick(workspaces: &[Workspace], arity: Arity, cache_dir: &Path) -> 
     if !a_terminal_exists() {
         return Pick::NoTerminal;
     }
+    let swapped = match plan(
+        TermInfo::from_env(),
+        TermInfo::from_name(FALLBACK_TERM),
+        Was::read(),
+    ) {
+        Plan::Keep => None,
+        Plan::Swap { was, reason } => Some(DrawableTerm::swap(was, reason)),
+        Plan::Refuse { reason } => return Pick::Undrawable(reason),
+    };
     let rows = run_skim(&offering, arity);
+    drop(swapped);
     chosen(&offering.offers, rows)
 }
 
@@ -769,6 +797,134 @@ fn run_skim(offering: &Offering, arity: Arity) -> Vec<String> {
         .collect()
 }
 
+/// The `TERM` the picker is drawn under when the process's own names no terminfo
+/// entry skim can draw with.
+///
+/// It is what nearly every terminal emulator answers to, and nearly every terminfo
+/// database carries it. Not every one: with no database at all the `term` crate
+/// still answers for this name, with a built-in entry that cannot move the cursor,
+/// so it is held to [`drawable`] like any other name ([`plan`]).
+const FALLBACK_TERM: &str = "xterm-256color";
+
+/// Whether skim can draw the picker with this terminfo entry.
+///
+/// skim-tuikit writes every control sequence through the entry, and writes nothing
+/// for a capability the entry lacks (`Output::write_cap`), so a missing one is not
+/// an error but a screen that comes out wrong. `cup` is the one it cannot do
+/// without, since every row is placed with it. The `term` crate's built-in ANSI
+/// entry, which `TermInfo::from_name` returns for any `xterm*`, `screen*` or
+/// `tmux*` name that has no database entry behind it, holds colours and bold and no
+/// `cup`. The alternate screen (`smcup`) is not needed to draw: without it skim
+/// draws over the visible screen, which is still a picker. It is missed afterwards,
+/// though. An entry without `smcup` has no `rmcup` either, so nothing puts the old
+/// screen back when skim closes, and the picker's rows stay where they were drawn.
+fn drawable(entry: &TermInfo) -> bool {
+    entry.strings.contains_key("cup")
+}
+
+/// What `TERM` held when the picker was asked for.
+///
+/// Read once, with `var_os`, and used both for what the note says and for what is
+/// put back. `TermInfo::from_env` reads the variable with `env::var` instead, which
+/// answers nothing for bytes that are not UTF-8, so its `TermUnset` cannot be
+/// trusted to mean the variable is unset.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Was {
+    Unset,
+    Set(OsString),
+}
+
+impl Was {
+    fn read() -> Self {
+        std::env::var_os("TERM").map_or(Self::Unset, Self::Set)
+    }
+}
+
+/// What to do about `TERM` before skim runs.
+#[derive(Debug, PartialEq, Eq)]
+enum Plan {
+    /// The entry `TERM` names can draw the picker.
+    Keep,
+    /// Draw under [`FALLBACK_TERM`], give `reason` once the picker has closed, and
+    /// put back what `TERM` `was`.
+    Swap { was: Was, reason: String },
+    /// Neither the entry `TERM` names nor [`FALLBACK_TERM`]'s can draw the picker,
+    /// and `reason` says so, for the caller to finish with what to do instead.
+    Refuse { reason: String },
+}
+
+/// The [`Plan`] for two terminfo lookups: `current` for the `TERM` there is, which
+/// held what it `was`, and `fallback` for [`FALLBACK_TERM`].
+fn plan(current: term::Result<TermInfo>, fallback: term::Result<TermInfo>, was: Was) -> Plan {
+    if current.as_ref().is_ok_and(drawable) {
+        return Plan::Keep;
+    }
+    let missing = match &was {
+        Was::Unset => None,
+        Was::Set(name) => Some(format!(
+            "TERM={} names no terminfo entry here that can move the cursor",
+            name.to_string_lossy()
+        )),
+    };
+    if fallback.as_ref().is_ok_and(drawable) {
+        let reason = missing.unwrap_or_else(|| "TERM is unset".to_owned());
+        return Plan::Swap { was, reason };
+    }
+    let reason = match missing {
+        None => format!(
+            "TERM is unset, and {FALLBACK_TERM} names no terminfo entry here that can move \
+             the cursor"
+        ),
+        Some(missing) => format!("{missing}, and neither does {FALLBACK_TERM}"),
+    };
+    Plan::Refuse { reason }
+}
+
+/// A `TERM` swapped for [`FALLBACK_TERM`] while skim runs, put back on drop.
+///
+/// skim's terminal setup looks up the terminfo entry `TERM` names and unwraps the
+/// answer (`Skim::run_with`), so a real terminal with `TERM` unset, or naming an
+/// entry this machine lacks (a terminal's own name inside a container without it),
+/// panicked before drawing a row. skim takes no terminfo of its own, so the
+/// variable is the only thing that can be changed. It is put back so that the
+/// session a pick goes on to open inherits the user's `TERM`, not this one.
+struct DrawableTerm {
+    was: Was,
+    /// Why the swap was made, said once the picker has given the screen back.
+    reason: String,
+}
+
+impl DrawableTerm {
+    /// Put [`FALLBACK_TERM`] in `TERM` until this is dropped, and then what it
+    /// `was`.
+    fn swap(was: Was, reason: String) -> Self {
+        // Safety: `set_var` races only a concurrent `getenv` or `setenv`. Nothing
+        // else runs in this process now but the runner's pipe readers, which only
+        // `read`, and skim has not started its threads yet.
+        unsafe { std::env::set_var("TERM", FALLBACK_TERM) };
+        Self { was, reason }
+    }
+}
+
+impl Drop for DrawableTerm {
+    fn drop(&mut self) {
+        // After skim, not before: a line written first is on the screen the picker
+        // covers, and it would read as the reason nothing was drawn.
+        eprintln!(
+            "{}, so the picker was drawn as {FALLBACK_TERM}.",
+            self.reason
+        );
+        // Safety: as in `swap`. `Skim::run_with` has returned, and joined its
+        // input thread, by the time this runs.
+        unsafe {
+            match &self.was {
+                Was::Set(before) => std::env::set_var("TERM", before),
+                Was::Unset => std::env::remove_var("TERM"),
+            }
+        }
+    }
+}
+
 /// The offers as skim items, each carrying its own position as the item index.
 fn rows_of(offers: &[Offer]) -> Vec<Arc<dyn SkimItem>> {
     offers
@@ -826,6 +982,160 @@ impl SkimItem for Row {
 
     fn set_index(&mut self, index: usize) {
         self.index = index;
+    }
+}
+
+/// What [`choose`] settled.
+///
+/// Four arms, because a caller does a different thing for each: a row maps back
+/// to the value the caller offered, typed text is a value nobody offered, a
+/// cancel ends the caller's run, and no terminal means there was nobody to ask.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Choice {
+    /// The row at this position in the slice [`choose`] was given.
+    Row(usize),
+    /// Enter on a query that matched no row: the query, trimmed. Never empty.
+    Typed(String),
+    /// Esc or Ctrl-C. In skim these are keys, not signals, so the caller gets
+    /// the cancel as an answer and has to act on it itself.
+    Cancelled,
+    /// No terminal to draw on. skim would abort the process here, so it is not
+    /// entered.
+    NoTerminal,
+}
+
+/// Offer `rows` under `header` and wait for one, or for text that is none of them.
+///
+/// Exported for `dla`, whose model and effort pickers are this with rows `dla`
+/// builds. The same skim and the same layout as the workspace picker, with two
+/// differences. Matching is **exact** (substring), not fuzzy: a query is often a
+/// name that is not in the list yet, and fuzzy matching finds a listed row for
+/// almost any query, so Enter would take that row instead of what was typed. And
+/// a query that matches no row is an answer, [`Choice::Typed`].
+///
+/// Exact matching still leaves a query that is a substring of a row, such as
+/// `gpt-5.5` beside a listed `gpt-5.5-codex`, and Enter takes that row. Alt-Enter
+/// ([`AS_TYPED_KEY`]) takes the query as typed whatever it matches, and the
+/// caller's header is what says so.
+pub fn choose(header: &str, rows: &[String]) -> Choice {
+    if !a_terminal_exists() || !a_drawable_size(terminal_size()) {
+        return Choice::NoTerminal;
+    }
+    // The workspace picker's `TERM` check, for the same panic: a `TERM` skim cannot
+    // draw with is swapped for [`FALLBACK_TERM`] while the chooser is up, and with
+    // no usable entry at all the chooser is skipped. The caller then goes on
+    // without it, as it does with no terminal.
+    let swapped = match plan(
+        TermInfo::from_env(),
+        TermInfo::from_name(FALLBACK_TERM),
+        Was::read(),
+    ) {
+        Plan::Keep => None,
+        Plan::Swap { was, reason } => Some(DrawableTerm::swap(was, reason)),
+        Plan::Refuse { .. } => return Choice::NoTerminal,
+    };
+    let (tx, rx): (SkimItemSender, SkimItemReceiver) = unbounded();
+    for (index, label) in rows.iter().enumerate() {
+        let row: Arc<dyn SkimItem> = Arc::new(Row {
+            label: label.clone(),
+            index,
+        });
+        if tx.send(row).is_err() {
+            break;
+        }
+    }
+    drop(tx);
+    let output = Skim::run_with(&choose_options(header), Some(rx));
+    drop(swapped);
+    let Some(output) = output else {
+        return Choice::Cancelled;
+    };
+    let picked = output.selected_items.first().map(|item| item.get_index());
+    let accepted = match &output.final_event {
+        Event::EvActAccept(Some(key)) if key == AS_TYPED_KEY => Accepted::AsTyped,
+        _ => Accepted::Enter,
+    };
+    choice_of(output.is_abort, &output.query, picked, rows.len(), accepted)
+}
+
+/// The key that takes a [`choose`] query as typed, in skim's key names.
+const AS_TYPED_KEY: &str = "alt-enter";
+
+/// Which key accepted the chooser.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Accepted {
+    /// Enter: the row under the cursor, or the query where no row matched.
+    Enter,
+    /// [`AS_TYPED_KEY`]: the query, whatever row is under the cursor.
+    AsTyped,
+}
+
+/// The terminal's size as rows and columns, or `None` if it cannot be read.
+fn terminal_size() -> Option<(u16, u16)> {
+    use std::os::fd::AsRawFd as _;
+    let tty = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open("/dev/tty")
+        .ok()?;
+    let mut size = libc::winsize {
+        ws_row: 0,
+        ws_col: 0,
+        ws_xpixel: 0,
+        ws_ypixel: 0,
+    };
+    // SAFETY: TIOCGWINSZ fills one `winsize` this scope owns, on a descriptor it
+    // owns; the file is closed at the end of the scope either way.
+    let read = unsafe { libc::ioctl(tty.as_raw_fd(), libc::TIOCGWINSZ, &mut size) };
+    (read == 0).then_some((size.ws_row, size.ws_col))
+}
+
+/// Whether skim can draw in a terminal of this size.
+///
+/// A pty a program opened without setting a size is 0 by 0, and skim subtracts
+/// from the size with no check and panics (`attempt to subtract with overflow`,
+/// skim-tuikit 0.6.6). A size that cannot be read is let through: skim reads it
+/// its own way, and the panic is only known for the zero size.
+fn a_drawable_size(size: Option<(u16, u16)>) -> bool {
+    size.is_none_or(|(rows, columns)| rows > 0 && columns > 0)
+}
+
+/// The options [`choose`] draws with. A function so a test can read them.
+fn choose_options(header: &str) -> SkimOptions {
+    SkimOptions {
+        exact: true,
+        no_sort: true,
+        // See `skim_options`: the layout by name, because `reverse: true` is only
+        // expanded by a `build` that `run_with` never calls.
+        layout: String::from("reverse"),
+        header: Some(header.to_owned()),
+        expect: vec![AS_TYPED_KEY.to_owned()],
+        ..Default::default()
+    }
+}
+
+/// What skim's answer means. Split from [`choose`] because it is the part a test
+/// can reach without a terminal.
+///
+/// An index outside `rows` is read as no row, and a query of only spaces as no
+/// query, so neither can turn into a value nobody chose.
+fn choice_of(
+    aborted: bool,
+    query: &str,
+    picked: Option<usize>,
+    rows: usize,
+    accepted: Accepted,
+) -> Choice {
+    if aborted {
+        return Choice::Cancelled;
+    }
+    let picked = picked.filter(|_| accepted == Accepted::Enter);
+    if let Some(index) = picked.filter(|index| *index < rows) {
+        return Choice::Row(index);
+    }
+    match query.trim() {
+        "" => Choice::Cancelled,
+        typed => Choice::Typed(typed.to_owned()),
     }
 }
 
@@ -1983,6 +2293,172 @@ mod tests {
         assert_eq!(
             offering.offers[0].label, "blooop | devlaunch | main",
             "the short branch ends its line rather than paying the column's width"
+        );
+    }
+
+    #[test]
+    fn a_choice_is_the_row_taken_or_else_the_text_typed() {
+        assert_eq!(
+            choice_of(false, "op", Some(1), 3, Accepted::Enter),
+            Choice::Row(1)
+        );
+        assert_eq!(
+            choice_of(false, " claude-opus-5-5 ", None, 3, Accepted::Enter),
+            Choice::Typed("claude-opus-5-5".to_owned())
+        );
+        // Esc wins over whatever was under the cursor or in the query.
+        assert_eq!(
+            choice_of(true, "op", Some(1), 3, Accepted::Enter),
+            Choice::Cancelled
+        );
+        // Enter on nothing at all is no answer, not an empty value.
+        assert_eq!(
+            choice_of(false, "  ", None, 3, Accepted::Enter),
+            Choice::Cancelled
+        );
+        // A row skim invented is not one of ours.
+        assert_eq!(
+            choice_of(false, "x", Some(7), 3, Accepted::Enter),
+            Choice::Typed("x".to_owned())
+        );
+    }
+
+    #[test]
+    fn alt_enter_takes_the_query_even_where_it_matches_a_row() {
+        // `gpt-5.5` is a substring of the row `gpt-5.5-codex`, so the row is under
+        // the cursor. Enter takes the row; Alt-Enter takes what was typed.
+        assert_eq!(
+            choice_of(false, "gpt-5.5", Some(0), 1, Accepted::Enter),
+            Choice::Row(0)
+        );
+        assert_eq!(
+            choice_of(false, " gpt-5.5 ", Some(0), 1, Accepted::AsTyped),
+            Choice::Typed("gpt-5.5".to_owned())
+        );
+        // Alt-Enter on no text is no answer, and Esc still wins.
+        assert_eq!(
+            choice_of(false, " ", Some(0), 1, Accepted::AsTyped),
+            Choice::Cancelled
+        );
+        assert_eq!(
+            choice_of(true, "gpt-5.5", Some(0), 1, Accepted::AsTyped),
+            Choice::Cancelled
+        );
+        assert_eq!(choose_options("h").expect, ["alt-enter"]);
+    }
+
+    #[test]
+    fn the_chooser_matches_exactly_so_a_new_name_is_not_taken_for_an_old_one() {
+        let options = choose_options("Model for claude:");
+        assert!(options.exact);
+        assert!(!options.multi);
+        assert_eq!(options.layout, "reverse");
+        assert_eq!(options.header.as_deref(), Some("Model for claude:"));
+    }
+
+    #[test]
+    fn a_terminal_with_no_size_is_no_terminal_to_draw_a_chooser_on() {
+        assert!(a_drawable_size(Some((24, 80))));
+        assert!(a_drawable_size(None));
+        assert!(!a_drawable_size(Some((0, 0))));
+        assert!(!a_drawable_size(Some((24, 0))));
+    }
+
+    /// A terminfo entry holding exactly these string capabilities.
+    fn entry(capabilities: &[&'static str]) -> TermInfo {
+        TermInfo {
+            names: vec!["test".to_owned()],
+            bools: HashMap::new(),
+            numbers: HashMap::new(),
+            strings: capabilities
+                .iter()
+                .map(|capability| (*capability, b"\x1b[".to_vec()))
+                .collect(),
+        }
+    }
+
+    /// A database entry, as far as [`drawable`] reads one.
+    fn full() -> TermInfo {
+        entry(&[
+            "cup", "smcup", "rmcup", "clear", "el", "ed", "sgr0", "setaf",
+        ])
+    }
+
+    /// What `term` 0.7 answers for an `is_ansi` name with no database entry behind it
+    /// (`TermInfo::from_name`).
+    fn ansi_only() -> TermInfo {
+        entry(&["sgr0", "bold", "setaf", "setab"])
+    }
+
+    /// `TERM` set to `name`.
+    fn set(name: &str) -> Was {
+        Was::Set(name.into())
+    }
+
+    #[test]
+    fn an_entry_that_can_move_the_cursor_is_kept() {
+        assert_eq!(plan(Ok(full()), Ok(full()), set("xterm-kitty")), Plan::Keep);
+    }
+
+    #[test]
+    fn an_entry_that_cannot_move_the_cursor_is_swapped_for_one_that_can() {
+        assert_eq!(
+            plan(Ok(ansi_only()), Ok(full()), set("xterm-kitty")),
+            Plan::Swap {
+                was: set("xterm-kitty"),
+                reason: "TERM=xterm-kitty names no terminfo entry here that can move the cursor"
+                    .to_owned()
+            }
+        );
+    }
+
+    #[test]
+    fn an_unset_term_is_swapped_for_one_that_can_move_the_cursor() {
+        assert_eq!(
+            plan(Err(term::Error::TermUnset), Ok(full()), Was::Unset),
+            Plan::Swap {
+                was: Was::Unset,
+                reason: "TERM is unset".to_owned()
+            }
+        );
+    }
+
+    #[test]
+    fn a_fallback_that_cannot_move_the_cursor_is_refused_rather_than_named() {
+        assert_eq!(
+            plan(Ok(ansi_only()), Ok(ansi_only()), set("xterm-kitty")),
+            Plan::Refuse {
+                reason: "TERM=xterm-kitty names no terminfo entry here that can move the cursor, \
+                         and neither does xterm-256color"
+                    .to_owned()
+            }
+        );
+        assert_eq!(
+            plan(Err(term::Error::TermUnset), Ok(ansi_only()), Was::Unset),
+            Plan::Refuse {
+                reason: "TERM is unset, and xterm-256color names no terminfo entry here that can \
+                         move the cursor"
+                    .to_owned()
+            }
+        );
+    }
+
+    /// `TermInfo::from_env` reads `TERM` with `env::var`, which answers nothing for
+    /// bytes that are not UTF-8, so the lookup says `TermUnset` for a `TERM` that is
+    /// set. The note is about the variable, and the variable is set; so is what is
+    /// put back.
+    #[test]
+    fn a_term_that_is_not_utf8_is_named_rather_than_called_unset() {
+        use std::os::unix::ffi::OsStringExt as _;
+
+        let was = Was::Set(OsString::from_vec(b"xterm-\xff".to_vec()));
+        assert_eq!(
+            plan(Err(term::Error::TermUnset), Ok(full()), was.clone()),
+            Plan::Swap {
+                was,
+                reason: "TERM=xterm-\u{fffd} names no terminfo entry here that can move the cursor"
+                    .to_owned()
+            }
         );
     }
 }
