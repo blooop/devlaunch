@@ -963,6 +963,7 @@ fn render_workspace<'r>(
         verb,
         devcontainer,
         claude_profile,
+        from,
         recognised,
         resume,
     );
@@ -987,6 +988,7 @@ fn render_verb<'r>(
     verb: Verb,
     devcontainer: Option<&DevcontainerPath>,
     claude_profile: Option<&str>,
+    from: Option<&str>,
     recognised: Option<WorkspaceId>,
     resume: Option<AgentResume>,
 ) -> Ending {
@@ -1636,6 +1638,9 @@ impl refresh_stale::Refresher for Recreates<'_, '_, '_, '_> {
             workspace_id,
             &LaunchVerb::RecreateUnattended,
             None,
+            None,
+            // A recreate rebuilds a workspace that already has its branch: there
+            // is no branch left to cut, so no base to name.
             None,
             None,
             None,
