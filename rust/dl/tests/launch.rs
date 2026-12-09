@@ -1040,8 +1040,8 @@ fn a_path_spec_whose_directory_devpod_cannot_take_as_an_id_is_sent_the_id_devpod
     assert_eq!(
         up_argv(&world),
         format!(
-            "devpod up {{ROOT}}/foreign/My_Proj.v2 --id myproj-v2 --ide none --init-env \
-             DEVLAUNCH_WORKSPACE_ID=myproj-v2 {PIXI}"
+            "devpod up {{ROOT}}/foreign/My_Proj.v2 --id myproj-v2 {FALLBACK} --ide none \
+             --init-env DEVLAUNCH_WORKSPACE_ID=myproj-v2 {PIXI}"
         )
     );
 }
