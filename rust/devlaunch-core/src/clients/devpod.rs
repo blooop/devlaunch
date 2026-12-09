@@ -58,7 +58,8 @@ use std::time::Duration;
 
 use crate::json::JsonKind;
 use crate::runner::{
-    CapturedText, EnvSpec, Exit, Invocation, OsFailure, Outcome, Runner, SpawnSpec, StdinPlan,
+    CapturedText, EnvSpec, Exit, Heard, Invocation, OsFailure, Outcome, Runner, SpawnSpec,
+    StdinPlan,
 };
 use crate::timing;
 
@@ -279,6 +280,24 @@ pub(crate) fn run_watching(
 ) -> Result<Exit, NotRun> {
     let _span = timing::span(call.round_trip());
     ran(runner.watched(&call.spec(), on_line)).map(|(exit, ())| exit)
+}
+
+/// [`run_watching`], with the silences between devpod's lines timed as well.
+///
+/// For the launch's `up`, which goes quiet for minutes in a `postCreateCommand`
+/// and gave a reader no way to tell that from a hang (devlaunch#576). The lines
+/// are echoed and handed over exactly as `run_watching` does; a silence longer
+/// than `every` arrives as a [`Heard::Quiet`] with its age, measured from the last
+/// line on **either** stream. devpod logs its progress at `info`, which goes to
+/// stdout, so a timer on stderr alone never restarts and counts the whole `up`.
+pub(crate) fn run_watching_for_silence(
+    runner: &dyn Runner,
+    call: &Call,
+    every: Duration,
+    on_heard: &mut dyn FnMut(Heard<'_>),
+) -> Result<Exit, NotRun> {
+    let _span = timing::span(call.round_trip());
+    ran(runner.watched_for_silence(&call.spec(), every, on_heard)).map(|(exit, ())| exit)
 }
 
 /// Whether this is devpod saying it is blocked on a workspace's lock.

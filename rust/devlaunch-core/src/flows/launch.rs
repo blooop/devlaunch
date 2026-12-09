@@ -102,7 +102,7 @@ use crate::flows::repo_manager::EnsureRepoError;
 use crate::flows::session_manager;
 use crate::flows::workspace_clone::{self, PrepareColdError, WorkspaceCloneManager};
 use crate::notices::{Notices, Wrapped};
-use crate::runner::{EnvSpec, Exit, Runner};
+use crate::runner::{EnvSpec, Exit, Heard, Runner};
 use crate::shell;
 use crate::timing;
 
@@ -167,6 +167,13 @@ pub(crate) const WORKSPACE_ID_VAR: &str = "DEVLAUNCH_WORKSPACE_ID";
 /// rather than a hang. Not a knob: the failure it guards is already survivable —
 /// the refresh is best-effort and the shell arrives either way.
 pub(crate) const DOTFILES_ATTACH_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// How often a `devpod up` that has printed nothing is reported as still running.
+///
+/// Long enough that a launch which is talking never reaches it -- devpod's own
+/// steps are seconds apart -- and short enough that the five minutes
+/// devlaunch#576 measured read as ten lines rather than as none.
+pub(crate) const UP_QUIET_REPORT: Duration = Duration::from_secs(30);
 
 /// How long a cached copy of devpod's context options is believed.
 pub(crate) const CONTEXT_OPTIONS_TTL: Duration = Duration::from_secs(3600);
@@ -520,6 +527,14 @@ pub enum LaunchNotice {
     /// wait. Handed over *before* the blocking acquisition, which is the only
     /// moment at which "this run is now waiting" can be reported at all.
     WaitingForSiblingLaunch { workspace_id: String },
+    /// `devpod up` has printed nothing for this long and is still running.
+    ///
+    /// Said every [`UP_QUIET_REPORT`] while the silence lasts. The duration is
+    /// measured from the last line devpod wrote on either stream, so it is the
+    /// age of the step devpod is on and restarts when devpod moves to the next
+    /// one. That restart is what tells a long step from a wedged one
+    /// (devlaunch#576).
+    UpHasGoneQuiet { quiet: Duration },
     /// The launch lock could not be taken, so this `up` is unserialized. Nothing
     /// worth failing a launch over: serialization guards a race that may not even
     /// be happening.
@@ -2263,14 +2278,22 @@ fn up_under_stage(
         .unwrap_or(request.source)
         .to_owned();
     let mut lock_wait = devpod::LockWait::default();
-    let exit = devpod::run_watching(
+    let exit = devpod::run_watching_for_silence(
         runner,
         &Call::new(args)
             .leading_its_own_group()
             .whose_output_is_progress()
             .with_env(env)
             .quieting(context.load_warnings().clone()),
-        &mut |line| {
+        UP_QUIET_REPORT,
+        &mut |heard| {
+            let line = match heard {
+                Heard::Line(line) => line,
+                Heard::Quiet(quiet) => {
+                    notices.say(LaunchNotice::UpHasGoneQuiet { quiet });
+                    return;
+                }
+            };
             // Before the lock arm, and not behind `said`: these are the failure
             // being watched for, where the lock line is a wait that may resolve.
             if let Some(path) = devpod::names_a_missing_mount_source(line) {

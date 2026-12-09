@@ -478,6 +478,19 @@ pub enum DetachOutcome {
 /// alternative spelling, a `Sync` bound at each call site that needs it, puts the
 /// requirement in the callers rather than in the contract and lets an
 /// implementation exist that satisfies some callers and not others.
+/// What a [`Runner::watched_for_silence`] run hands its caller.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Heard<'a> {
+    /// A line the child wrote, on either stream, without its newline.
+    Line(&'a str),
+    /// The child has written nothing for this long and is still running.
+    ///
+    /// Measured from the last line rather than from the start of the call, so it
+    /// is the age of the step the child is on, and it restarts when the child
+    /// writes again (devlaunch#576).
+    Quiet(Duration),
+}
+
 pub trait Runner: Sync {
     /// Run to completion, reading both streams as text.
     fn capture(&self, spec: &SpawnSpec) -> Outcome<CapturedText>;
@@ -533,6 +546,27 @@ pub trait Runner: Sync {
     /// only approximately across the two, which is one pipe read after another
     /// and no worse than the terminal would have shown.
     fn watched(&self, spec: &SpawnSpec, on_line: &mut dyn FnMut(&str)) -> Outcome;
+
+    /// [`Runner::watched`], and the silences between lines timed as well.
+    ///
+    /// Each line on either stream is echoed exactly as `watched` echoes it and
+    /// handed over as [`Heard::Line`]. While the child writes nothing, a
+    /// [`Heard::Quiet`] arrives every `every`, carrying how long it has been since
+    /// the last line. Only something sitting on the read can time a silence: a
+    /// line callback that is not being called says nothing.
+    ///
+    /// Defaulted to `watched` with no silences reported, so a fake or a wrapper
+    /// that implements `watched` alone is complete. The timeout is the spec's as
+    /// before: a report does not push it back.
+    fn watched_for_silence(
+        &self,
+        spec: &SpawnSpec,
+        every: Duration,
+        on_heard: &mut dyn FnMut(Heard<'_>),
+    ) -> Outcome {
+        let _ = every;
+        self.watched(spec, &mut |line| on_heard(Heard::Line(line)))
+    }
 
     /// Start a child in a session of its own with null stdio, and do not wait.
     ///
@@ -671,41 +705,28 @@ impl Runner for ProcessRunner {
         // stdout stays the terminal's: devpod puts it into raw mode through
         // stdin/stdout and asks for a pty on that basis, so a pipe there changes
         // what devpod does. Only stderr is read, and the sink owns each line.
-        streamed(spec, Stdio::inherit(), &mut |_, line| on_stderr_line(line))
+        streamed(spec, Stdio::inherit(), None, &mut |event| {
+            if let Event::Line(_, line) = event {
+                on_stderr_line(line);
+            }
+        })
     }
 
     fn watched(&self, spec: &SpawnSpec, on_line: &mut dyn FnMut(&str)) -> Outcome {
-        // Both streams read, and each line put straight back where it came from
-        // before the caller sees it, so from the outside this is a passthrough
-        // that happened to be read -- except for a child whose stdout is a log,
-        // which leaves on stderr with the rest of it. `writeln!` on the locked
-        // handle rather than `println!`, which panics on a closed stdout --
-        // `dl ... | head` is an ordinary thing to type -- where a build that goes
-        // on printing into a pipe nobody reads should lose the line and not the
-        // launch.
-        let stdout_is_log = spec.stdout_is_log;
-        streamed(spec, Stdio::piped(), &mut |stream, line| {
-            use std::io::Write as _;
-            if spec
-                .quiet_lines
-                .iter()
-                .any(|quiet| line.contains(quiet.as_str()))
-            {
+        echoed(spec, None, &mut |heard| {
+            if let Heard::Line(line) = heard {
                 on_line(line);
-                return;
             }
-            match stream {
-                Stream::Stdout if !stdout_is_log => {
-                    let mut out = std::io::stdout().lock();
-                    let _ = writeln!(out, "{line}");
-                }
-                Stream::Stdout | Stream::Stderr => {
-                    let mut err = std::io::stderr().lock();
-                    let _ = writeln!(err, "{line}");
-                }
-            }
-            on_line(line);
         })
+    }
+
+    fn watched_for_silence(
+        &self,
+        spec: &SpawnSpec,
+        every: Duration,
+        on_heard: &mut dyn FnMut(Heard<'_>),
+    ) -> Outcome {
+        echoed(spec, Some(every), on_heard)
     }
 
     fn detach(&self, what: &Invocation) -> DetachOutcome {
@@ -745,6 +766,59 @@ impl Runner for ProcessRunner {
             },
         }
     }
+}
+
+/// The body of [`Runner::watched`] and [`Runner::watched_for_silence`]: every
+/// line echoed back where it belongs and handed over, and with `quiet_every`
+/// set, the silences between lines reported too.
+fn echoed(
+    spec: &SpawnSpec,
+    quiet_every: Option<Duration>,
+    on_heard: &mut dyn FnMut(Heard<'_>),
+) -> Outcome {
+    // Both streams read, and each line put straight back where it came from
+    // before the caller sees it, so from the outside this is a passthrough
+    // that happened to be read -- except for a child whose stdout is a log,
+    // which leaves on stderr with the rest of it. `writeln!` on the locked
+    // handle rather than `println!`, which panics on a closed stdout --
+    // `dl ... | head` is an ordinary thing to type -- where a build that goes
+    // on printing into a pipe nobody reads should lose the line and not the
+    // launch.
+    let stdout_is_log = spec.stdout_is_log;
+    streamed(spec, Stdio::piped(), quiet_every, &mut |event| {
+        use std::io::Write as _;
+        let (stream, line) = match event {
+            Event::Line(stream, line) => (stream, line),
+            Event::Quiet(quiet) => return on_heard(Heard::Quiet(quiet)),
+        };
+        if spec
+            .quiet_lines
+            .iter()
+            .any(|quiet| line.contains(quiet.as_str()))
+        {
+            on_heard(Heard::Line(line));
+            return;
+        }
+        match stream {
+            Stream::Stdout if !stdout_is_log => {
+                let mut out = std::io::stdout().lock();
+                let _ = writeln!(out, "{line}");
+            }
+            Stream::Stdout | Stream::Stderr => {
+                let mut err = std::io::stderr().lock();
+                let _ = writeln!(err, "{line}");
+            }
+        }
+        on_heard(Heard::Line(line));
+    })
+}
+
+/// What [`streamed`] hands its caller.
+enum Event<'a> {
+    /// A line from one of the piped streams, without its newline.
+    Line(Stream, &'a str),
+    /// Nothing from any pipe for this long; see [`Heard::Quiet`].
+    Quiet(Duration),
 }
 
 /// Why a session's wait for the next stderr line ended.
@@ -864,7 +938,12 @@ fn pump(
 /// keep the group the interrupt drain `killpg`s or it is the very orphan that
 /// drain exists to kill (devlaunch#304). The interactive `ssh -t` sets nothing
 /// and stays in ours, for the SIGTTIN reason `passthrough` gives.
-fn streamed(spec: &SpawnSpec, stdout: Stdio, on_line: &mut dyn FnMut(Stream, &str)) -> Outcome {
+fn streamed(
+    spec: &SpawnSpec,
+    stdout: Stdio,
+    quiet_every: Option<Duration>,
+    on_event: &mut dyn FnMut(Event<'_>),
+) -> Outcome {
     let own_group = if spec.own_group {
         OwnGroup::Yes
     } else {
@@ -892,11 +971,27 @@ fn streamed(spec: &SpawnSpec, stdout: Stdio, on_line: &mut dyn FnMut(Stream, &st
 
     let deadline = spec.timeout.map(|limit| Instant::now() + limit);
     let mut timed_out = false;
+    // When a pipe last gave a line, which is what a silence is measured from --
+    // not the start of the call. It restarts at every line, so a step that takes
+    // five minutes reads as five minutes and a child that talks is never reported.
+    let mut last_spoke = Instant::now();
+    // Kept apart from `last_spoke`: a report does not make the child speak, so a
+    // tick measured from `last_spoke` would be in the past the moment it fired and
+    // every read after it would return at once. Each report pushes this forward.
+    let mut next_report = quiet_every.map(|every| last_spoke + every);
     loop {
-        let received = match deadline {
+        // The nearer of the two clocks. Which one it was is read off the clock
+        // afterwards, so a report due in the same instant as the deadline still
+        // lets the deadline kill the child.
+        let wake = match (deadline, next_report) {
+            (None, None) => None,
+            (Some(at), None) | (None, Some(at)) => Some(at),
+            (Some(deadline), Some(report)) => Some(deadline.min(report)),
+        };
+        let received = match wake {
             None => lines.recv().map_err(|_| Waited::Closed),
-            Some(deadline) => {
-                let left = deadline.saturating_duration_since(Instant::now());
+            Some(wake) => {
+                let left = wake.saturating_duration_since(Instant::now());
                 lines.recv_timeout(left).map_err(|error| match error {
                     mpsc::RecvTimeoutError::Timeout => Waited::Elapsed,
                     mpsc::RecvTimeoutError::Disconnected => Waited::Closed,
@@ -904,11 +999,21 @@ fn streamed(spec: &SpawnSpec, stdout: Stdio, on_line: &mut dyn FnMut(Stream, &st
             }
         };
         match received {
-            Ok((stream, line)) => on_line(stream, &line),
+            Ok((stream, line)) => {
+                last_spoke = Instant::now();
+                next_report = quiet_every.map(|every| last_spoke + every);
+                on_event(Event::Line(stream, &line));
+            }
             Err(Waited::Closed) => break,
             Err(Waited::Elapsed) => {
-                timed_out = true;
-                break;
+                if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+                    timed_out = true;
+                    break;
+                }
+                // From now rather than from the report that was due, so a slow
+                // caller delays the next one instead of banking a backlog.
+                next_report = quiet_every.map(|every| Instant::now() + every);
+                on_event(Event::Quiet(last_spoke.elapsed()));
             }
         }
     }

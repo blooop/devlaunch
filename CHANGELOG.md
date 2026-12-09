@@ -9,6 +9,36 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **A `devpod up` that has gone quiet says so, every 30 seconds, with the number
+  going up.** A cold launch spends minutes on a single `postCreateCommand` step
+  and said nothing while it did. Measured on one host: two consecutive lines
+  **5m01s apart**, with nothing in between to say the launch was alive, which
+  step it was on, or how long that step had been running (#576).
+
+  ```
+  11:42:52  Pixi task (ui-install-locked): npm --prefix frontend ci
+  Still working: devpod has printed nothing for 30s.
+  Still working: devpod has printed nothing for 1m00s.
+  ...
+  11:47:53  added 585 packages in 5m
+  ```
+
+  **The measurement restarts at every line devpod writes, on either stream**, so
+  it is the age of the step devpod is on and not the age of the launch. Its
+  restarting is what tells a long step from a wedged one. devpod logs its
+  progress at `info`, which goes to stdout, so a timer on stderr alone would never
+  restart; the launch already reads both streams for the lock line (#600), and the
+  timer sits on that read. The five minutes above are the repository's own
+  `postCreateCommand`, not devlaunch's work.
+
+  Written as whole lines rather than one refreshed in place, because `dl` echoes
+  devpod's output but does not compose it, and a whole line also survives stderr
+  being a file (CI, and the log `dla`'s background boot replays).
+
+  `devlaunch_runner::Runner` gains a defaulted method, `watched_for_silence`, and
+  the type it reports through, `Heard`. A `Runner` written out of tree needs no
+  change: the default hands every line over and never reports a silence.
+
 - **`dl --herdr-setup` sets up a whole machine for Herdr, with no dotfiles.** Besides the
   pane shell, it now installs a CPU, memory and disk segment for the tab bar and the
   agent-queue plugin (linked, with its startup hook run once), merges devlaunch's keymap,
