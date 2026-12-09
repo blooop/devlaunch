@@ -35,6 +35,7 @@
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
+use crate::json::JsonKind;
 use crate::osext::system_words;
 
 /// The directory devpod keeps its own records in.
@@ -132,6 +133,116 @@ impl DevpodHome {
             .join("workspaces")
             .join(workspace_id)
             .join("workspace.lock")
+    }
+
+    /// devpod's agent-side directories, one per context, each holding one
+    /// directory per workspace.
+    fn agent_contexts(&self) -> PathBuf {
+        self.root.join("agent").join("contexts")
+    }
+
+    /// Whether any context still holds a record for this workspace.
+    ///
+    /// Every context rather than [`Self::sole_context_holding`]'s single answer,
+    /// because the caller asks the opposite question: whether devpod has *no*
+    /// workspace by this id anywhere, so that nothing on the machine can still
+    /// claim the containers that name it. Two contexts holding it is
+    /// [`RecordPresence::Held`].
+    ///
+    /// Only "not found", for the `contexts` directory or for every record path
+    /// under it, is [`RecordPresence::Absent`]. Anything else that would not
+    /// read (a directory dl may not search, an entry the listing could not
+    /// return) is [`RecordPresence::Unknown`]: a record may be there. A context
+    /// name that is not UTF-8 is read like any other, by its bytes.
+    pub(crate) fn record_presence(&self, workspace_id: &str) -> RecordPresence {
+        let contexts = match std::fs::read_dir(self.contexts()) {
+            Ok(contexts) => contexts,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return RecordPresence::Absent;
+            }
+            Err(_) => return RecordPresence::Unknown,
+        };
+        let mut unknown = false;
+        for context in contexts {
+            let Ok(context) = context else {
+                unknown = true;
+                continue;
+            };
+            let record = context
+                .path()
+                .join("workspaces")
+                .join(workspace_id)
+                .join("workspace.json");
+            match std::fs::metadata(&record) {
+                Ok(_) => return RecordPresence::Held,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(_) => unknown = true,
+            }
+        }
+        if unknown {
+            RecordPresence::Unknown
+        } else {
+            RecordPresence::Absent
+        }
+    }
+
+    /// The workspace id whose devpod agent-side directory `path` is inside,
+    /// under any context, or nothing when it is inside none.
+    ///
+    /// devpod writes its compose override for a workspace there
+    /// (`.docker-compose/docker-compose.devcontainer.containerFeatures-*.yml`), and
+    /// compose records that file in the `config_files` label of every container
+    /// the project makes. So the label names the workspace *by id*, whatever uid
+    /// devpod gave the project, which is the one handle a container keeps after
+    /// devpod has forgotten it.
+    pub(crate) fn agent_dir_owner<'p>(&self, path: &'p Path) -> Option<&'p std::ffi::OsStr> {
+        let rest = path.strip_prefix(self.agent_contexts()).ok()?;
+        let mut components = rest.components().skip(1);
+        if components.next()?.as_os_str() != "workspaces" {
+            return None;
+        }
+        match components.next()? {
+            std::path::Component::Normal(id) => Some(id),
+            _ => None,
+        }
+    }
+
+    /// The local folders of every workspace devpod holds a record for, or
+    /// nothing when any record, or the walk to it, would not read.
+    ///
+    /// A record whose source is not a local folder (a git source devpod cloned
+    /// itself) names no folder on this machine and is skipped. A record that is
+    /// there and would not read is not: it could name any folder, so the answer
+    /// is "unknown" rather than a list missing one.
+    pub(crate) fn held_local_folders(&self) -> Option<Vec<PathBuf>> {
+        let mut folders = Vec::new();
+        let Some(contexts) = read_dir_if_any(&self.contexts())? else {
+            return Some(folders);
+        };
+        for context in contexts {
+            let Some(workspaces) = read_dir_if_any(&context.ok()?.path().join("workspaces"))?
+            else {
+                continue;
+            };
+            for workspace in workspaces {
+                let record = workspace.ok()?.path().join("workspace.json");
+                let text = match std::fs::read_to_string(&record) {
+                    Ok(text) => text,
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                    Err(_) => return None,
+                };
+                let record: serde_json::Value = serde_json::from_str(&text).ok()?;
+                if let Some(folder) = record
+                    .get("source")
+                    .and_then(|source| source.get("localFolder"))
+                    .and_then(serde_json::Value::as_str)
+                    .filter(|folder| !folder.is_empty())
+                {
+                    folders.push(PathBuf::from(folder));
+                }
+            }
+        }
+        Some(folders)
     }
 
     /// devpod's record of a *completed* create for one workspace.
@@ -247,6 +358,112 @@ impl DevpodHome {
     }
 }
 
+/// Whether devpod holds a record for one workspace id, in any context.
+///
+/// Three arms, because "could not tell" must not read as "no": the one caller
+/// removes containers on [`Self::Absent`] alone.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RecordPresence {
+    /// A record is there, in at least one context.
+    Held,
+    /// No context holds one, and every place one could be said so.
+    Absent,
+    /// Some place a record could be would not read.
+    Unknown,
+}
+
+/// A directory's entries; `Some(None)` when it is not there, and nothing when
+/// it is there and would not read.
+fn read_dir_if_any(dir: &Path) -> Option<Option<std::fs::ReadDir>> {
+    match std::fs::read_dir(dir) {
+        Ok(entries) => Some(Some(entries)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Some(None),
+        Err(_) => None,
+    }
+}
+
+/// One devpod workspace record that devpod itself cannot load.
+///
+/// devpod skips such a record when it loads all workspaces, and says so on
+/// every `up`, `ssh` and `list` it runs (`could not load workspace: workspace=<id>,
+/// error=...`), so one damaged file repeats a warning on every dl call until
+/// someone removes it. Measured against devpod 0.26.1: `devpod delete --force
+/// <id>` cannot remove it either, it answers that the workspace is not found.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DamagedRecord {
+    /// The workspace id: the record's directory name, and the id devpod names.
+    pub workspace_id: String,
+    /// The `workspace.json` that would not load.
+    pub path: PathBuf,
+    /// What is wrong with it.
+    pub damage: Damage,
+}
+
+/// What is wrong with a [`DamagedRecord`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Damage {
+    /// The file has no bytes: most likely a devpod write that was cut short, since
+    /// devpod does not write it atomically.
+    Empty,
+    /// The file has bytes that are not JSON. `reason` is the parser's words.
+    NotJson { reason: String },
+    /// The file is JSON, but of this kind rather than an object, which devpod's
+    /// decoder refuses. Never `Object`, and never `Null`: devpod loads `null` as
+    /// an empty record without a warning, so dl does not name it.
+    NotAnObject { kind: JsonKind },
+}
+
+/// Every workspace record under `home` that devpod cannot load, in every context.
+///
+/// A free function rather than a method on [`DevpodHome`], because that type is
+/// part of the promised API and this answer is the binary's business.
+///
+/// "Cannot load" is read the way devpod reads it: the file is there and is not a
+/// JSON object, or `null`, which Go decodes into a record as nothing. A file dl
+/// may not read is left out rather than guessed at, and so
+/// is a workspace id that is not UTF-8, which no devpod line could name. Sorted
+/// by path, so the answer is the same on every call.
+pub fn damaged_records(home: &DevpodHome) -> Vec<DamagedRecord> {
+    let mut damaged = Vec::new();
+    let Ok(contexts) = std::fs::read_dir(home.contexts()) else {
+        return damaged;
+    };
+    for context in contexts.flatten() {
+        let Ok(workspaces) = std::fs::read_dir(context.path().join("workspaces")) else {
+            continue;
+        };
+        for workspace in workspaces.flatten() {
+            let Some(workspace_id) = workspace.file_name().to_str().map(str::to_owned) else {
+                continue;
+            };
+            let path = workspace.path().join("workspace.json");
+            let Ok(text) = std::fs::read_to_string(&path) else {
+                continue;
+            };
+            let damage = if text.trim().is_empty() {
+                Damage::Empty
+            } else {
+                match serde_json::from_str::<serde_json::Value>(&text) {
+                    Ok(serde_json::Value::Object(_) | serde_json::Value::Null) => continue,
+                    Ok(other) => Damage::NotAnObject {
+                        kind: JsonKind::of(&other),
+                    },
+                    Err(error) => Damage::NotJson {
+                        reason: error.to_string(),
+                    },
+                }
+            };
+            damaged.push(DamagedRecord {
+                workspace_id,
+                path,
+                damage,
+            });
+        }
+    }
+    damaged.sort_by(|left, right| left.path.cmp(&right.path));
+    damaged
+}
+
 /// Whether devpod finished creating a workspace, as far as its own records say.
 ///
 /// Three arms rather than a bool, for the reason [`crate::domain::workspace_state`]
@@ -314,6 +531,17 @@ pub(crate) fn sole_workspace_result(
     let context = home.sole_context_holding(workspace_id)?;
     let result = home.result(&context, workspace_id);
     result.is_file().then_some(result)
+}
+
+/// devpod's own record (`workspace.json`) for this workspace, when exactly one
+/// context holds it.
+pub(crate) fn sole_workspace_record(
+    devpod_home: Option<&DevpodHome>,
+    workspace_id: &str,
+) -> Option<PathBuf> {
+    let home = devpod_home?;
+    let context = home.sole_context_holding(workspace_id)?;
+    Some(home.record(&context, workspace_id))
 }
 
 /// Where this workspace's busy marker would be, if the context is unambiguous.
@@ -426,6 +654,36 @@ pub(crate) fn devpod_home_with(entries: &[(&str, &str, Option<()>)]) -> ScratchH
         }
     }
     ScratchHome { _dir: dir, home }
+}
+
+/// An empty record for one workspace under a context named by raw bytes, for
+/// the test that needs a context name that is not UTF-8.
+#[cfg(test)]
+pub(crate) fn record_under_context(
+    home: &DevpodHome,
+    context: &std::ffi::OsStr,
+    workspace_id: &str,
+) {
+    let dir = home
+        .contexts()
+        .join(context)
+        .join("workspaces")
+        .join(workspace_id);
+    std::fs::create_dir_all(&dir).expect("a record directory");
+    std::fs::write(dir.join("workspace.json"), "{}").expect("a record");
+}
+
+/// A file in devpod's agent-side directory for one workspace, where devpod
+/// writes its compose override. Not created: a container label names it whether
+/// or not it is still on disk.
+#[cfg(test)]
+pub(crate) fn agent_compose_file(home: &DevpodHome, context: &str, workspace_id: &str) -> PathBuf {
+    home.agent_contexts()
+        .join(context)
+        .join("workspaces")
+        .join(workspace_id)
+        .join(".docker-compose")
+        .join("docker-compose.devcontainer.containerFeatures-0.yml")
 }
 
 /// The `flock` devpod blocks on, created empty, for the one test that has to
@@ -628,6 +886,90 @@ mod tests {
             std::fs::read_to_string(&path).expect("still there"),
             r#"{"id": "ws", "source": "a string"}"#,
             "a source key dl cannot read is one it cannot safely replace"
+        );
+    }
+
+    /// A record with no bytes, and a record with bytes that are not JSON, are the
+    /// two damages devpod reports with `could not load workspace`. A good record
+    /// and a workspace directory with no record at all are not damage.
+    #[test]
+    fn an_empty_or_unparsable_record_is_named_and_a_good_one_is_not() {
+        let home = devpod_home_with(&[("default", "fine", Some(()))]);
+        let empty = home.record("default", "devlaunch-resume-6omv");
+        std::fs::create_dir_all(empty.parent().expect("a record directory"))
+            .expect("a record directory");
+        std::fs::write(&empty, "").expect("an empty record");
+        let garbled = home.record("work", "garbled");
+        std::fs::create_dir_all(garbled.parent().expect("a record directory"))
+            .expect("a record directory");
+        std::fs::write(&garbled, "{not json").expect("a garbled record");
+        std::fs::create_dir_all(home.workspace_dir("default", "no-record"))
+            .expect("a workspace directory with no record");
+
+        let damaged = damaged_records(&home);
+
+        assert_eq!(damaged.len(), 2, "{damaged:?}");
+        assert_eq!(
+            damaged[0],
+            DamagedRecord {
+                workspace_id: "devlaunch-resume-6omv".to_owned(),
+                path: empty,
+                damage: Damage::Empty,
+            }
+        );
+        assert_eq!(damaged[1].workspace_id, "garbled");
+        assert_eq!(damaged[1].path, garbled);
+        assert!(
+            matches!(&damaged[1].damage, Damage::NotJson { reason } if !reason.is_empty()),
+            "{:?}",
+            damaged[1].damage
+        );
+    }
+
+    /// JSON that is not an object is damage of its own kind: devpod's Go decoder
+    /// refuses an array, a string, a number or a bool with `cannot unmarshal`.
+    /// `null` is not damage: Go decodes it into a record as nothing at all, so
+    /// devpod loads it without a warning, and dl has no warning to name.
+    #[test]
+    fn json_that_is_not_an_object_is_named_and_null_is_not() {
+        let home = devpod_home_with(&[]);
+        for (workspace_id, text) in [
+            ("an-array", "[]"),
+            ("a-string", "\"x\""),
+            ("a-number", "1"),
+            ("a-bool", "true"),
+            ("a-null", " null\n"),
+        ] {
+            let record = home.record("default", workspace_id);
+            std::fs::create_dir_all(record.parent().expect("a record directory"))
+                .expect("a record directory");
+            std::fs::write(&record, text).expect("a record");
+        }
+
+        let named: Vec<(String, Damage)> = damaged_records(&home)
+            .into_iter()
+            .map(|record| (record.workspace_id, record.damage))
+            .collect();
+
+        assert_eq!(
+            named,
+            [
+                ("a-bool", JsonKind::Bool),
+                ("a-number", JsonKind::Number),
+                ("a-string", JsonKind::String),
+                ("an-array", JsonKind::Array),
+            ]
+            .map(|(id, kind)| (id.to_owned(), Damage::NotAnObject { kind }))
+        );
+    }
+
+    /// No devpod home at all is no damage, not a failure.
+    #[test]
+    fn a_devpod_home_with_nothing_in_it_has_no_damaged_records() {
+        let empty = tempfile::tempdir().expect("an empty home");
+        assert_eq!(
+            damaged_records(&DevpodHome::at(empty.path().join("absent"))),
+            []
         );
     }
 

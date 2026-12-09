@@ -7,6 +7,305 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.66.0] - 2026-12-09
+
+### Added
+
+- **`dl --claude-profiles --json` prints the profiles as JSON.** Each profile has its
+  `name`, whether it is the `default`, its `state` (`authed` or `not-logged-in`), its
+  `account`, the profiles it `sharesAccountWith`, and its `usageSnapshot`, so a tool can
+  read what a machine has without parsing the table
+  ([#650](https://github.com/blooop/devlaunch/pull/650)).
+
+### Fixed
+
+- **The placeholder agent socket gets a directory of its own.** On a host with no ssh
+  agent, `dl` put the placeholder `SSH_AUTH_SOCK` straight in its cache root, and
+  devpod chowns the whole directory of that socket after each `up`. An entry in the
+  cache that the container user could not chown failed the launch. The placeholder
+  now sits in a private directory that holds only the socket
+  ([#648](https://github.com/blooop/devlaunch/pull/648)).
+- **The check for unpushed work no longer asks git once per branch and remote ref.**
+  The check for unpushed work compared each local branch with each remote ref in a
+  separate `git rev-list`, so its cost grew with the square of the branches. It now
+  asks once per branch, with the same answer. On a kinisi_ros clone with 36 branches
+  that check fell from 146 `git` spawns and 20 s to 8 spawns and 0.5 s
+  ([#720](https://github.com/blooop/devlaunch/pull/720)).
+- **The squash rule no longer merges pairs that cannot pass.** It merged every
+  point of a branch into every remote ref it compares with, and on a kinisi_ros clone
+  one `dl --ls` row made 824 merges, none of which could pass. One `git rev-parse` of
+  the merge bases and one `git diff-tree` of the changed paths now rule those pairs out
+  first, and any failure of either merges every pair as before. On that clone the rule
+  fell from 18–20 s to 4–6 s, with the same answer
+  ([#721](https://github.com/blooop/devlaunch/pull/721)).
+
+## [0.65.0] - 2026-11-21
+
+### Added
+
+- **`dl` and `dla` keep an event log.** Each launch, session end, `stop`, `kill`, `rm`
+  and `prune` appends one JSON line to `$XDG_STATE_HOME/devlaunch/events.jsonl`
+  (`~/.local/state/devlaunch/events.jsonl` by default), with the start's seconds,
+  whether it was cold, and its stages. `dla` adds `aid_start` and `aid_end` lines.
+  `DEVLAUNCH_EVENTS=0` turns it off. A line that cannot be written never fails the
+  command. See [The event log](docs/performance.md#the-event-log)
+  ([#723](https://github.com/blooop/devlaunch/pull/723)).
+
+## [0.64.3] - 2026-11-18
+
+### Fixed
+
+- **`rm` and `kill` remove a workspace's compose volumes when its containers are gone.**
+  A workspace whose containers were already gone (`NotFound` in `dl --ls`) left its
+  `<uid>_bazel-output` and every other compose volume behind. `kill` now finds a compose
+  workspace's running containers by devpod's uid instead of by the workspace id. See
+  [Every other volume only the workspace used](docs/cleanup.md#every-other-volume-only-the-workspace-used)
+  for which volumes go. A volume that only the workspace id names now stays unless a
+  container of the current uid mounts it
+  ([#719](https://github.com/blooop/devlaunch/pull/719)).
+
+## [0.64.2] - 2026-10-31
+
+### Fixed
+
+- **Ctrl-C works at the shell again after a session that ends without cleaning up.**
+  Claude Code switches on xterm `modifyOtherKeys` and focus reports in the container.
+  When the session ended without its own reset reaching the terminal, both stayed on:
+  Ctrl-C reached bash as `ESC[27;5;99~`, so it typed `;5;99~` into the line instead of
+  cancelling it, and focus changes printed `^[[I` and `^[[O`. The restore `dl` writes
+  after every session now also turns off both modes
+  ([#718](https://github.com/blooop/devlaunch/pull/718)).
+
+## [0.64.1] - 2026-10-30
+
+### Added
+
+- **`docs/herdr.md` lists what `dl` and `dla` do in a herdr pane.** One page names each
+  herdr feature (the tab name, the pane shell, the editor split, restores, the in-container
+  report, `dl rmt`), what each one needs, and links to the detail in `docs/cli.md` and
+  `docs/workspace-tools.md`. The README gains a short herdr section that points at it
+  ([#717](https://github.com/blooop/devlaunch/pull/717)).
+
+### Fixed
+
+- **`dl --help` names `dl rmt`.** The help showed `rme` and never `rmt`. It now has a
+  `dl rmt` line in its examples and a paragraph that says what `rmt` does and when it
+  refuses ([#717](https://github.com/blooop/devlaunch/pull/717)).
+
+## [0.64.0] - 2026-10-25
+
+### Added
+
+- **`docs/dl-ready-repos.md` says how to convert a repository so `dl` opens it fast and
+  clean.** The target devcontainer shape, the tips and the blockers from the October 2026
+  sweep across blooop's repositories, with links to the dl fixes for the blockers dl had.
+
+### Changed
+
+- **The dev container image is Ubuntu 26.04 with pixi 0.83.0.** It builds `FROM
+  mcr.microsoft.com/devcontainers/base:3-ubuntu26.04` (was `ubuntu-24.04`, a tag Microsoft
+  stopped rebuilding in 2025) and pins pixi v0.83.0 (was v0.77.0), the pixi that now writes
+  `pixi.lock`. Five lifecycle tests that need a stale `origin/*` ref now set it themselves:
+  git 2.56, which the 26.04 image ships, moves the tracking ref on a push to the URL
+  `origin` names, and git 2.51 did not.
+
+### Fixed
+
+- **dl names a devpod record that devpod cannot load, once, instead of letting devpod
+  repeat its warning on every call.** An empty or garbled `workspace.json` under
+  devpod's home made devpod print `could not load workspace: workspace=<id>, ...` up to
+  four times on each `dl` call, and dl never said which record it was or how to clear
+  it. dl now prints one line on stderr that names the workspace and gives the
+  `rm -r <dir>` that clears it (`devpod delete --force` cannot: devpod answers that the
+  workspace is not found). It then drops devpod's matching lines from the `up`, the
+  `delete` and the session it forwards. The line shows on `--ls`, the picker and every
+  workspace verb (#705).
+
+  `devlaunch_runner::SpawnSpec` gains a public field, `quiet_lines`: lines a
+  `Runner::watched` run hands to its callback but does not echo. An out-of-tree
+  `Runner` that builds a `SpawnSpec` by struct literal must now name it, or end the
+  literal with `..Default::default()`; one built with `SpawnSpec::new` or `From`
+  needs nothing. One row of `devlaunch-runner/public-api.txt` moves.
+
+- **`dl rm` no longer counts the files devpod writes into a clone as work.** A
+  repository with no devcontainer config gets devpod's fallback saved as an untracked
+  `.devcontainer.json`, and an interrupted build of a config with features leaves
+  devpod's build files under `.devpod-internal/` in its build context (`.devcontainer/`
+  by default, the clone root for `"context": ".."`, the config's own folder for a
+  config in a subfolder). Either one made `rm` refuse the workspace without `--force`,
+  and `--ls --json` reported it as `wouldLose`. Both are now left out
+  of the check, the `.devcontainer.json` only while it holds devpod's one `image` key,
+  and `.devpod-internal` only as a folder at the clone root, in `.devcontainer/` or in
+  `.devcontainer/<name>/`, where devpod writes it. A `.devpod-internal` anywhere else
+  is still work ([#707](https://github.com/blooop/devlaunch/issues/707)).
+
+- **`[worktree] fallback_image` reaches devpod, and defaults to the shared image.** The
+  key in `config.toml` was parsed and read by nothing, so a repository with no
+  devcontainer config always opened on devpod's own `mcr.microsoft.com/devcontainers/base:ubuntu`.
+  A create now passes `devpod up --fallback-image`, with
+  `ghcr.io/blooop/python_template/devcontainer:latest` when the file sets nothing
+  ([#706](https://github.com/blooop/devlaunch/issues/706)).
+
+- **The dev container builds again on Ubuntu 26.04.** The docker-in-docker feature now sets
+  `"moby": false` and installs Docker CE from Docker's apt repo. Its default, Microsoft's
+  moby packages, has no `resolute` builds, and the feature stopped every build with
+  "The 'moby' option is not supported on ubuntu 'resolute'".
+
+- **A hostname that cannot be set no longer reads as a failed launch step.** `sudo
+  hostname` needs CAP_SYS_ADMIN, which Docker drops by default, so on most cold launches
+  dl printed `<id>: the hostname setup stage exited 1.`, as loud as a real stage failure.
+  dl now says `<id>: did not set the hostname (exit 1; setting it usually needs
+  CAP_SYS_ADMIN, which Docker drops by default), so the prompt keeps the container's own
+  hostname. Nothing else is affected.` A failure of the session-name or title stage, the
+  other two info-level stages, now also says that nothing else is affected (#704).
+
+- **The devcontainer image no longer trusts the compromised emSign ECC Root CA - G3.**
+  The base image's `ca-certificates` (20260601 on 26.04) still trusts the root whose
+  intermediates had their private keys cracked in October 2026 (CVE-2026-111943). The
+  image now upgrades `ca-certificates`, and the build fails if G3 is still there.
+
+## [0.63.2] - 2026-10-23
+
+### Fixed
+
+- **A delete keeps a volume that compose marks `external`.** Since 0.63.1, `rm`, `rme`,
+  `kill` and `--rm` removed a mounted volume whose name holds the workspace id or devpod's
+  uid as a whole part. A volume a compose file marks `external: true` (or
+  `external: { name: }`) has no compose label, so a shared external volume such as
+  `<id>-cache` went too. dl now reads the compose files that the containers name in their
+  `com.docker.compose.project.config_files` label, and the files they `include:`, and keeps
+  each external volume. If one of those files cannot be read or parsed, or names an
+  external volume or an included path with a `$VAR` or `${...}` variable, the delete
+  removes none of the volumes it read off the containers and says why.
+
+## [0.63.1] - 2026-10-22
+
+### Fixed
+
+- **A new workspace is trusted by Claude Code when the container has no `python3`.**
+  The trust stage merged `projects[<workspace>].hasTrustDialogAccepted` into the
+  `.claude.json` with `python3` inside the container, and the default image
+  (`ghcr.io/blooop/python_template/devcontainer`) has none, so every new workspace asked
+  "Do you trust the files in this folder?". The stage now only reports the workspace path
+  and its config directory, and `dl` does the merge on the host with `serde_json`. It
+  merges only where `docker inspect` shows that directory is your `$CLAUDE_CONFIG_DIR` or
+  `~/.claude` bind-mounted read-write, and only for the workspace folder devpod recorded,
+  which must be the clone's mount point or a folder under it, never your home directory,
+  a folder in it or above it, or `/`. The merge
+  keeps key order, indentation and file mode, writes a scratch file and renames it, and
+  follows a link only to another `.claude.json` inside the same directory. See docs/workspace-tools.md, "The trust
+  prompt, which is keyed on a path".
+- **A delete removes every named volume only that workspace used.** `rm`, `rme`, `kill` and
+  `--rm` used to remove two volumes named from fixed templates (`<basename>-pixi` and the
+  docker-in-docker one), so any other per-workspace volume, such as a compose named volume
+  over a build cache, outlived the workspace. Before `devpod delete`, dl now reads the named
+  volumes every container of the workspace mounts (the dev container and its compose
+  sidecars). After the delete it removes each one that no remaining container uses and that
+  is the workspace's own: compose made it for the workspace's project under compose's default
+  `<project>_<volume>` name, or its name holds the workspace id or devpod's uid as a whole
+  part. A name the devcontainer config spells literally (`team-tracker-pixi`) is shared and
+  stays, and so does a volume compose made under an explicit `name:`. A volume compose did
+  not make (`external: true`, or one created before compose ran) has no compose label, so
+  it stays only when its name holds neither the id nor the uid. Each removed volume is named;
+  one docker will not remove is a line, never a failed delete. A `kill` whose delete times
+  out removes no volume. `stop`, `up`, `recreate` and
+  `--refresh-stale` keep every volume.
+
+## [0.63.0] - 2026-10-22
+
+### Removed
+
+- **`aid` is gone, and `dla` is its only name** (#689). `dla` arrived in 0.60.0 as a second name for
+  `aid` (#679). It is now the program itself: the crate is `rust/dla`, `dla --version` answers
+  `dla <version>`, and every message, usage line and help text says `dla`. The wheel, the conda
+  package and `./dev.sh` (as `dla-next`) no longer ship an `aid` or an `aid-next`, and bash
+  completion no longer completes `aid`. A script that runs `aid` must run `dla` instead. The
+  two settings keep their names, `DEVLAUNCH_AID_AGENT` and `DEVLAUNCH_AID_REMOTE_CONTROL`, so a
+  shell that sets them needs no change, and so does the file of recent picks,
+  `<cache>/aid-recent.tsv`, so the pickers keep their recent choices. `./dev.sh` removes an
+  `aid-next` that an earlier run of it installed.
+
+## [0.62.1] - 2026-10-19
+
+### Fixed
+
+- **`rm`, `kill` and a launch remove the containers a forgotten workspace left running** (#682).
+  `devpod delete` finds a container only by the uid of the record it deletes, so a forced
+  delete whose `compose down` failed, or a record made again under a new uid, left the old
+  compose project up with nothing that owned it. Its fixed `container_name`s then failed every
+  later `up` of that workspace with `Conflict. The container name ... is already in use`.
+  Once devpod holds no record of the workspace, dl now removes every container whose compose
+  labels name devpod's directory for that id or the clone dl made, and names each one. A
+  workspace devpod still holds (or whose record dl cannot read), a local folder's own compose
+  projects, and any container that names another workspace's devpod directory or a folder
+  devpod holds as another workspace's source, are left alone.
+
+## [0.62.0] - 2026-10-16
+
+### Added
+
+- **`dl rmt` deletes the workspace a herdr tab is named after** (#685). A launch names its herdr tab
+  `repo@branch`, and the name stays after the session closes. Typed in that tab, `dl rmt` reads
+  the name with `herdr tab get`, finds the one workspace devpod lists with that name, prints its
+  id, deletes it with the guard `rm` has (`--force` as for `rm`), and then closes the tab by
+  hanging up its shell, as `rme` does. No workspace name and no selector. A tab name that
+  matches no workspace, or two, is refused, and the tab stays open.
+
+## [0.61.0] - 2026-10-16
+
+### Added
+
+- **`dl --ls` says which workspaces run an older image than their reference names** (#673).
+  A pull moves an image reference and leaves every running container on the image it was
+  created from, so long-lived workspaces drifted days behind and nothing said so. `dl --ls`
+  now prints one line under the table for each such workspace, naming the reference and
+  `dl <ws> recreate`, and `dl --ls --json` appends a `staleImage` key to its row. The check
+  reads devpod's `workspace_result.json` and asks docker for the container's image and the
+  reference's current one; where devpod built a derived image on top of the declared one,
+  it compares layers. Every doubt reads as current.
+- **`dl <ws> recreate` starts the agents it ends again, in the panes they held** (#673).
+  A recreate ended every agent session in the container, which is why a stale workspace
+  was left alone. In a herdr pane, the recreate now reads which panes hold a live agent in
+  the workspace and the line herdr saved to start each one again
+  (`dl <ws> -- ... claude ... --resume <uuid>`). Once the new container is up, it types
+  each line back into its pane with `herdr pane run`, and then attaches. For a pane that
+  will not take its line, it prints the line to run by hand. Outside herdr there is no
+  line to print, so it says that the recreate ends the agents and that `claude --resume`
+  in the new container picks a conversation up again. No failure here refuses the
+  recreate. See docs/cli.md, "A recreate starts the agents it ends again".
+- **`dl --refresh-stale` recreates the stale workspaces that are idle** (#673). It runs
+  the recreate above, with no attach, on each workspace `dl --ls` calls stale, so it can
+  run after the daily pull. It skips a workspace, and says why, when another `dl` is
+  launching it, a build runs in it, an agent (`claude`, `codex` or `gemini`) runs a
+  command in it or is not idle, or it holds an agent session `dl` cannot start again
+  (outside herdr, any agent session). It prints its plan first and a count last, checks
+  each workspace again just before its recreate, and exits 1 when a recreate failed.
+  See docs/cli.md, "`--refresh-stale`: recreate the stale workspaces that are
+  idle".
+
+## [0.60.1] - 2026-10-16
+
+### Changed
+
+- **A cold launch's setup pass starts one shell, not one per stage** (#678). Each stage (session
+  name, zellij, codex, title, onboarding, trust) ran in a nested `bash -c`, and every new
+  bash reads the image's `$BASH_ENV`. An image that points it at a heavy shell profile
+  (for example a ROS environment) can pay about 1.1s a read inside `devpod ssh`, so the
+  trip took about 11s. The stages now run in subshells of the pass
+  (`( eval '<script>' )`), which keep each stage's `exit`, `set -u` and parse errors to
+  itself as the nested bash did. Measured over six cold launches of such an image, the
+  setup trip went from 10.9s to 11.1s down to 6.7s to 6.9s.
+
+## [0.60.0] - 2026-10-16
+
+### Added
+
+- **`dla` is a second name for `aid`** (#679). It is easier to type: `dl` and one letter. It is the
+  same program, built from the same source, so it takes the same flags, prints the same
+  messages and answers `dla --version` as `aid <version>`. The wheel, the conda package and
+  `./dev.sh` (as `dla-next`) ship it, and bash completion treats it as `aid`. An existing
+  install gets `dla` completion after it runs `dl --install` again.
+
 ## [0.59.4] - 2026-10-05
 
 ### Fixed
