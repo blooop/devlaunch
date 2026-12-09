@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1795289954582,
+  "lastUpdate": 1796822775551,
   "repoUrl": "https://github.com/blooop/devlaunch",
   "entries": {
     "devlaunch launch stages": [
@@ -21566,6 +21566,93 @@ window.BENCHMARK_DATA = {
             "range": "± 0.556639",
             "unit": "s",
             "extra": "runs=5/5 wall=5.132324s v0.26.1, Linux-X64"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "blooop@gmail.com",
+            "name": "Austin Gregg-Smith",
+            "username": "blooop"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "a82505eb06b51a06aeb3fab94e77c32897ff7275",
+          "message": "Merge pull request #725 from blooop/dependabot/github_actions/prefix-dev/setup-pixi-0.11.3\n\nchore(deps): bump prefix-dev/setup-pixi from 0.11.2 to 0.11.3",
+          "timestamp": "2026-12-09T13:22:34Z",
+          "tree_id": "85cd0f21d9233dfb7487ef37ec13c32e8004b34c",
+          "url": "https://github.com/blooop/devlaunch/commit/a82505eb06b51a06aeb3fab94e77c32897ff7275"
+        },
+        "date": 1796822774507,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "warm / attach",
+            "value": 1.299309,
+            "range": "± 0.058413",
+            "unit": "s",
+            "extra": "runs=5/5 v0.26.1, Linux-X64"
+          },
+          {
+            "name": "warm / devpod-up",
+            "value": 0.334763,
+            "range": "± 0.012983",
+            "unit": "s",
+            "extra": "runs=5/5 v0.26.1, Linux-X64"
+          },
+          {
+            "name": "warm / host-prep",
+            "value": 0.000039,
+            "range": "± 0.000003",
+            "unit": "s",
+            "extra": "runs=5/5 v0.26.1, Linux-X64"
+          },
+          {
+            "name": "warm / total",
+            "value": 1.64081,
+            "range": "± 0.070639",
+            "unit": "s",
+            "extra": "runs=5/5 wall=1.642969s v0.26.1, Linux-X64"
+          },
+          {
+            "name": "cold-recreate / attach",
+            "value": 1.283863,
+            "range": "± 0.039604",
+            "unit": "s",
+            "extra": "runs=5/5 v0.26.1, Linux-X64"
+          },
+          {
+            "name": "cold-recreate / devpod-up",
+            "value": 4.168844,
+            "range": "± 0.342804",
+            "unit": "s",
+            "extra": "runs=5/5 v0.26.1, Linux-X64"
+          },
+          {
+            "name": "cold-recreate / host-prep",
+            "value": 0.270834,
+            "range": "± 0.113339",
+            "unit": "s",
+            "extra": "runs=5/5 v0.26.1, Linux-X64"
+          },
+          {
+            "name": "cold-recreate / tools",
+            "value": 2.931687,
+            "range": "± 0.171959",
+            "unit": "s",
+            "extra": "runs=5/5 v0.26.1, Linux-X64"
+          },
+          {
+            "name": "cold-recreate / total",
+            "value": 8.753528,
+            "range": "± 0.445726",
+            "unit": "s",
+            "extra": "runs=5/5 wall=8.755697s v0.26.1, Linux-X64"
           }
         ]
       }
