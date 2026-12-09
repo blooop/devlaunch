@@ -79,7 +79,7 @@ use crate::domain::metadata::{MetadataStorage, stored_as};
 use crate::domain::model::WorktreeInfo;
 use crate::domain::spec::{self, DevcontainerPath, SpecIdentity, WorkspaceSpec};
 use crate::domain::workspace_id::{
-    NamePart, UnsafeName, WorkspaceId, identity_of, validate_ref_name,
+    NamePart, UnsafeName, WorkspaceId, identity_of, path_workspace_id, validate_ref_name,
 };
 use crate::domain::workspace_state::NonEmpty;
 use crate::flows::agent_sessions;
@@ -4434,7 +4434,7 @@ pub fn plan(raw_spec: &str) -> Result<Plan, UnsafeName> {
         let workspace_id = match spec::identity(raw_spec)? {
             SpecIdentity::Workspace(id) => id,
             SpecIdentity::RepoLabel(label) => label,
-            SpecIdentity::PathLeaf(path) => path_leaf(path),
+            SpecIdentity::PathLeaf(path) => path_spec_id(path),
             SpecIdentity::ExistingName(name) => name.to_owned(),
         };
         return Ok(Plan::Creatable {
@@ -4449,7 +4449,7 @@ pub fn plan(raw_spec: &str) -> Result<Plan, UnsafeName> {
 
 /// The name devpod gives a path spec: the resolved directory's final component,
 /// made into the id devpod's own `ToID` makes of it
-/// ([`path_workspace_id`](crate::domain::workspace_id::path_workspace_id)).
+/// ([`path_workspace_id`]).
 ///
 /// The leaf alone is not an id: devpod refuses an explicit `--id` like
 /// `FIC_Interface` before it does anything else.
@@ -4460,7 +4460,7 @@ pub fn plan(raw_spec: &str) -> Result<Plan, UnsafeName> {
 /// lexically after expanding `~` and absolutizing: for every path that exists and
 /// holds no symlinked component the two agree, and for one that does not exist
 /// Python's answer is the lexical one too.
-fn path_leaf(path: &str) -> String {
+fn path_spec_id(path: &str) -> String {
     let expanded = match path.strip_prefix('~') {
         Some(rest) => match crate::osext::home_dir() {
             Some(home) => home.join(rest.trim_start_matches('/')),
@@ -4490,7 +4490,7 @@ fn path_leaf(path: &str) -> String {
         .last()
         // The filesystem root has no name, which is what Python's `.name` answers
         // for it: the empty string.
-        .map(|name| crate::domain::workspace_id::path_workspace_id(&name.to_string_lossy()))
+        .map(|name| path_workspace_id(&name.to_string_lossy()))
         .unwrap_or_default()
 }
 
