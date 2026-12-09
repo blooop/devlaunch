@@ -248,6 +248,7 @@ fn a_pushed_branch_with_a_clean_tree_holds_nothing_unsaved() {
         CloneState {
             branch: Some("feature".to_owned()),
             unsaved: Unsaved::NothingToLose,
+            cleared: Vec::new(),
         }
     );
 }
@@ -291,6 +292,212 @@ fn untracked_files_are_unsaved_too() {
     // An agent's scratch notes are not less lost for never having been added.
     let fixture = Fixture::new();
     let clone = fixture.clone();
+    write(&clone.join("notes.md"), "half a plan\n");
+
+    assert_eq!(
+        would_lose(&held(&clone)),
+        "1 uncommitted change(s) (notes.md)"
+    );
+}
+
+#[test]
+fn the_devcontainer_json_devpod_writes_for_its_fallback_is_not_work() {
+    // devlaunch#707. A repository with no devcontainer config gets devpod's
+    // fallback, and devpod saves it into the clone as an untracked
+    // `.devcontainer.json`. dl's own backend wrote it, so it stops no `rm`.
+    for written in [
+        r#"{"image":"mcr.microsoft.com/devcontainers/base:ubuntu"}"#,
+        r#"{"image":"ghcr.io/blooop/python_template/devcontainer:latest"}"#,
+    ] {
+        let fixture = Fixture::new();
+        let clone = fixture.clone();
+        write(&clone.join(".devcontainer.json"), written);
+
+        assert_eq!(held(&clone), Unsaved::NothingToLose, "{written}");
+    }
+}
+
+#[test]
+fn the_build_files_devpod_writes_for_features_are_not_work() {
+    // A devcontainer with `features` is built by devpod from a Dockerfile it
+    // writes into the clone, under `.devcontainer/.devpod-internal/`. Also
+    // devpod's, also not work (devlaunch#707).
+    let fixture = Fixture::new();
+    let clone = fixture.clone();
+    write(
+        &clone.join(".devcontainer/devcontainer.json"),
+        r#"{"image":"a:1"}"#,
+    );
+    commit(&clone, "a devcontainer");
+    git(&clone, &["push", "-q", "origin", "HEAD"]);
+    let internal = clone.join(".devcontainer/.devpod-internal");
+    write(&internal.join("Dockerfile-with-features"), "FROM a:1\n");
+    write(&internal.join("devcontainer-features.builtin.env"), "X=1\n");
+
+    assert_eq!(held(&clone), Unsaved::NothingToLose);
+}
+
+#[test]
+fn devpods_build_files_are_not_work_wherever_the_build_context_is() {
+    // devpod writes `.devpod-internal/` into the build context, which is the
+    // config's directory only by default. `"context": ".."` puts it at the clone
+    // root, and a config in a subfolder of `.devcontainer/` puts it in that
+    // subfolder.
+    for (config, text, internal) in [
+        (
+            ".devcontainer/devcontainer.json",
+            r#"{"build":{"dockerfile":"Dockerfile","context":".."},"features":{"x":{}}}"#,
+            ".devpod-internal",
+        ),
+        (
+            ".devcontainer.json",
+            r#"{"image":"a:1","features":{"x":{}}}"#,
+            ".devpod-internal",
+        ),
+        (
+            ".devcontainer/python/devcontainer.json",
+            r#"{"image":"a:1","features":{"x":{}}}"#,
+            ".devcontainer/python/.devpod-internal",
+        ),
+    ] {
+        let fixture = Fixture::new();
+        let clone = fixture.clone();
+        write(&clone.join(config), text);
+        commit(&clone, "a devcontainer");
+        git(&clone, &["push", "-q", "origin", "HEAD"]);
+        let internal = clone.join(internal);
+        write(&internal.join("Dockerfile-with-features"), "FROM a:1\n");
+        write(&internal.join("devcontainer-features.builtin.env"), "X=1\n");
+
+        assert_eq!(held(&clone), Unsaved::NothingToLose, "{config}");
+    }
+}
+
+#[test]
+fn devpods_build_files_in_an_untracked_devcontainer_directory_are_not_work() {
+    // A tracked root `.devcontainer.json` whose build context is a directory
+    // git tracks nothing in: devpod's build directory is then the only thing in
+    // an untracked `.devcontainer/`, which git reports as that one directory.
+    let fixture = Fixture::new();
+    let clone = fixture.clone();
+    write(
+        &clone.join(".devcontainer.json"),
+        r#"{"build":{"dockerfile":"Dockerfile","context":".devcontainer"},"features":{"x":{}}}"#,
+    );
+    commit(&clone, "a devcontainer");
+    git(&clone, &["push", "-q", "origin", "HEAD"]);
+    write(
+        &clone.join(".devcontainer/.devpod-internal/Dockerfile-with-features"),
+        "FROM a:1\n",
+    );
+
+    assert_eq!(held(&clone), Unsaved::NothingToLose);
+
+    // Anything else in that directory is somebody's, and the directory is kept.
+    write(&clone.join(".devcontainer/notes.md"), "mine\n");
+    assert_eq!(
+        would_lose(&held(&clone)),
+        "1 uncommitted change(s) (.devcontainer/)"
+    );
+}
+
+#[test]
+fn a_devpod_internal_folder_of_the_users_own_is_work() {
+    // Review of #711: the name is devpod's, but a folder by that name outside
+    // the places devpod writes it holds the user's files. A match that is too
+    // wide deletes them on a plain `rm`; one that is too narrow only refuses.
+    let fixture = Fixture::new();
+    let clone = fixture.clone();
+    write(&clone.join("notes/todo.md"), "tracked\n");
+    commit(&clone, "notes");
+    git(&clone, &["push", "-q", "origin", "HEAD"]);
+    write(&clone.join("notes/.devpod-internal/plan.md"), "mine\n");
+
+    assert_eq!(
+        would_lose(&held(&clone)),
+        "1 uncommitted change(s) (notes/.devpod-internal/)"
+    );
+}
+
+#[test]
+fn an_untracked_folder_that_holds_a_devpod_internal_elsewhere_is_work() {
+    // `newdir/` is untracked, so git reports it whole. Its `.devpod-internal`
+    // is not where devpod writes one, so the folder is the user's.
+    let fixture = Fixture::new();
+    let clone = fixture.clone();
+    write(&clone.join("newdir/.devpod-internal/plan.md"), "mine\n");
+
+    assert_eq!(
+        would_lose(&held(&clone)),
+        "1 uncommitted change(s) (newdir/)"
+    );
+}
+
+#[test]
+fn a_plain_file_named_devpod_internal_is_work() {
+    // devpod writes a folder. A file by that name is the user's, also where
+    // git lists every untracked file (`status.showUntrackedFiles=all`).
+    for path in [".devpod-internal", ".devcontainer/.devpod-internal"] {
+        let fixture = Fixture::new();
+        let clone = fixture.clone();
+        write(
+            &clone.join(".devcontainer/devcontainer.json"),
+            r#"{"image":"a:1"}"#,
+        );
+        commit(&clone, "a devcontainer");
+        git(&clone, &["push", "-q", "origin", "HEAD"]);
+        git(&clone, &["config", "status.showUntrackedFiles", "all"]);
+        write(&clone.join(path), "mine\n");
+
+        assert_eq!(
+            would_lose(&held(&clone)),
+            format!("1 uncommitted change(s) ({path})"),
+            "{path}"
+        );
+    }
+}
+
+#[test]
+fn a_devcontainer_json_that_says_more_than_an_image_is_work() {
+    // Anything beyond devpod's one key is somebody's edit, and kept.
+    let fixture = Fixture::new();
+    let clone = fixture.clone();
+    write(
+        &clone.join(".devcontainer.json"),
+        r#"{"image":"ubuntu:24.04","postCreateCommand":"make"}"#,
+    );
+
+    assert_eq!(
+        would_lose(&held(&clone)),
+        "1 uncommitted change(s) (.devcontainer.json)"
+    );
+}
+
+#[test]
+fn a_tracked_devcontainer_json_that_was_edited_is_work() {
+    // Only the untracked file is devpod's: a repository that commits a one-key
+    // `.devcontainer.json` and then has it edited has a real change.
+    let fixture = Fixture::new();
+    let clone = fixture.clone();
+    write(&clone.join(".devcontainer.json"), r#"{"image":"a:1"}"#);
+    commit(&clone, "a devcontainer");
+    git(&clone, &["push", "-q", "origin", "HEAD"]);
+    write(&clone.join(".devcontainer.json"), r#"{"image":"b:2"}"#);
+
+    assert_eq!(
+        would_lose(&held(&clone)),
+        "1 uncommitted change(s) (.devcontainer.json)"
+    );
+}
+
+#[test]
+fn devpods_devcontainer_json_beside_real_work_leaves_only_the_work() {
+    let fixture = Fixture::new();
+    let clone = fixture.clone();
+    write(
+        &clone.join(".devcontainer.json"),
+        r#"{"image":"mcr.microsoft.com/devcontainers/base:ubuntu"}"#,
+    );
     write(&clone.join("notes.md"), "half a plan\n");
 
     assert_eq!(
@@ -512,6 +719,8 @@ fn a_branch_the_remote_rebased_holds_nothing_unsaved_in_colour_too() {
 fn a_backup_made_before_the_remote_rebase_holds_nothing_unsaved() {
     // The shape that kept most of the old commits on a real host: a backup branch
     // with no upstream, whose copies are on *another* local branch's upstream.
+    // `origin/backup/before-rebase` is not there, so one of the ranges the copy
+    // rule asks about names no ref, and git has to drop that range alone.
     let fixture = Fixture::new();
     let clone = fixture.clone();
     git(&clone, &["branch", "backup/before-rebase"]);
@@ -821,10 +1030,11 @@ fn a_merge_that_dropped_a_deleted_side_branch_leaves_that_branch_counted() {
 }
 
 #[test]
-fn a_commit_and_its_revert_are_not_cleared_by_a_remote_that_moved() {
+fn the_squash_rule_does_not_clear_a_commit_and_its_revert_by_a_remote_that_moved() {
     // The branch changes nothing since it left `origin/feature`, so any merge of
     // it into `origin/feature` gives `origin/feature`'s tree. An empty change
-    // proves nothing, and the two commits stay counted.
+    // proves nothing, so the squash rule leaves the two commits counted. The
+    // revert rule is what clears them, and it is asked on its own here.
     let fixture = Fixture::new();
     let clone = fixture.clone();
     write(&clone.join("notes.txt"), "one\n");
@@ -836,8 +1046,21 @@ fn a_commit_and_its_revert_are_not_cleared_by_a_remote_that_moved() {
     commit(&mate, "mate");
     git(&mate, &["push", "-q", "origin", "feature"]);
     git(&clone, &["fetch", "-q", "origin"]);
+    let counted: Vec<String> = git(
+        &clone,
+        &["log", "--oneline", "feature", "--not", "--remotes"],
+    )
+    .lines()
+    .map(str::to_owned)
+    .collect();
+    assert_eq!(counted.len(), 2);
+    let runner = ProcessRunner::new();
 
-    assert_eq!(would_lose(&held(&clone)), "2 unpushed commit(s)");
+    assert_eq!(
+        squashed_onto_a_remote(&Git::new(&runner), &clone, &counted, &[]),
+        Vec::<String>::new()
+    );
+    assert_eq!(held(&clone), Unsaved::NothingToLose);
 }
 
 #[test]
@@ -1091,7 +1314,9 @@ fn the_squash_rule_makes_no_more_merges_than_its_budget() {
     // 32 branches, each on an upstream of its own with eight counted points:
     // each branch merges 8 points into 32 refs, 256 merges, so 16 branches fit
     // and the other 16 are not merged. The spawns grow with the branches, not
-    // with the merges.
+    // with the merges: a merged branch adds a `rev-parse` of its pairs' bases,
+    // which this fake answers with nothing, so no `diff-tree` follows and every
+    // pair is merged, as before the pairs were ruled out.
     let branches = 32;
     let at = |verb: &'static str| ["git", "--git-dir=/ws/.git", "--work-tree=/ws", verb];
     let listing: String = (0..branches)
@@ -1137,6 +1362,14 @@ fn the_squash_rule_makes_no_more_merges_than_its_budget() {
         .filter(|call| call.argv().iter().any(|arg| arg == "--stdin"))
         .count();
     assert_eq!(merged, MERGE_BUDGET / (LOOK_BACK * branches));
+    let bases = calls
+        .iter()
+        .filter(|call| call.argv().iter().any(|arg| arg.contains("...")))
+        .count();
+    assert_eq!(
+        bases, merged,
+        "one `rev-parse` of the bases per merged branch"
+    );
     assert!(
         calls.len() <= 3 * branches + 3,
         "{} spawns for {branches} branches",
@@ -1181,6 +1414,262 @@ fn a_change_measured_from_two_merge_bases_clears_nothing() {
         squashed_onto_a_remote(&Git::new(&two_bases), Path::new("/ws"), &counted, &[]),
         Vec::<String>::new()
     );
+}
+
+/// The one point [`scripted_squash`] counts, its remote ref's commit and their
+/// base, as `rev-parse` and `diff-tree` name them.
+const SQUASHED: &str = "a1b2c3d4e5f60718293a4b5c6d7e8f9012345678";
+const REF_AT: &str = "2222222222222222222222222222222222222222";
+const BASE_AT: &str = "3333333333333333333333333333333333333333";
+
+/// [`scripted_squash`] with a clean merge that gives the ref's tree, so a pair
+/// that is merged passes, and with `rev-parse` and `diff-tree` answering
+/// *bases* and *changed* for the pair before any merge.
+fn scripted_squash_ruled_by(bases: Response, changed: Response) -> ScriptedRunner {
+    let first = ScriptedRunner::new()
+        .with_script(
+            [
+                "git",
+                "--git-dir=/ws/.git",
+                "--work-tree=/ws",
+                "rev-parse",
+                &format!("refs/remotes/origin/feature...{SQUASHED}"),
+            ],
+            bases,
+        )
+        .with_script(
+            ["git", "--git-dir=/ws/.git", "--work-tree=/ws", "diff-tree"],
+            changed,
+        );
+    scripted_squash_after(
+        first,
+        Response::stdout("base\n"),
+        Response::stdout(""),
+        Response::stdout("remote-tree\n"),
+    )
+}
+
+/// How many merges *fake* was asked for, `--stdin` batches and single ones.
+fn merges(fake: &ScriptedRunner) -> usize {
+    fake.calls()
+        .iter()
+        .filter(|call| call.argv().iter().any(|arg| arg == "merge-tree"))
+        .count()
+}
+
+#[test]
+fn the_squash_rule_merges_no_pair_that_cannot_pass() {
+    // The cost this is about: on a kinisi_ros clone one `--ls` row made 824
+    // merges, none of which could pass. A pair ruled out before the merge is
+    // not merged at all.
+    let counted = ["a1b2c3d squashed".to_owned()];
+    let one_base = || Response::stdout(format!("{SQUASHED}\n{REF_AT}\n^{BASE_AT}\n"));
+    let ruled_out = [
+        (
+            Response::stdout(format!("{SQUASHED}\n{REF_AT}\n^{BASE_AT}\n^{SQUASHED}\n")),
+            Response::stdout(""),
+            "two merge bases",
+        ),
+        (
+            Response::stdout(format!("{SQUASHED}\n{REF_AT}\n")),
+            Response::stdout(""),
+            "no merge base",
+        ),
+        (
+            Response::stdout(format!("{SQUASHED}\n{REF_AT}\n^{REF_AT}\n")),
+            Response::stdout(""),
+            "a ref that changed nothing since the base",
+        ),
+        (
+            one_base(),
+            Response::stdout(format!(
+                "{SQUASHED}\0A\0later.txt\0{REF_AT}\0M\0notes.txt\0"
+            )),
+            "a point that changes a path the ref kept",
+        ),
+    ];
+    for (bases, changed, why) in ruled_out {
+        let fake = scripted_squash_ruled_by(bases, changed);
+        assert_eq!(
+            squashed_onto_a_remote(&Git::new(&fake), Path::new("/ws"), &counted, &[]),
+            Vec::<String>::new(),
+            "{why}"
+        );
+        assert_eq!(merges(&fake), 0, "{why}");
+    }
+
+    // The control: the ref changed the same path, so the pair is merged, and
+    // its pass clears the commit. The `diff-tree` answer above was read.
+    let same_path = scripted_squash_ruled_by(
+        one_base(),
+        Response::stdout(format!(
+            "{SQUASHED}\0A\0notes.txt\0{REF_AT}\0A\0notes.txt\0"
+        )),
+    );
+    assert_eq!(
+        squashed_onto_a_remote(&Git::new(&same_path), Path::new("/ws"), &counted, &[]),
+        vec![SQUASHED.to_owned()]
+    );
+    assert_eq!(merges(&same_path), 2, "the batch, then the question");
+
+    // **Every failure rules nothing out**: a refusal, or output in a shape this
+    // cannot read, from either git leaves the pair to be merged as before.
+    let failed = || Response::failed(128, "fatal: nope");
+    for (bases, changed, why) in [
+        (failed(), Response::stdout(""), "rev-parse refused"),
+        (
+            Response::stdout("tip-tree\n"),
+            Response::stdout(""),
+            "rev-parse unreadable",
+        ),
+        (one_base(), failed(), "diff-tree refused"),
+        (
+            one_base(),
+            Response::stdout("R100\0a\0b\0"),
+            "diff-tree unreadable",
+        ),
+    ] {
+        let fake = scripted_squash_ruled_by(bases, changed);
+        assert_eq!(
+            squashed_onto_a_remote(&Git::new(&fake), Path::new("/ws"), &counted, &[]),
+            vec![SQUASHED.to_owned()],
+            "{why}"
+        );
+        assert_eq!(merges(&fake), 2, "{why}");
+    }
+}
+
+#[test]
+fn a_point_that_changes_a_path_the_ref_kept_cannot_pass() {
+    let change = |change: Change, path: &str| PathChange {
+        change,
+        path: path.to_owned(),
+    };
+    let added = |path: &str| change(Change::Added, path);
+    let deleted = |path: &str| change(Change::Deleted, path);
+    let altered = |path: &str| change(Change::Altered, path);
+
+    // Paths the ref changed too are the merge's to decide.
+    assert!(!changes_a_path_the_ref_kept(
+        &[added("a.txt"), altered("src/b.rs"), deleted("c.txt")],
+        &[
+            added("a.txt"),
+            altered("src/b.rs"),
+            deleted("c.txt"),
+            added("d.txt")
+        ],
+    ));
+    // A path the ref left alone, whatever the point did to it, comes through
+    // the merge as the point has it.
+    for point in [added("later.txt"), altered("src/b.rs"), deleted("c.txt")] {
+        assert!(
+            changes_a_path_the_ref_kept(std::slice::from_ref(&point), &[added("a.txt")]),
+            "{point:?}"
+        );
+    }
+    // An empty change is no path at all; the merge rejects it elsewhere.
+    assert!(!changes_a_path_the_ref_kept(&[], &[added("a.txt")]));
+
+    // `merge.directoryRenames=true` moves a file added under a directory the
+    // ref renamed, so an added path under any directory the ref deleted a file
+    // from is left to the merge, however deep either one is.
+    let renamed_old = [deleted("old/sub/a.txt"), added("new/sub/a.txt")];
+    for point in ["old/new.txt", "old/sub/new.txt", "old/sub/deeper/new.txt"] {
+        assert!(
+            !changes_a_path_the_ref_kept(&[added(point)], &renamed_old),
+            "{point}"
+        );
+    }
+    // Only an added path: a file the point altered or deleted was there at the
+    // base, so a ref that renamed its directory deleted that very path.
+    assert!(changes_a_path_the_ref_kept(
+        &[altered("old/kept.txt")],
+        &renamed_old
+    ));
+    // And only under a directory the ref deleted from: not beside it, not in a
+    // directory whose name starts the same, and not at the top level, which
+    // cannot be renamed.
+    for point in ["older/new.txt", "new.txt", "olden.txt"] {
+        assert!(
+            changes_a_path_the_ref_kept(&[added(point)], &renamed_old),
+            "{point}"
+        );
+    }
+}
+
+#[test]
+fn real_git_answers_rule_out_pairs_before_any_merge() {
+    // The parsers against what git really prints, so a change of shape cannot
+    // quietly turn the rule off: an unreadable answer would merge every pair,
+    // and every one of these would come back `true`.
+    let fixture = Fixture::new();
+    let clone = fixture.clone();
+    three_commits(&clone);
+    squash_feature_into_main(&teammate(&fixture));
+    more_commits(&clone, 1);
+    git(&clone, &["fetch", "-q", "origin"]);
+    let tip = git(&clone, &["rev-parse", "feature"]);
+    let squashed = git(&clone, &["rev-parse", "feature~1"]);
+    let main = RemoteRef::of("origin", "main");
+    let feature = RemoteRef::of("origin", "feature");
+
+    let runner = ProcessRunner::new();
+    let git = Git::new(&runner);
+    let merge = git
+        .text_merge(&clone)
+        .said()
+        .flatten()
+        .expect("the clone merges as text");
+    let ref_trees = HashMap::new();
+    let mut asked = Asked {
+        git: &git,
+        clone: &clone,
+        merge: &merge,
+        ref_trees: &ref_trees,
+        merges_left: MERGE_BUDGET,
+        could_pass: HashMap::new(),
+    };
+    let pairs = [
+        (tip.as_str(), &main),
+        (squashed.as_str(), &main),
+        (tip.as_str(), &feature),
+        (squashed.as_str(), &feature),
+    ];
+
+    // The tip adds `later-0.txt`, which `main` never had; the squashed commit
+    // is `main`'s squash; and `origin/feature` is the base of both, so it
+    // changed nothing since.
+    assert_eq!(asked.worth_merging(&pairs), [false, true, false, false]);
+    assert_eq!(asked.could_pass.len(), 4);
+}
+
+#[test]
+fn a_squash_that_renamed_the_directory_the_branch_added_to_is_found() {
+    // With `merge.directoryRenames=true` git moves `old/new.txt` to
+    // `new/new.txt` because `main` renamed `old/` to `new/`, and `main` already
+    // holds it there. The path check must leave that pair to the merge.
+    let fixture = Fixture::new();
+    let clone = fixture.clone();
+    let mate = teammate(&fixture);
+    git(&mate, &["checkout", "-q", "main"]);
+    write(&mate.join("old/a.txt"), "a file\nwith lines\nthree\n");
+    commit(&mate, "old");
+    git(&mate, &["push", "-q", "origin", "main"]);
+    git(&clone, &["fetch", "-q", "origin"]);
+    git(&clone, &["checkout", "-q", "-b", "work", "origin/main"]);
+    write(&clone.join("old/new.txt"), "new\n");
+    commit(&clone, "new");
+    git(&mate, &["mv", "old", "new"]);
+    write(&mate.join("new/new.txt"), "new\n");
+    commit(&mate, "rename old, with new (#4)");
+    git(&mate, &["push", "-q", "origin", "main"]);
+    git(&clone, &["fetch", "-q", "origin"]);
+
+    // git's default, `conflict`, stops the merge, so the commit stays counted.
+    assert_eq!(would_lose(&held(&clone)), "1 unpushed commit(s)");
+
+    git(&clone, &["config", "merge.directoryRenames", "true"]);
+    assert_eq!(held(&clone), Unsaved::NothingToLose);
 }
 
 #[test]
@@ -1301,6 +1790,530 @@ fn a_squash_eight_commits_under_the_tip_is_not_looked_for() {
     git(&clone, &["fetch", "-q", "origin"]);
 
     assert_eq!(would_lose(&held(&clone)), "11 unpushed commit(s)");
+}
+
+// ------------------------------------------------- a commit and its revert
+
+/// A commit on `feature` that writes `probe.txt`, then the commit
+/// `git revert` makes of it.
+fn a_commit_and_its_revert(clone: &Path) {
+    write(&clone.join("probe.txt"), "probe\n");
+    commit(clone, "probe (revert before merge)");
+    git_as_author(clone, &["revert", "--no-edit", "HEAD"]);
+}
+
+/// The unpushed commits a `WouldLose` names, sorted, or a failure naming the
+/// arm that came back.
+fn unpushed_commits(unsaved: &Unsaved) -> Vec<String> {
+    let Unsaved::WouldLose(losses) = unsaved else {
+        panic!("expected a WouldLose: {unsaved:?}");
+    };
+    let mut commits: Vec<String> = losses
+        .iter()
+        .flat_map(|loss| match loss {
+            Loss::Unpushed { commits, .. } => commits.iter().cloned().collect(),
+            _ => Vec::new(),
+        })
+        .collect();
+    commits.sort();
+    commits
+}
+
+/// *revs* as `log --oneline` names them, sorted.
+fn onelines(clone: &Path, revs: &[&str]) -> Vec<String> {
+    let mut lines: Vec<String> = revs
+        .iter()
+        .map(|rev| git(clone, &["log", "--oneline", "--no-color", "-1", rev]))
+        .collect();
+    lines.sort();
+    lines
+}
+
+#[test]
+fn a_commit_and_its_revert_hold_nothing_unsaved() {
+    // kinisi_ros#11898's workspace: a probe commit and its revert, adjacent on
+    // a branch whose PR was squashed. Together they change nothing, so
+    // deleting them loses nothing.
+    let fixture = Fixture::new();
+    let clone = fixture.clone();
+    a_commit_and_its_revert(&clone);
+    assert_eq!(by_sha(&clone, "feature"), 2);
+
+    assert_eq!(held(&clone), Unsaved::NothingToLose);
+}
+
+#[test]
+fn a_commit_and_its_revert_hold_nothing_unsaved_in_a_sha256_repository() {
+    let fixture = Fixture::named_by("sha256");
+    let clone = fixture.clone();
+    a_commit_and_its_revert(&clone);
+
+    assert_eq!(held(&clone), Unsaved::NothingToLose);
+}
+
+#[test]
+fn the_revert_rule_pairs_signed_commits_where_log_shows_signatures() {
+    // `log.showSignature` puts the signature check's lines between the
+    // commits the revert rule reads, and a line it cannot read clears nothing.
+    // The rule is asked on its own, with the count listed without signatures.
+    let fixture = Fixture::new();
+    let clone = fixture.clone();
+    let key = fixture.path("signing_key");
+    let made = Command::new("ssh-keygen")
+        .args(["-q", "-t", "ed25519", "-N", "", "-C", "t@t", "-f"])
+        .arg(&key)
+        .output()
+        .expect("ssh-keygen is installed");
+    assert!(made.status.success(), "{made:?}");
+    for (name, value) in [
+        ("gpg.format", "ssh"),
+        ("user.signingkey", key.to_str().expect("utf-8")),
+        ("commit.gpgsign", "true"),
+        ("log.showSignature", "true"),
+    ] {
+        git(&clone, &["config", name, value]);
+    }
+    a_commit_and_its_revert(&clone);
+    assert!(git(&clone, &["cat-file", "commit", "HEAD~1"]).contains("gpgsig"));
+    let counted: Vec<String> = git(
+        &clone,
+        &[
+            "log",
+            "--oneline",
+            "--no-color",
+            "--no-show-signature",
+            "feature",
+            "--not",
+            "--remotes",
+        ],
+    )
+    .lines()
+    .map(str::to_owned)
+    .collect();
+    let mut pair = vec![
+        git(&clone, &["rev-parse", "HEAD~1"]),
+        git(&clone, &["rev-parse", "HEAD"]),
+    ];
+    pair.sort();
+    let runner = ProcessRunner::new();
+
+    assert_eq!(
+        reverted_in_pairs(&Git::new(&runner), &clone, &counted),
+        pair
+    );
+}
+
+#[test]
+fn the_commits_around_a_commit_and_its_revert_stay_counted() {
+    let fixture = Fixture::new();
+    let clone = fixture.clone();
+    write(&clone.join("before.txt"), "work\n");
+    commit(&clone, "before");
+    a_commit_and_its_revert(&clone);
+    write(&clone.join("after.txt"), "work\n");
+    commit(&clone, "after");
+
+    assert_eq!(would_lose(&held(&clone)), "2 unpushed commit(s)");
+}
+
+#[test]
+fn a_commit_that_undoes_only_part_of_the_one_before_stays_counted() {
+    // The tree after the second commit is not the tree before the first, so
+    // `probe.txt` exists nowhere else.
+    let fixture = Fixture::new();
+    let clone = fixture.clone();
+    write(&clone.join("probe.txt"), "one\ntwo\n");
+    commit(&clone, "draft");
+    write(&clone.join("probe.txt"), "one\n");
+    commit(&clone, "edit the draft");
+
+    assert_eq!(would_lose(&held(&clone)), "2 unpushed commit(s)");
+}
+
+#[test]
+fn two_empty_commits_stay_counted() {
+    // The second one's tree is the tree under the first, as a revert's is, but
+    // an empty commit holds only its message, and nothing compares a message.
+    let fixture = Fixture::new();
+    let clone = fixture.clone();
+    for message in ["the only record", "and another"] {
+        git_as_author(&clone, &["commit", "-q", "--allow-empty", "-m", message]);
+    }
+
+    assert_eq!(would_lose(&held(&clone)), "2 unpushed commit(s)");
+}
+
+#[test]
+fn a_root_commit_and_its_revert_stay_counted() {
+    // A root commit has no tree under it to compare with.
+    let fixture = Fixture::new();
+    let clone = fixture.clone();
+    git(&clone, &["checkout", "-q", "--orphan", "orphan"]);
+    git(&clone, &["rm", "-q", "-r", "-f", "."]);
+    write(&clone.join("n.txt"), "x\n");
+    commit(&clone, "a root of its own");
+    git_as_author(&clone, &["revert", "--no-edit", "HEAD"]);
+    assert_eq!(by_sha(&clone, "orphan"), 2);
+
+    assert_eq!(would_lose(&held(&clone)), "2 unpushed commit(s)");
+}
+
+#[test]
+fn a_revert_of_a_revert_stays_counted() {
+    // The third commit puts `probe.txt` back, so the clone is its only copy.
+    // A commit is in one pair at most, and the pairs are taken from the
+    // bottom, so the first two drop out and the third stays.
+    let fixture = Fixture::new();
+    let clone = fixture.clone();
+    a_commit_and_its_revert(&clone);
+    git_as_author(&clone, &["revert", "--no-edit", "HEAD"]);
+    let third = onelines(&clone, &["feature"]);
+
+    let unsaved = held(&clone);
+
+    assert_eq!(would_lose(&unsaved), "1 unpushed commit(s)");
+    assert_eq!(unpushed_commits(&unsaved), third);
+}
+
+#[test]
+fn a_revert_of_a_revert_that_is_reverted_again_holds_nothing_unsaved() {
+    let fixture = Fixture::new();
+    let clone = fixture.clone();
+    a_commit_and_its_revert(&clone);
+    git_as_author(&clone, &["revert", "--no-edit", "HEAD"]);
+    git_as_author(&clone, &["revert", "--no-edit", "HEAD"]);
+    assert_eq!(by_sha(&clone, "feature"), 4);
+
+    assert_eq!(held(&clone), Unsaved::NothingToLose);
+}
+
+#[test]
+fn a_branch_on_one_pair_holds_back_only_that_pair() {
+    let fixture = Fixture::new();
+    let clone = fixture.clone();
+    a_commit_and_its_revert(&clone);
+    git_as_author(&clone, &["revert", "--no-edit", "HEAD"]);
+    git_as_author(&clone, &["revert", "--no-edit", "HEAD"]);
+    git(&clone, &["branch", "keep", "feature~1"]);
+    let held_back = onelines(&clone, &["feature~1", "feature"]);
+
+    let unsaved = held(&clone);
+
+    assert_eq!(would_lose(&unsaved), "2 unpushed commit(s)");
+    assert_eq!(unpushed_commits(&unsaved), held_back);
+}
+
+#[test]
+fn a_local_tag_on_the_reverted_commit_holds_both_back() {
+    // The tag holds the state with `probe.txt` in it.
+    let fixture = Fixture::new();
+    let clone = fixture.clone();
+    a_commit_and_its_revert(&clone);
+    git(&clone, &["tag", "probe", "feature~1"]);
+
+    assert_eq!(would_lose(&held(&clone)), "2 unpushed commit(s)");
+}
+
+#[test]
+fn a_branch_on_the_reverted_commit_holds_both_back() {
+    let fixture = Fixture::new();
+    let clone = fixture.clone();
+    a_commit_and_its_revert(&clone);
+    git(&clone, &["branch", "keep", "feature~1"]);
+
+    assert_eq!(would_lose(&held(&clone)), "2 unpushed commit(s)");
+}
+
+#[test]
+fn a_detached_head_on_the_reverted_commit_holds_both_back() {
+    let fixture = Fixture::new();
+    let clone = fixture.clone();
+    a_commit_and_its_revert(&clone);
+    let linked = fixture.path("detached");
+    git(
+        &clone,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "--detach",
+            linked.to_str().expect("utf-8"),
+            "feature~1",
+        ],
+    );
+
+    assert_eq!(would_lose(&held(&clone)), "2 unpushed commit(s)");
+}
+
+#[test]
+fn a_stash_made_on_the_reverted_commit_holds_both_back() {
+    // The stash is a merge whose first parent is the reverted commit, so the
+    // revert is not the only commit that grew from it. The two stash commits
+    // count, and so do the pair.
+    let fixture = Fixture::new();
+    let clone = fixture.clone();
+    write(&clone.join("probe.txt"), "probe\n");
+    commit(&clone, "probe");
+    write(&clone.join("stashed.txt"), "half a plan\n");
+    git(&clone, &["add", "-A"]);
+    git_as_author(&clone, &["stash", "-q"]);
+    git_as_author(&clone, &["revert", "--no-edit", "HEAD"]);
+
+    assert_eq!(would_lose(&held(&clone)), "4 unpushed commit(s)");
+}
+
+#[test]
+fn a_branch_that_grew_from_the_reverted_commit_holds_both_back() {
+    // `other` builds on the state with `probe.txt` in it, and its tip is not
+    // the reverted commit, so only the second child shows it.
+    let fixture = Fixture::new();
+    let clone = fixture.clone();
+    write(&clone.join("probe.txt"), "probe\n");
+    commit(&clone, "probe");
+    git(&clone, &["checkout", "-q", "-b", "other"]);
+    write(&clone.join("more.txt"), "more\n");
+    commit(&clone, "more");
+    git(&clone, &["checkout", "-q", "feature"]);
+    git_as_author(&clone, &["revert", "--no-edit", "HEAD"]);
+
+    assert_eq!(would_lose(&held(&clone)), "3 unpushed commit(s)");
+}
+
+#[test]
+fn a_merge_that_takes_the_tree_back_stays_counted() {
+    // The merge has the tree under the probe, as a revert would, but it is a
+    // merge, and it drops `side.txt` as well.
+    let fixture = Fixture::new();
+    let clone = fixture.clone();
+    git(&clone, &["checkout", "-q", "-b", "side"]);
+    write(&clone.join("side.txt"), "side\n");
+    commit(&clone, "side");
+    git(&clone, &["checkout", "-q", "feature"]);
+    write(&clone.join("probe.txt"), "probe\n");
+    commit(&clone, "probe");
+    git_as_author(
+        &clone,
+        &[
+            "merge",
+            "-q",
+            "--no-ff",
+            "-s",
+            "ours",
+            "--no-commit",
+            "side",
+        ],
+    );
+    git(&clone, &["rm", "-q", "probe.txt"]);
+    commit(&clone, "merge side, dropping everything");
+    assert_eq!(
+        git(&clone, &["rev-parse", "HEAD^{tree}"]),
+        git(&clone, &["rev-parse", "HEAD~2^{tree}"])
+    );
+
+    assert_eq!(would_lose(&held(&clone)), "3 unpushed commit(s)");
+}
+
+#[test]
+fn a_merge_with_an_edit_of_its_own_and_its_revert_stay_counted() {
+    // `git revert -m 1` takes the tree back to the merge's first parent, but
+    // the merge is not a single commit's change: it brought `side` in and made
+    // an edit of its own.
+    let fixture = Fixture::new();
+    let clone = fixture.clone();
+    git(&clone, &["checkout", "-q", "-b", "side"]);
+    write(&clone.join("side.txt"), "side\n");
+    commit(&clone, "side");
+    git(&clone, &["checkout", "-q", "feature"]);
+    git_as_author(&clone, &["merge", "-q", "--no-ff", "--no-commit", "side"]);
+    write(&clone.join("merge.txt"), "the merge's own\n");
+    commit(&clone, "merge side, with an edit");
+    git_as_author(&clone, &["revert", "--no-edit", "-m", "1", "HEAD"]);
+
+    assert_eq!(would_lose(&held(&clone)), "3 unpushed commit(s)");
+}
+
+#[test]
+fn the_revert_of_a_commit_a_remote_holds_a_copy_of_stays_counted() {
+    // The probe is on `origin/main` as a cherry-pick, so the copy rule clears
+    // it, and the revert is the only record of taking it out again.
+    let fixture = Fixture::new();
+    let clone = fixture.clone();
+    write(&clone.join("probe.txt"), "probe\n");
+    commit(&clone, "probe");
+    git(&clone, &["push", "-q", "origin", "feature"]);
+    let mate = teammate(&fixture);
+    git(&mate, &["checkout", "-q", "main"]);
+    git_as_author(&mate, &["cherry-pick", "origin/feature"]);
+    git(&mate, &["push", "-q", "origin", "main"]);
+    git(&mate, &["push", "-q", "origin", "--delete", "feature"]);
+    git(&clone, &["fetch", "-q", "--prune", "origin"]);
+    git_as_author(&clone, &["revert", "--no-edit", "HEAD"]);
+    assert_eq!(by_sha(&clone, "feature"), 3);
+
+    assert_eq!(would_lose(&held(&clone)), "2 unpushed commit(s)");
+}
+
+#[test]
+fn a_replace_ref_that_makes_a_cycle_does_not_hang_the_revert_rule() {
+    // git follows `refs/replace`, so a replacement of the probe whose parent is
+    // its revert makes `git log` print a cycle: each commit reverts the other.
+    // The walk down the pairs must stop, and a cycle is no pair.
+    let fixture = Fixture::new();
+    let clone = fixture.clone();
+    a_commit_and_its_revert(&clone);
+    let probe = git(&clone, &["rev-parse", "HEAD~1"]);
+    let revert = git(&clone, &["rev-parse", "HEAD"]);
+    let tree = git(&clone, &["rev-parse", "HEAD~1^{tree}"]);
+    let object = format!(
+        "tree {tree}\nparent {revert}\nauthor t <t@t> 1 +0000\ncommitter t <t@t> 1 +0000\n\nprobe\n"
+    );
+    let path = fixture.path("replacement");
+    write(&path, &object);
+    let replacement = git(
+        &clone,
+        &[
+            "hash-object",
+            "-t",
+            "commit",
+            "-w",
+            path.to_str().expect("utf-8"),
+        ],
+    );
+    git(&clone, &["replace", "-f", &probe, &replacement]);
+
+    let (sender, receiver) = std::sync::mpsc::channel();
+    let asked = clone.clone();
+    std::thread::spawn(move || {
+        let _ = sender.send(held(&asked));
+    });
+    let answer = receiver
+        .recv_timeout(std::time::Duration::from_secs(30))
+        .expect("the guard answers in 30 s");
+
+    assert!(
+        matches!(answer, Unsaved::WouldLose(_)),
+        "a cycle is no pair: {answer:?}"
+    );
+}
+
+/// A counted commit `c…` and its revert `a…` on top of the pushed `e…`, as
+/// `log --boundary` lists them; `c…` changes `2…` to `1…` and `a…` puts `2…`
+/// back.
+const PAIR_GRAPH: &str = "> aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa \
+2222222222222222222222222222222222222222 cccccccccccccccccccccccccccccccccccccccc\n\
+> cccccccccccccccccccccccccccccccccccccccc 1111111111111111111111111111111111111111 \
+eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee\n\
+- eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee 2222222222222222222222222222222222222222 \n";
+
+/// A clone at `/ws` whose unpushed graph is *graph* and whose ref tips are
+/// *tips*.
+fn scripted_pair(graph: Response, tips: Response) -> ScriptedRunner {
+    let at = |verb: &'static str| ["git", "--git-dir=/ws/.git", "--work-tree=/ws", verb];
+    ScriptedRunner::new()
+        .with_script(at("log"), graph)
+        .with_script(at("rev-list"), tips)
+}
+
+#[test]
+fn a_commit_graph_git_will_not_list_clears_nothing() {
+    let counted = [
+        "aaaaaaa Revert \"probe\"".to_owned(),
+        "ccccccc probe".to_owned(),
+    ];
+    let tips = || Response::stdout("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n");
+    let refused = scripted_pair(Response::failed(128, "fatal: nope"), tips());
+
+    assert_eq!(
+        reverted_in_pairs(&Git::new(&refused), Path::new("/ws"), &counted),
+        Vec::<String>::new()
+    );
+
+    // The control: the same answers with the graph read clear the pair.
+    let read = scripted_pair(Response::stdout(PAIR_GRAPH), tips());
+    assert_eq!(
+        reverted_in_pairs(&Git::new(&read), Path::new("/ws"), &counted),
+        vec![
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_owned(),
+            "cccccccccccccccccccccccccccccccccccccccc".to_owned(),
+        ]
+    );
+}
+
+#[test]
+fn ref_tips_git_will_not_list_clear_nothing() {
+    // What was not read may be a ref on the reverted commit.
+    let counted = [
+        "aaaaaaa Revert \"probe\"".to_owned(),
+        "ccccccc probe".to_owned(),
+    ];
+    let refused = scripted_pair(
+        Response::stdout(PAIR_GRAPH),
+        Response::failed(128, "fatal: nope"),
+    );
+
+    assert_eq!(
+        reverted_in_pairs(&Git::new(&refused), Path::new("/ws"), &counted),
+        Vec::<String>::new()
+    );
+}
+
+#[test]
+fn a_commit_graph_line_in_another_shape_clears_nothing() {
+    // A line that could not be read may be a second commit on the reverted
+    // one, so the whole graph is unread.
+    let counted = [
+        "aaaaaaa Revert \"probe\"".to_owned(),
+        "ccccccc probe".to_owned(),
+    ];
+    let child = "dddddddddddddddddddddddddddddddddddddddd 3333333333333333333333333333333333333333 \
+                 cccccccccccccccccccccccccccccccccccccccc";
+    for odd_line in [
+        format!("? {child}"),
+        "> dddddddddddddddddddddddddddddddddddddddd".to_owned(),
+    ] {
+        let odd = scripted_pair(
+            Response::stdout(format!("{PAIR_GRAPH}{odd_line}\n")),
+            Response::stdout("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n"),
+        );
+
+        assert_eq!(
+            reverted_in_pairs(&Git::new(&odd), Path::new("/ws"), &counted),
+            Vec::<String>::new(),
+            "{odd_line}"
+        );
+    }
+}
+
+#[test]
+fn a_revert_no_longer_counted_does_not_clear_the_commit_under_it() {
+    // Another rule cleared the revert, so the probe is counted alone, and
+    // nothing in the clone takes its change back out.
+    let counted = ["ccccccc probe".to_owned()];
+    let read = scripted_pair(
+        Response::stdout(PAIR_GRAPH),
+        Response::stdout("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n"),
+    );
+
+    assert_eq!(
+        reverted_in_pairs(&Git::new(&read), Path::new("/ws"), &counted),
+        Vec::<String>::new()
+    );
+}
+
+#[test]
+fn a_reverted_commit_no_longer_counted_does_not_pair() {
+    // Another rule cleared the probe, so only its revert is still counted, and
+    // the revert alone is the record of taking the probe out.
+    let counted = ["aaaaaaa Revert \"probe\"".to_owned()];
+    let read = scripted_pair(
+        Response::stdout(PAIR_GRAPH),
+        Response::stdout("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n"),
+    );
+
+    assert_eq!(
+        reverted_in_pairs(&Git::new(&read), Path::new("/ws"), &counted),
+        Vec::<String>::new()
+    );
 }
 
 #[test]
@@ -1675,6 +2688,65 @@ fn a_copy_that_git_will_not_look_for_leaves_every_commit_counted() {
     assert_eq!(
         already_on_a_remote(&Git::new(&refused), Path::new("/ws"), &[]),
         Vec::<String>::new()
+    );
+}
+
+#[test]
+fn each_branch_is_compared_with_all_its_remote_refs_in_one_question() {
+    // Every branch is compared with every branch's upstream, and one question
+    // per branch and per ref was quadratic in the branches: a kinisi_ros clone
+    // of 36 branches spent 20 s of `dl --ls` in 146 `rev-list --cherry-mark`
+    // spawns. One question per branch is linear in the branches.
+    let branches = 12;
+    let listing: String = (0..branches)
+        .map(|n| format!("refs/heads/b{n}\0refs/remotes/origin/b{n}\n"))
+        .collect();
+    let pinned = |verb: &[&str]| -> Vec<String> {
+        ["git", "--git-dir=/ws/.git", "--work-tree=/ws"]
+            .iter()
+            .chain(verb)
+            .map(|arg| (*arg).to_owned())
+            .collect()
+    };
+    let fake = ScriptedRunner::new()
+        .with_script(pinned(&["for-each-ref"]), Response::stdout(listing))
+        .with_script(
+            pinned(&["log", "--oneline"]),
+            Response::stdout("1111111 unpushed\n"),
+        )
+        .with_script(pinned(&["rev-list"]), Response::stdout("+1111111\n"));
+
+    assert_eq!(
+        already_on_a_remote(&Git::new(&fake), Path::new("/ws"), &[]),
+        Vec::<String>::new()
+    );
+    let questions: Vec<Vec<String>> = fake
+        .argvs()
+        .into_iter()
+        .filter(|argv| argv.get(3).map(String::as_str) == Some("rev-list"))
+        .collect();
+    assert_eq!(questions.len(), branches, "one question per branch");
+    let first = &questions[0];
+    assert_eq!(
+        first[3..8],
+        [
+            "rev-list",
+            "--ignore-missing",
+            "--cherry-mark",
+            "--left-only",
+            "--no-merges"
+        ],
+        "a ref that is not there drops its own range and not the question"
+    );
+    assert_eq!(
+        first.len() - 8,
+        branches + 1,
+        "every upstream and `origin/HEAD`, each one range"
+    );
+    assert!(
+        first[8..]
+            .iter()
+            .all(|range| range.starts_with("refs/heads/b0...refs/remotes/origin/"))
     );
 }
 
@@ -2123,6 +3195,7 @@ fn a_clone_that_is_not_there_holds_nothing() {
         CloneState {
             branch: None,
             unsaved: Unsaved::NothingToLose,
+            cleared: Vec::new(),
         }
     );
 }
@@ -2157,6 +3230,7 @@ fn a_path_with_a_file_at_it_rather_than_a_clone_also_holds_nothing() {
         CloneState {
             branch: None,
             unsaved: Unsaved::NothingToLose,
+            cleared: Vec::new(),
         }
     );
 }
@@ -2174,6 +3248,7 @@ fn a_clone_under_something_that_is_not_a_directory_holds_nothing() {
         CloneState {
             branch: None,
             unsaved: Unsaved::NothingToLose,
+            cleared: Vec::new(),
         }
     );
 }

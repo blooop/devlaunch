@@ -5,12 +5,12 @@ image, and what a branch workspace costs on disk.
 
 ## Development
 
-`dl` and `aid` are Rust. `rust/` is what ships: one cargo workspace, built and tested with cargo,
+`dl` and `dla` are Rust. `rust/` is what ships: one cargo workspace, built and tested with cargo,
 and it is where the tests of `dl`'s own behaviour live.
 
 ```bash
 cd rust
-cargo build --release                          # target/release/{dl,aid}
+cargo build --release                          # target/release/{dl,dla}
 cargo test
 cargo clippy --all-targets -- -D warnings
 cargo fmt --check
@@ -28,12 +28,12 @@ judges the shipped binaries from outside, spawning them against a real devpod or
 one in `test/fixtures/devpod_shim.py`, and imports nothing that ships:
 
 ```bash
-pixi run ci                                    # ruff, pylint, ty, and the harness under coverage
+pixi run ci                                    # ruff, ty, and the harness under coverage
 pixi run test-e2e                              # the real-devpod tier: builds real containers
 ```
 
-Both build `rust/target/release/{dl,aid}` first, because that is what the harness runs.
-`DEVLAUNCH_DL_CMD` / `DEVLAUNCH_AID_CMD` are the seams that point it somewhere else: a debug build,
+Both build `rust/target/release/{dl,dla}` first, because that is what the harness runs.
+`DEVLAUNCH_DL_CMD` / `DEVLAUNCH_DLA_CMD` are the seams that point it somewhere else: a debug build,
 an installed release, the wheel's binary.
 
 ```bash
@@ -69,7 +69,7 @@ once under the `api` section and once under the module that owns them.
 
 **What it still does not reach, and it is not one type.** A type `api` never re-exports but a
 promised signature hands back is reachable from outside and classified as binary surface. Counted
-on the checked-in files rather than guessed at, that is **40 types owning close to six hundred rows** in
+on the checked-in files rather than guessed at, that is **42 types owning close to six hundred rows** in
 `public-api.rest.txt`, and the command that lists them needs no toolchain:
 
 **A falling count is not automatically a win, and it is worth knowing which kind you are looking
@@ -181,7 +181,7 @@ after #267 retired the Python `dl` what it measured was `scripts/`: the shipped 
 nobody's for two releases.
 
 **One thing to know if you write a boundary test.** The suites in `rust/dl/tests` and
-`rust/aid/tests` spawn the real binary with `env_clear()`, so the child gets exactly the world the
+`rust/dla/tests` spawn the real binary with `env_clear()`, so the child gets exactly the world the
 test built and nothing from your shell. An instrumented binary needs `LLVM_PROFILE_FILE` to write
 its counters anywhere `cargo llvm-cov` will read them, so every one of those spawns calls
 `.keeping_coverage()` straight after `.env_clear()`, the one variable that is allowed back in.
@@ -193,8 +193,8 @@ Two cargo tests are outside the CI measurement on purpose: `cargo test -p dl --t
 and `--test lock_wait` kill real process trees, and a SIGKILLed process writes no counters. They run in
 the `rust` job like everything else, and `pixi run coverage-rust` includes them locally.
 
-Inside this repository's devcontainer, `pixi run dl` and `pixi run aid` are `cargo run` over the
-working tree; on a host, `./dev.sh` installs it as `dl-next`/`aid-next` beside the released pair. Both
+Inside this repository's devcontainer, `pixi run dl` and `pixi run dla` are `cargo run` over the
+working tree; on a host, `./dev.sh` installs it as `dl-next`/`dla-next` beside the released pair. Both
 print a `-dev` version so a working-tree build is never mistaken for a released one. See
 [AGENTS.md](../AGENTS.md).
 
@@ -232,7 +232,7 @@ The two published artifacts are built from the same cargo package, both taking t
 `rust/Cargo.toml`, the only place it is written down:
 
 ```bash
-cd packaging/wheel && maturin build --release --locked -o dist    # the PyPI wheel: two binaries
+cd packaging/wheel && maturin build --release --locked -o dist    # the PyPI wheel: dl and dla
 rattler-build build --experimental --recipe conda.recipe/recipe.yaml   # the conda package
 ```
 
@@ -543,15 +543,17 @@ would need, instead of succeeding into the wrong environment.
 #### What the prebuild tag does not promise
 
 The tag is a hash of the build *recipe*, the config and the context, and not of
-the image the recipe produces. Three of the recipe's inputs float, so the same
+the image the recipe produces. Four of the recipe's inputs float, so the same
 `.devcontainer/` tree published on two different days is two different images:
-the base `mcr.microsoft.com/devcontainers/base:ubuntu-24.04` is a moving tag,
+the base `mcr.microsoft.com/devcontainers/base:3-ubuntu26.04` is a moving tag,
+the Dockerfile's `apt-get install --only-upgrade ca-certificates` takes whatever
+the Ubuntu mirror holds that day,
 `ghcr.io/devcontainers/features/docker-in-docker:2` is a moving major, and the
 local feature's `pixi global install … claude-shim` names no version. (The
 Dockerfile's `ARG PIXI_VERSION` is the one that is pinned.) A prebuild pulled
 today and a local build of the identical tree tomorrow can therefore differ, and
 the direction they differ in is forwards: a republish picks up whatever those
-three point at now.
+four point at now.
 
 That is written down rather than fixed, and the shim is the case that shows why.
 **`claude-shim` is deliberately unversioned**, and pinning it was considered and
@@ -586,7 +588,7 @@ trampoline exists and returns non-zero if it does not, which fails
 
 If image contents ever do need pinning, the base image tag is the input that
 carries the packages; pinning the shim alone would be precision about the
-smallest of the three.
+smallest of the four.
 
 ### Disk cost of the dev container
 

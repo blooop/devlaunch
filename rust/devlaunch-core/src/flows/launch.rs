@@ -70,6 +70,7 @@ use crate::clients::devpod::{
     ProviderRegistration,
 };
 use crate::clients::devpod_home::{CreateRecord, DevpodHome, create_record};
+use crate::clients::docker;
 use crate::clients::gh::{self, GhEvent, StagedToken, Token, TokenLookup};
 use crate::clients::herdr;
 use crate::clients::ssh;
@@ -81,6 +82,7 @@ use crate::domain::workspace_id::{
     NamePart, UnsafeName, WorkspaceId, identity_of, validate_ref_name,
 };
 use crate::domain::workspace_state::NonEmpty;
+use crate::flows::agent_sessions;
 use crate::flows::kept_copies::KeptCopies;
 use crate::flows::kill;
 use crate::flows::launch_locks::LaunchLocks;
@@ -88,6 +90,7 @@ use crate::flows::lifecycle::{
     self, KnownWorkspace, LifecycleNotice, Refresh, RefreshReason, StopOutcome,
 };
 use crate::flows::listing::CommandContext;
+use crate::flows::orphan_containers::OrphanSweep;
 use crate::flows::provision::verdict_cache::VerdictCache;
 use crate::flows::provision::{
     self, ClaudeConfig, DevpodMissing, HostLayout, PassOccasion, ProvisionEvent, Provisioning,
@@ -221,8 +224,11 @@ pub struct Host {
     pub(crate) herdr_tab_id: Option<String>,
     /// `HERDR_BIN_PATH`: which herdr to ask, falling back to `PATH`.
     pub(crate) herdr_bin: Option<String>,
+    /// argv\[0\] as this process was started: the `dl` a resume line names
+    /// ([`herdr::restore_program`]). `None` reads as the released `dl`.
+    pub(crate) invoked_as: Option<String>,
     /// How the agent this launch starts is started again after herdr restarts,
-    /// when the caller knows. Not read from the environment: `aid` knows it because
+    /// when the caller knows. Not read from the environment: `dla` knows it because
     /// it wrote the agent's line, and hands it over with [`Self::with_agent_resume`].
     pub(crate) agent_resume: Option<herdr::AgentResume>,
     pub(crate) stdin_tty: bool,
@@ -266,6 +272,43 @@ pub struct Host {
     pub(crate) cache_dir: PathBuf,
     /// devpod's own home, whose `config.yaml` mtime expires the options cache.
     pub(crate) devpod_home: Option<DevpodHome>,
+    /// Where a create's `devpod up --fallback-image` comes from (devlaunch#706).
+    pub(crate) fallback_image: FallbackImage,
+}
+
+/// Where a create's `devpod up --fallback-image` comes from.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum FallbackImage {
+    /// No flag: devpod's own fallback.
+    #[default]
+    DevpodOwn,
+    /// `[worktree] fallback_image`, read from `config.toml` at the create and not
+    /// before, so a launch that creates nothing reads no config (devlaunch#145).
+    FromConfig,
+}
+
+impl FallbackImage {
+    /// The image to hand devpod.
+    ///
+    /// A `config.toml` that cannot be read gives the default image. The clone path
+    /// has already refused on such a file by the time it creates, but a path-spec
+    /// create opens no records and goes ahead on the default without a word.
+    fn resolve(self) -> Option<String> {
+        match self {
+            Self::DevpodOwn => None,
+            Self::FromConfig => {
+                crate::domain::config::worktree_config()
+                    .map(|(config, _)| config)
+                    .unwrap_or_else(|_| crate::domain::config::WorktreeConfig::defaults())
+                    .fallback_image
+            }
+        }
+    }
+
+    /// The image for an `up` named `naming`: a create's only.
+    fn for_up(self, naming: Naming<'_>) -> Option<String> {
+        naming.create_as().and_then(|_| self.resolve())
+    }
 }
 
 impl Host {
@@ -296,6 +339,7 @@ impl Host {
             no_title: crate::osext::env_str(TITLE_DISABLE_VAR),
             herdr_tab_id: crate::osext::env_str(HERDR_TAB_VAR),
             herdr_bin: herdr::binary_from_process(),
+            invoked_as: std::env::args().next(),
             agent_resume: None,
             stdin_tty: is_a_terminal(libc::STDIN_FILENO),
             stdout_tty: is_a_terminal(libc::STDOUT_FILENO),
@@ -307,6 +351,7 @@ impl Host {
             claude_profiles_root: crate::domain::xdg::claude_profiles_root().ok(),
             cache_dir: cache_dir.into(),
             devpod_home: DevpodHome::locate(),
+            fallback_image: FallbackImage::FromConfig,
         }
     }
 
@@ -371,8 +416,15 @@ impl Host {
     /// Under the cache dir like the control sockets, so `XDG_CACHE_HOME` scopes it
     /// and `--purge` clears it. One per host rather than one per workspace: it
     /// carries no state and every launch that needs it needs the same thing.
+    ///
+    /// Inside its own [`AGENT_SOCKET_DIR_NAME`] subdirectory rather than sitting
+    /// directly in the cache root: see the doc on the free function
+    /// `absent_agent_socket` for why that directory, and not the socket, is what
+    /// this fix is actually about.
     pub(crate) fn absent_agent_socket(&self) -> PathBuf {
-        self.cache_dir.join("no-agent.sock")
+        self.cache_dir
+            .join(AGENT_SOCKET_DIR_NAME)
+            .join(AGENT_SOCKET_FILE_NAME)
     }
 
     /// Where the answer to `devpod context options` is remembered between runs.
@@ -431,6 +483,19 @@ fn switched_on(value: Option<&str>) -> bool {
 // ===========================================================================
 // the notices
 // ===========================================================================
+
+/// A stale workspace whose image devpod built, and devpod's tag for that image
+/// could not be removed: a recreate would build the container from the older
+/// image again. [`LaunchNotice::DerivedImageKept`] says it when the recreate
+/// goes ahead; [`LaunchRefusal::DerivedImageKept`] when it does not run.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DerivedImageKept {
+    pub workspace_id: String,
+    /// devpod's tag for the image.
+    pub image: String,
+    /// Why the tag could not be removed.
+    pub why: String,
+}
 
 /// Something the launch did that the `dl` binary may want to report.
 ///
@@ -509,6 +574,27 @@ pub enum LaunchNotice {
     /// binds and this host does not set. docker names no variable, so neither does
     /// this -- it says where to look instead.
     MountSourceEmpty,
+    /// Containers an earlier incarnation of this workspace left behind, removed
+    /// before the `up` so it does not trip over their fixed `container_name`.
+    /// devpod held no record of the workspace, so nothing still owned them; see
+    /// `flows::orphan_containers`.
+    LeftoverContainersRemoved {
+        workspace_id: String,
+        names: NonEmpty<String>,
+    },
+    /// docker would not list containers, in its own words, so leftovers were not
+    /// looked for. The `up` goes ahead, and will name the container it trips over.
+    LeftoverContainersNotListed {
+        workspace_id: String,
+        reason: String,
+    },
+    /// Leftover containers docker would not remove, in its own words. The `up`
+    /// goes ahead, and will name the container it trips over.
+    LeftoverContainersNotRemoved {
+        workspace_id: String,
+        names: NonEmpty<String>,
+        reason: String,
+    },
 
     // --- the dotfiles this `up` asked devpod for (devlaunch#560)
     //
@@ -554,7 +640,7 @@ pub enum LaunchNotice {
     ///
     /// Said on the fast-attach arm, where a warm launch otherwise provisions
     /// nothing. It costs one round trip, once per workspace: the pass that follows
-    /// records codex in the workspace's marker, so the next `aid --codex` on it is
+    /// records codex in the workspace's marker, so the next `dla --codex` on it is
     /// warm again. Distinct from [`Self::SetupPassNeverFinished`] because nothing
     /// went wrong here. The earlier pass did everything it was asked to.
     CodexStageMissing { workspace_id: String },
@@ -671,6 +757,49 @@ pub enum LaunchNotice {
     /// A `--devcontainer` choice cannot be honoured: the workspace is already
     /// running, and switching config means recreating it.
     DevcontainerIgnoredRunning { workspace_id: String, spec: String },
+
+    // --- the agents a recreate ends (devlaunch#673, `flows::agent_sessions`)
+    /// This `dl` is not in a herdr pane, so it cannot see which agents run in the
+    /// workspace, and the recreate ends them with nothing to start them again.
+    AgentSessionsUnseen { workspace_id: String },
+    /// herdr did not say which panes it has, so the same as
+    /// [`Self::AgentSessionsUnseen`].
+    AgentSessionsUnanswered { workspace_id: String },
+    /// These panes hold an agent in the workspace, and each will be started again
+    /// in its pane once the new container is up. Said before the recreate.
+    AgentSessionsHeld {
+        workspace_id: String,
+        panes: Vec<String>,
+    },
+    /// This pane holds a live agent in the workspace, and herdr saved no line to
+    /// start it again. The recreate ends it.
+    AgentSessionUnresumable {
+        workspace_id: String,
+        pane_id: String,
+        /// herdr's name for the agent in the pane: `claude`, `codex`, ...
+        agent: String,
+    },
+    /// The agent's line was typed back into its pane.
+    AgentSessionRestarted { pane_id: String },
+    /// The agent was started again, and herdr did not keep its line, so the next
+    /// recreate ends it.
+    AgentSessionLineNotKept { pane_id: String },
+    /// The agent was started again, and herdr took its line, but dl could not
+    /// read herdr's session file back to check that herdr kept it.
+    AgentSessionLineUnchecked { pane_id: String },
+    /// The workspace is stale and its image is one devpod built on the older
+    /// reference, so the recreate removed devpod's tag for it first: devpod
+    /// reuses a tag it finds, and builds again only when it is gone.
+    DerivedImageRemoved { workspace_id: String, image: String },
+    /// The tag could not be removed, so the recreate builds the container from
+    /// the older image again and the workspace stays stale.
+    DerivedImageKept(DerivedImageKept),
+    /// The agent's line could not be typed into its pane; `line` is what to run
+    /// there by hand.
+    AgentSessionNotRestarted { pane_id: String, line: String },
+    /// The agent's pane is the one this `dl` runs in; `line` is what to run there
+    /// once this session ends.
+    AgentSessionInThisPane { line: String },
 
     // --- devpod's own lock (devlaunch#600, devlaunch#602)
     /// This launch's `devpod up` is waiting on devpod's workspace lock, which
@@ -1194,6 +1323,224 @@ impl<'a> Naming<'a> {
     }
 }
 
+/// Remove the containers a forgotten earlier incarnation of `workspace_id`
+/// left, and say so.
+///
+/// `source` counts as the workspace's clone only when it is the directory
+/// devlaunch clones `workspace_id` into, `<clone root>/<owner>/<repo>/<id>`: a
+/// local folder is the user's, and a compose project they started there by hand
+/// is not a leftover; a repository's directory above the clones holds other
+/// workspaces' clones, whose containers are not this one's.
+fn sweep_leftovers(
+    runner: &dyn Runner,
+    host: &Host,
+    workspace_id: &str,
+    source: &str,
+    notices: &mut dyn Notices<LaunchNotice>,
+) {
+    let source = Path::new(source);
+    let clone_root = crate::domain::xdg::clone_root_in(&host.cache_dir);
+    let clone =
+        crate::domain::xdg::is_clone_of(&clone_root, source, workspace_id).then_some(source);
+    match crate::flows::orphan_containers::sweep(
+        runner,
+        host.devpod_home.as_ref(),
+        workspace_id,
+        clone,
+    ) {
+        OrphanSweep::Removed { names, .. } => {
+            notices.say(LaunchNotice::LeftoverContainersRemoved {
+                workspace_id: workspace_id.to_owned(),
+                names,
+            })
+        }
+        OrphanSweep::NotListed { reason } => {
+            notices.say(LaunchNotice::LeftoverContainersNotListed {
+                workspace_id: workspace_id.to_owned(),
+                reason,
+            })
+        }
+        OrphanSweep::NotRemoved { names, reason, .. } => {
+            notices.say(LaunchNotice::LeftoverContainersNotRemoved {
+                workspace_id: workspace_id.to_owned(),
+                names,
+                reason,
+            });
+        }
+        OrphanSweep::Nothing | OrphanSweep::NoDocker => {}
+    }
+}
+
+#[cfg(test)]
+mod leftover_tests {
+    use devlaunch_test_support::{FakeRunner, Response};
+
+    use super::*;
+    use crate::clients::devpod_home::{agent_compose_file, devpod_home_with};
+
+    fn host_with(home: &DevpodHome, cache: &Path) -> Host {
+        let mut host = Host::from_process(cache);
+        host.devpod_home = Some(home.clone());
+        host
+    }
+
+    /// A workspace devpod has no record of, about to be created over containers
+    /// an older one left: they go before the `up`, and the launch names them. A
+    /// container that only names the clone counts, because the clone is dl's.
+    #[test]
+    fn leftovers_of_a_forgotten_workspace_are_removed_before_the_up() {
+        let home = devpod_home_with(&[]);
+        let cache = Path::new("/cache/devlaunch");
+        let clone = crate::domain::xdg::clone_root_in(cache).join("o/r/ws");
+        let fake = FakeRunner::new();
+        fake.script(
+            ["docker", "ps"],
+            Response::stdout(format!(
+                "aaa\tdev_ws\t{dir}\t{dir}/a.yml,{agent}\nbbb\tside_ws\t{dir}\t{dir}/b.yml\n",
+                dir = clone.join(".devcontainer").display(),
+                agent = agent_compose_file(&home, "default", "ws").display(),
+            )),
+        );
+        let mut notices: Vec<LaunchNotice> = Vec::new();
+
+        sweep_leftovers(
+            &fake,
+            &host_with(&home, cache),
+            "ws",
+            &clone.display().to_string(),
+            &mut notices,
+        );
+
+        assert_eq!(
+            fake.args_to("docker").last().expect("a removal"),
+            &["rm", "--force", "aaa", "bbb"]
+        );
+        assert_eq!(
+            notices,
+            [LaunchNotice::LeftoverContainersRemoved {
+                workspace_id: "ws".to_owned(),
+                names: NonEmpty::of(["dev_ws".to_owned(), "side_ws".to_owned()])
+                    .expect("two names"),
+            }]
+        );
+    }
+
+    /// A docker that will not list its containers is said, in its own words,
+    /// and nothing is removed.
+    #[test]
+    fn a_listing_docker_refuses_is_said_in_dockers_words() {
+        let home = devpod_home_with(&[]);
+        let fake = FakeRunner::new();
+        fake.script(["docker", "ps"], Response::failed(1, "daemon is down\n"));
+        let mut notices: Vec<LaunchNotice> = Vec::new();
+
+        sweep_leftovers(
+            &fake,
+            &host_with(&home, Path::new("/cache/devlaunch")),
+            "ws",
+            "/home/me/ws",
+            &mut notices,
+        );
+
+        assert_eq!(
+            notices,
+            [LaunchNotice::LeftoverContainersNotListed {
+                workspace_id: "ws".to_owned(),
+                reason: "docker ps failed (Code(1)): daemon is down".to_owned(),
+            }]
+        );
+        assert_eq!(fake.args_to("docker").len(), 1, "a listing and no removal");
+    }
+
+    /// A docker that will not remove the leftovers is said, with their names
+    /// and docker's words.
+    #[test]
+    fn a_removal_docker_refuses_is_said_in_dockers_words() {
+        let home = devpod_home_with(&[]);
+        let fake = FakeRunner::new();
+        fake.script(
+            ["docker", "ps"],
+            Response::stdout(format!(
+                "aaa\tdev_ws\t/x\t{}\n",
+                agent_compose_file(&home, "default", "ws").display()
+            )),
+        );
+        fake.script(["docker", "rm"], Response::failed(1, "daemon said no\n"));
+        let mut notices: Vec<LaunchNotice> = Vec::new();
+
+        sweep_leftovers(
+            &fake,
+            &host_with(&home, Path::new("/cache/devlaunch")),
+            "ws",
+            "/home/me/ws",
+            &mut notices,
+        );
+
+        assert_eq!(
+            notices,
+            [LaunchNotice::LeftoverContainersNotRemoved {
+                workspace_id: "ws".to_owned(),
+                names: NonEmpty::of(["dev_ws".to_owned()]).expect("one name"),
+                reason: "docker rm failed (Code(1)): daemon said no".to_owned(),
+            }]
+        );
+    }
+
+    /// A local folder is the user's directory: a container that names only the
+    /// folder, and not devpod's directory for the workspace, is not a leftover.
+    #[test]
+    fn a_local_folder_is_not_treated_as_a_clone() {
+        let home = devpod_home_with(&[]);
+        let fake = FakeRunner::new();
+        fake.script(
+            ["docker", "ps"],
+            Response::stdout("aaa\tmy_db\t/home/me/proj\t/home/me/proj/compose.yml\n"),
+        );
+        let mut notices: Vec<LaunchNotice> = Vec::new();
+
+        sweep_leftovers(
+            &fake,
+            &host_with(&home, Path::new("/cache/devlaunch")),
+            "proj",
+            "/home/me/proj",
+            &mut notices,
+        );
+
+        assert_eq!(fake.args_to("docker").len(), 1, "{:?}", fake.argvs());
+        assert!(notices.is_empty());
+    }
+
+    /// A repository's directory under the clone root holds every clone of that
+    /// repository: launched as a folder, it is not the clone of a workspace named
+    /// after its leaf, and the live workspaces' containers under it stay.
+    #[test]
+    fn a_launch_at_a_clones_parent_leaves_the_clones_containers() {
+        let home = devpod_home_with(&[]);
+        let cache = Path::new("/cache/devlaunch");
+        let repo = crate::domain::xdg::clone_root_in(cache).join("o/r");
+        let fake = FakeRunner::new();
+        fake.script(
+            ["docker", "ps"],
+            Response::stdout(format!(
+                "aaa\tdev_ws\t{dir}\t{dir}/a.yml\n",
+                dir = repo.join("ws/.devcontainer").display(),
+            )),
+        );
+        let mut notices: Vec<LaunchNotice> = Vec::new();
+
+        sweep_leftovers(
+            &fake,
+            &host_with(&home, cache),
+            "r",
+            &repo.display().to_string(),
+            &mut notices,
+        );
+
+        assert_eq!(fake.args_to("docker").len(), 1, "{:?}", fake.argvs());
+        assert!(notices.is_empty());
+    }
+}
+
 /// One `devpod up`, as data.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct UpRequest<'a> {
@@ -1206,6 +1553,9 @@ pub(crate) struct UpRequest<'a> {
     pub(crate) rebuild: Rebuild,
     /// A `devcontainer.json` path from [`spec::resolve_devcontainer_ref`].
     pub(crate) devcontainer: Option<&'a DevcontainerPath>,
+    /// The image devpod uses when the repository has no devcontainer config:
+    /// `[worktree] fallback_image`, read through [`Host::fallback_image`].
+    pub(crate) fallback_image: Option<&'a str>,
 }
 
 impl<'a> UpRequest<'a> {
@@ -1218,7 +1568,14 @@ impl<'a> UpRequest<'a> {
             ide: Ide::NoIde,
             rebuild: Rebuild::Reuse,
             devcontainer: None,
+            fallback_image: None,
         }
+    }
+
+    #[must_use]
+    pub(crate) fn with_fallback_image(mut self, image: Option<&'a str>) -> Self {
+        self.fallback_image = image;
+        self
     }
 
     #[must_use]
@@ -1267,6 +1624,12 @@ pub(crate) fn up_args(
     if let Some(id) = request.naming.create_as() {
         args.push("--id".to_owned());
         args.push(id.to_owned());
+        // Only on a create: devpod reads it only when it finds no devcontainer
+        // config, and it decides that once, when it creates the workspace.
+        if let Some(image) = request.fallback_image {
+            args.push("--fallback-image".to_owned());
+            args.push(image.to_owned());
+        }
     }
     args.push("--ide".to_owned());
     args.push(request.ide.word().to_owned());
@@ -1383,7 +1746,7 @@ pub(crate) fn serialize_launch(
     }
 }
 
-fn lock_reason(error: &LockError) -> String {
+pub(crate) fn lock_reason(error: &LockError) -> String {
     match error {
         LockError::CreateParent { failure, .. }
         | LockError::Open { failure, .. }
@@ -1477,7 +1840,7 @@ pub trait Provision {
     /// fast-attach arm and answered from the same records. A pass that ran to
     /// completion can still have skipped a stage, because which stages a pass
     /// carries depends on what the launch that paid for it was doing: a workspace
-    /// opened by `dl <ws>` was never given codex, and `aid --codex <ws>` on it is
+    /// opened by `dl <ws>` was never given codex, and `dla --codex <ws>` on it is
     /// asking for something no pass has installed.
     ///
     /// **Only ever true for a launch that wants codex**, which is what keeps the
@@ -1548,16 +1911,19 @@ impl<'e> ToolProvisioning<'e> {
     /// caller has already resolved devlaunch's cache directory for everything else,
     /// and a second answer here could disagree with the first.
     pub fn from_env(cache: &Path, events: &'e mut dyn Notices<ProvisionEvent>) -> Self {
+        // Located once and handed to both, so the verdict cache and the trust merge
+        // read the same devpod records.
+        let devpod_home = DevpodHome::locate();
         Self {
             switches: Switches::from_env(),
             // `None` is a machine with no home directory to look in: nothing to
             // lend, rather than nothing to do — the setup pass still runs, because
             // the stages it carries are not tools work.
-            host: HostLayout::from_env(),
+            host: HostLayout::from_env(devpod_home.clone()),
             // A `None` devpod home here means something else again: no file to
             // check a remembered verdict against, so nothing is ever trusted and
             // every pass travels, exactly as it did before the cache existed.
-            verdicts: VerdictCache::under(cache, DevpodHome::locate()),
+            verdicts: VerdictCache::under(cache, devpod_home),
             events: RefCell::new(events),
         }
     }
@@ -1803,6 +2169,14 @@ fn up_under_stage(
     // nothing at all on the fast-attach arm, which never reaches this function.
     ensure_a_provider(context.runner(), notices);
 
+    // Inside the launch lock and in front of the `up`: a workspace devpod holds
+    // no record of gets a new compose project, and a container an older one left
+    // under a fixed `container_name` makes that project's create fail. The sweep
+    // does nothing for a workspace devpod still holds.
+    if let Some(identity) = request.naming.identity() {
+        sweep_leftovers(context.runner(), host, identity, request.source, notices);
+    }
+
     // Give every workspace the host's gh login, whatever its devcontainer.json
     // does or does not set up for itself. The file is removed when `staged` drops,
     // which is the whole of Python's context manager — including on the path where
@@ -1836,6 +2210,12 @@ fn up_under_stage(
     // This launch is the one paying for the `up`, so no prewarm saved it from
     // anything — whether or not one was fired.
     timing::observe_attach(timing::AttachShape::Miss);
+    // A create is what the event log calls a cold launch: devpod did not list
+    // this workspace, so this `up` builds it rather than starting it.
+    timing::observe_up(
+        request.naming.identity(),
+        matches!(request.naming, Naming::Create { .. }),
+    );
     // The build runs for minutes in the foreground; it leads a process group of
     // its own so a Ctrl-C (or `kill -INT <pid>`) tears the whole build down with
     // `dl` rather than orphaning it holding the launch lock.
@@ -1861,9 +2241,14 @@ fn up_under_stage(
     // holder letting go, measured on the host in devlaunch#602. Nothing here waits
     // for that: the sweep returns and the `up` this is watching goes on to build.
     //
-    // Once per launch, which is the guard `said` was already keeping: the sweep
-    // reads the process table and spends the escalation's grace, and devpod's line
-    // arrives every five seconds for as long as anything is still held.
+    // Said once per launch, and swept on the first line and then again every
+    // [`devpod::SWEEP_AGAIN_EVERY`] lines, which is [`devpod::LockWait`]'s count.
+    // Not on every line: the sweep reads the process table and spends the
+    // escalation's grace, and devpod's line arrives every five seconds for as
+    // long as anything is still held. But not only once either: a holder the
+    // first sweep spared, because a live `dl` was behind it, is an orphan the
+    // moment that `dl` dies, and a launch that never looks again waits on it
+    // forever. A later sweep speaks only when it signalled something.
     //
     // The runner is lifted out of `context` first because the closure needs it too
     // — `runner()` hands back a borrow of the command's lifetime rather than of
@@ -1877,13 +2262,14 @@ fn up_under_stage(
         .identity()
         .unwrap_or(request.source)
         .to_owned();
-    let mut said = false;
+    let mut lock_wait = devpod::LockWait::default();
     let exit = devpod::run_watching(
         runner,
         &Call::new(args)
             .leading_its_own_group()
             .whose_output_is_progress()
-            .with_env(env),
+            .with_env(env)
+            .quieting(context.load_warnings().clone()),
         &mut |line| {
             // Before the lock arm, and not behind `said`: these are the failure
             // being watched for, where the lock line is a wait that may resolve.
@@ -1897,22 +2283,27 @@ fn up_under_stage(
                 notices.say(LaunchNotice::MountSourceEmpty);
                 return;
             }
-            if said || !devpod::says_it_is_blocked(line) {
-                return;
+            let first = match lock_wait.read(line) {
+                devpod::LockLine::Nothing => return,
+                devpod::LockLine::First => true,
+                devpod::LockLine::SweepAgain => false,
+            };
+            if first {
+                notices.say(LaunchNotice::UpBlockedOnTheLock {
+                    workspace_id: blocked_on.clone(),
+                });
             }
-            said = true;
-            notices.say(LaunchNotice::UpBlockedOnTheLock {
-                workspace_id: blocked_on.clone(),
-            });
             // The grace period, really spent, as the binary spends it for `kill`:
             // this call site is core's own, and there is no launch-side clock to
             // thread through eight parameters for the sake of two seconds that
             // only elapse when an orphan actually has to be signalled.
             let released = kill::release_the_lock(runner, &blocked_on, &mut std::thread::sleep);
-            notices.say(LaunchNotice::SweptTheLockHolders {
-                workspace_id: blocked_on.clone(),
-                released,
-            });
+            if first || released.signalled_any() {
+                notices.say(LaunchNotice::SweptTheLockHolders {
+                    workspace_id: blocked_on.clone(),
+                    released,
+                });
+            }
         },
     )?;
     // `up` creates and starts workspaces, so any snapshot of `devpod list` taken
@@ -1998,6 +2389,24 @@ impl HostAgent {
     }
 }
 
+/// The subdirectory (under [`Host::cache_dir`], or under the fallback's own
+/// per-uid directory: see `absent_agent_socket`) that holds nothing but the
+/// placeholder agent socket, and never anything else.
+///
+/// Devpod's `ChownAgentSock` (`pkg/devcontainer/setup/setup.go`) runs
+/// unconditionally after every `devpod up` and recursively
+/// `Lchown`s everything under `filepath.Dir(SSH_AUTH_SOCK)` to the container's
+/// remote user. Before this existed, that directory was the cache root itself,
+/// so a placeholder socket at `<cache_dir>/no-agent.sock` made devpod walk and
+/// chown the *entire cache* -- every clone, every control socket, the lot. A
+/// dedicated directory containing only the placeholder is what keeps that walk
+/// to the one file it was always meant to be about. See [`Host::absent_agent_socket`]
+/// and the free function `absent_agent_socket` below for the full account.
+const AGENT_SOCKET_DIR_NAME: &str = "no-agent-sock";
+
+/// The placeholder agent socket's filename, inside [`AGENT_SOCKET_DIR_NAME`].
+const AGENT_SOCKET_FILE_NAME: &str = "no-agent.sock";
+
 /// A path `${localEnv:SSH_AUTH_SOCK}` can resolve to on a host with no agent.
 ///
 /// The mount, not the agent. A devcontainer.json that binds that variable gets an
@@ -2023,6 +2432,47 @@ impl HostAgent {
 /// syscall. Rust does not unlink a `UnixListener`'s path on drop, which is what
 /// leaves the file behind for the mount to find.
 ///
+/// That account was verified as far as `docker create`'s argv and no further, and
+/// it stopped one step short of where the real failure was. On a host with no
+/// agent, `dl <ws> up` measured:
+///
+/// ```text
+/// warn SSH agent forwarding failed (continuing without agent): dial unix \
+///   /home/kinisi/.cache/devlaunch/no-agent.sock: connect: connection refused
+/// info container user UID/GID already match local user, skipping update
+/// info setting up container
+/// warn SSH agent forwarding failed (continuing without agent): dial unix ... \
+///   connection refused
+/// fatal run agent command failed: exit status 1: Process exited with status 1
+/// chown ssh agent sock file: open /proc/1/fdinfo: permission denied
+/// ```
+///
+/// and, on another host, the same bug wearing a different name:
+/// `chown ssh agent sock file: lchown /home/vscode/.ssh/known_hosts: read-only
+/// file system`. Neither warning is fatal by itself -- forwarding failing and
+/// continuing without an agent is the whole point of this placeholder -- but
+/// `SetupContainer` in devpod's `pkg/devcontainer/setup/setup.go` calls
+/// `ChownAgentSock` unconditionally afterwards regardless of whether forwarding
+/// worked, and that function does:
+///
+/// ```text
+/// agentSockFile := os.Getenv("SSH_AUTH_SOCK")
+/// copy2.ChownR(filepath.Dir(agentSockFile), user)
+/// ```
+///
+/// `ChownR` (`pkg/copy/copy.go`) is a recursive `filepath.WalkDir` that `Lchown`s
+/// every entry it finds. A live agent never hits this: devpod builds its own
+/// relay directory holding exactly one socket before forwarding, so the walk is
+/// trivial by construction. This placeholder used to sit directly in
+/// [`Host::cache_dir`], which made `filepath.Dir` the *whole cache* -- every
+/// clone, every control socket -- and the walk failed the moment it reached
+/// something the container's remote user cannot `chown` (`/proc/1/fdinfo` when
+/// something is bind-mounted from procfs, a read-only mount for `known_hosts`).
+/// So the socket's *liveness* was never the defect this needed fixing a second
+/// time for; the directory it sits in is, and [`AGENT_SOCKET_DIR_NAME`] (and its
+/// per-uid equivalent on the fallback below) is what confines that walk to the
+/// one file it was always meant to be about.
+///
 /// Reused when it is already there: the file carries no state, and re-binding over
 /// a live workspace's mount source is worth avoiding.
 ///
@@ -2041,6 +2491,25 @@ impl HostAgent {
 /// no bytes and no secret -- it is a socket nothing listens on -- so a file left in
 /// the temp directory is the cheapest thing dl can leave anywhere.
 ///
+/// The fallback needs the same dedicated directory the cache path gets, and for
+/// the same `ChownAgentSock` reason documented above -- a socket dropped straight
+/// into the temp directory would make `filepath.Dir(SSH_AUTH_SOCK)` *the temp
+/// directory itself*, which on the common case of `/tmp` is every other program's
+/// scratch files on the host, worse than the bug this whole function exists to
+/// fix. So the directory now carries the uid-keying the filename alone used to
+/// carry before this change -- `devlaunch-<uid>-agent-sock/no-agent.sock`, with
+/// the filename itself fixed rather than uid-keyed -- which still means two
+/// users on one host cannot collide on either the directory or the file inside
+/// it.
+///
+/// That directory component has to stay inside the 104-byte budget
+/// [`bind_placeholder`] enforces, same as everything else here. Worst case, with a
+/// uid at the 32-bit maximum (10 digits) and `/tmp` itself (devpod's own fallback
+/// when `TMPDIR` is unset, and the shortest of the temp candidates
+/// `osext::temp_dir` tries): `/tmp/devlaunch-4294967295-agent-sock/no-agent.sock`
+/// is 5 + 10 + 10 + 11 + 1 + 13 = 50 bytes, plus the NUL `SUN_PATH` already counts
+/// -- well clear of 104 even before `osext::temp_dir` picks something shorter.
+///
 /// `None` only when neither can be bound, and then the launch proceeds exactly as
 /// it did before this existed.
 fn absent_agent_socket(host: &Host) -> Option<PathBuf> {
@@ -2050,29 +2519,43 @@ fn absent_agent_socket(host: &Host) -> Option<PathBuf> {
     // SAFETY: `getuid` reads the calling process's real uid. It cannot fail, takes
     // no pointer and touches no memory this process owns.
     let uid = unsafe { libc::getuid() };
-    let name = format!("devlaunch-{uid}-no-agent.sock");
+    let dir_name = format!("devlaunch-{uid}-agent-sock");
     // `/tmp` by name when the resolved temp directory is itself too deep, which
     // `osext::temp_dir` allows: it honours `TMPDIR` and falls back as far as the
     // *current directory*. A fallback that exists only because a path was too long
     // must not inherit another long path -- that is this fix degrading back into
     // the bug, which is the whole reason there are two candidates.
-    let temp = crate::osext::temp_dir().join(&name);
-    bind_placeholder(&temp).or_else(|| bind_placeholder(&PathBuf::from("/tmp").join(&name)))
+    let temp = crate::osext::temp_dir()
+        .join(&dir_name)
+        .join(AGENT_SOCKET_FILE_NAME);
+    bind_placeholder(&temp).or_else(|| {
+        bind_placeholder(
+            &PathBuf::from("/tmp")
+                .join(&dir_name)
+                .join(AGENT_SOCKET_FILE_NAME),
+        )
+    })
 }
 
 /// One candidate: the socket that is already there, or a newly bound one.
 ///
 /// Three things this does not do, each of which was a defect before it did not.
 ///
-/// **It does not trust a path it did not make.** The reuse check is
-/// `symlink_metadata` and an owner test, not `metadata`: the latter follows
-/// symlinks, so on a shared host another user could leave a symlink to *their*
-/// live agent where the fallback looks, and dl would hand devpod a path that
-/// bind-mounts the attacker's agent into the workspace -- where an `ssh-add` loads
-/// the user's key into it and a `git push` asks it to authenticate. `/tmp` is
-/// world-writable and its sticky bit stops deletion, not creation, so uid-keying
-/// the name prevents an accident and nothing else. Anything at the path that is
-/// not a socket this user owns is replaced.
+/// **It does not trust a path it did not make, and that now covers the directory
+/// as well as the socket.** The reuse check is `symlink_metadata` and an owner
+/// test, not `metadata`: the latter follows symlinks, so on a shared host another
+/// user could leave a symlink to *their* live agent where the fallback looks, and
+/// dl would hand devpod a path that bind-mounts the attacker's agent into the
+/// workspace -- where an `ssh-add` loads the user's key into it and a `git push`
+/// asks it to authenticate. `/tmp` is world-writable and its sticky bit stops
+/// deletion, not creation, so uid-keying the name prevents an accident and
+/// nothing else. Anything at the path that is not a socket this user owns is
+/// replaced, and the same is true one level up: [`ensure_our_dir`] refuses a
+/// parent that already exists as a symlink or as a directory somebody else owns,
+/// rather than writing into it, because that directory is exactly what devpod's
+/// `ChownAgentSock` walks (see the doc on the free function `absent_agent_socket`)
+/// and handing it a path this process does not exclusively own would let another
+/// user's files be `chown`d by this launch, or vice versa.
 ///
 /// **It does not accept a path that cannot hold a socket.** A `sockaddr_un` holds
 /// 104 bytes at the smaller of dl's two platforms ([`crate::clients::ssh`] measures
@@ -2080,7 +2563,7 @@ fn absent_agent_socket(host: &Host) -> Option<PathBuf> {
 /// work is worth refusing before removing whatever is there for it.
 ///
 /// **It does not leave the path absent, even briefly.** Two `dl` processes at once
-/// is ordinary rather than exotic: `aid` spawns a prewarm boot beside its own
+/// is ordinary rather than exotic: `dla` spawns a prewarm boot beside its own
 /// launch, and wf fires `dl <ws> up` the moment a launch is staged. Both taking
 /// `remove` then `bind` means the second unlinks the first's socket, and a
 /// `devpod up` that resolves the bind source inside that window is refused with
@@ -2091,10 +2574,23 @@ fn bind_placeholder(path: &Path) -> Option<PathBuf> {
     if path.as_os_str().len() >= SUN_PATH {
         return None;
     }
+    // The directory is settled BEFORE the socket is, and the order is the whole
+    // guarantee rather than a tidy-up. `is_our_socket` decides with
+    // `symlink_metadata`, which refuses to follow a symlink at the FINAL
+    // component and follows every component above it -- so a parent replaced by
+    // a symlink leaves a perfectly genuine socket of this user's reachable
+    // through it, and a reuse that returned here first would hand devpod a path
+    // whose directory is somebody else's. devpod `Lchown`s the whole of
+    // `filepath.Dir(SSH_AUTH_SOCK)`, so that is the tree it would walk.
+    //
+    // Reported by review on #648. The doc above already claimed the parent was
+    // refused "the same" as the socket; only the no-socket path actually did it.
+    if !ensure_our_dir(path.parent()?) {
+        return None;
+    }
     if is_our_socket(path) {
         return Some(path.to_owned());
     }
-    std::fs::create_dir_all(path.parent()?).ok()?;
     // SAFETY: as above.
     let staging = path.with_extension(format!("{}.tmp", std::process::id()));
     let _ = std::fs::remove_file(&staging);
@@ -2105,6 +2601,33 @@ fn bind_placeholder(path: &Path) -> Option<PathBuf> {
         return None;
     }
     Some(path.to_owned())
+}
+
+/// Makes sure `dir` exists and is a plain directory only this user could have
+/// put there, without ever trusting one it did not make itself.
+///
+/// Mirrors [`is_our_socket`]'s refusal to follow a symlink: deciding with
+/// `symlink_metadata`, never `metadata`, because a symlinked directory could
+/// alias a path another user controls, and this directory is exactly what
+/// devpod's `ChownAgentSock` recursively walks and `Lchown`s (see the doc on the
+/// free function `absent_agent_socket`). A directory this process did not create
+/// and does not own is refused the same way [`bind_placeholder`] refuses a socket
+/// it did not make -- left alone, with `false` reported rather than written into
+/// or removed. Creating a directory nobody else can then race into is not
+/// something this needs to defend beyond the owner check: unlike `/tmp` itself,
+/// the parent this is joined under is either dl's own cache dir or a per-uid name
+/// under the temp dir, so nothing else is expected to contend for this exact
+/// path.
+fn ensure_our_dir(dir: &Path) -> bool {
+    match std::fs::symlink_metadata(dir) {
+        Ok(meta) => {
+            use std::os::unix::fs::MetadataExt;
+            // SAFETY: as above.
+            let uid = unsafe { libc::getuid() };
+            meta.is_dir() && meta.uid() == uid
+        }
+        Err(_) => std::fs::create_dir_all(dir).is_ok(),
+    }
 }
 
 /// Whether `path` is a socket this user owns, without following a symlink to
@@ -2642,7 +3165,13 @@ pub(crate) struct SessionContext<'a> {
     pub(crate) host: &'a Host,
     pub(crate) token: &'a HostToken,
     pub(crate) claude_seen: &'a ClaudeSeen,
+    /// devpod's warnings the session keeps off the terminal: the command's, from
+    /// [`CommandContext::load_warnings`]. See [`Self::quieting`].
+    pub(crate) quiet: &'a devpod::LoadWarnings,
 }
+
+/// What a session that was not told otherwise keeps quiet: nothing.
+static NO_LOAD_WARNINGS: devpod::LoadWarnings = devpod::LoadWarnings::NONE;
 
 impl<'a> SessionContext<'a> {
     pub fn new(
@@ -2656,7 +3185,16 @@ impl<'a> SessionContext<'a> {
             host,
             token,
             claude_seen,
+            quiet: &NO_LOAD_WARNINGS,
         }
+    }
+
+    /// Drop devpod's warnings about the damaged records the command named from
+    /// the session's stderr (devlaunch#705).
+    #[must_use]
+    pub(crate) fn quieting(mut self, warnings: &'a devpod::LoadWarnings) -> Self {
+        self.quiet = warnings;
+        self
     }
 
     /// The host's token, asked for at most once across the whole launch.
@@ -2826,8 +3364,13 @@ pub(crate) fn workspace_ssh(
     // session turns out to take.
     // With the line the container hook completes when the agent reports a new
     // session id, so a restart after `/clear` reopens the session in the pane.
+    let program = herdr::restore_program(session.host.invoked_as.as_deref());
     let hook_prefix = session.host.agent_resume.as_ref().and_then(|resume| {
-        resume.hook_prefix(workspace_id, session.host.claude.profile.as_deref())
+        resume.hook_prefix(
+            &program,
+            workspace_id,
+            session.host.claude.profile.as_deref(),
+        )
     });
     let relay = herdr::Reporting::resolve(&session.host.herdr)
         .map(|reporting| reporting.with_resume_prefix(hook_prefix))
@@ -2849,7 +3392,11 @@ pub(crate) fn workspace_ssh(
             &session.host.herdr,
             session.host.herdr_bin.as_deref(),
             agent,
-            resume.argv(workspace_id, session.host.claude.profile.as_deref()),
+            resume.argv(
+                &program,
+                workspace_id,
+                session.host.claude.profile.as_deref(),
+            ),
         )
     });
     let session_outcome = beside_resume_report(session.runner, resume.as_ref(), || {
@@ -2893,6 +3440,68 @@ pub(crate) fn workspace_ssh(
     session_outcome
 }
 
+/// Report each line typed back into a pane as that pane's line again, and answer
+/// the panes whose line nobody saw herdr keep, each with what became of it.
+///
+/// One thread per pane, because each one waits up to seconds for herdr to see
+/// its new agent, and the waits overlap.
+fn report_typed_lines_again(
+    runner: &dyn Runner,
+    manager: &agent_sessions::HerdrPanes,
+    held: &agent_sessions::HeldSessions,
+    restarted: &[agent_sessions::Restarted],
+) -> Vec<(String, agent_sessions::LineKept)> {
+    unconfirmed_lines(held, restarted, &|session| {
+        agent_sessions::report_again(
+            runner,
+            manager,
+            session,
+            &report_seq,
+            &read_session_file,
+            &|pause| {
+                std::thread::sleep(pause);
+                true
+            },
+        )
+    })
+}
+
+/// The panes among the typed ones whose line `report` did not see kept, each
+/// with what `report` came to, one thread per pane.
+///
+/// A report that panics confirmed nothing, so its pane counts as not kept: the
+/// user is told, rather than left to find the agent ended at the next recreate.
+fn unconfirmed_lines(
+    held: &agent_sessions::HeldSessions,
+    restarted: &[agent_sessions::Restarted],
+    report: &(dyn Fn(&agent_sessions::HeldSession) -> agent_sessions::LineKept + Sync),
+) -> Vec<(String, agent_sessions::LineKept)> {
+    let typed: Vec<&agent_sessions::HeldSession> = held
+        .sessions
+        .iter()
+        .filter(|session| {
+            restarted.iter().any(|outcome| {
+                matches!(outcome, agent_sessions::Restarted::Typed { pane_id } if *pane_id == session.pane_id)
+            })
+        })
+        .collect();
+    std::thread::scope(|scope| {
+        let reports: Vec<_> = typed
+            .iter()
+            .map(|session| (session, scope.spawn(move || report(session))))
+            .collect();
+        reports
+            .into_iter()
+            .filter_map(|(session, report)| {
+                match report.join().unwrap_or(agent_sessions::LineKept::NotKept) {
+                    agent_sessions::LineKept::Kept => None,
+                    unconfirmed => Some((session.pane_id.clone(), unconfirmed)),
+                }
+            })
+            .collect()
+    })
+}
+
 /// Run `session` with the resume argv reported beside it, on a thread of its own.
 ///
 /// The report is retried for seconds and the session lasts hours, so the report
@@ -2913,12 +3522,8 @@ fn beside_resume_report<T>(
             session_manager::report_resume(
                 runner,
                 report,
-                &|| {
-                    SystemTime::now()
-                        .duration_since(SystemTime::UNIX_EPOCH)
-                        .map_or(0, |since| since.as_nanos())
-                },
-                &|path| std::fs::read_to_string(path).ok(),
+                &report_seq,
+                &read_session_file,
                 &|pause| stop.wait(pause),
             )
         });
@@ -2926,6 +3531,19 @@ fn beside_resume_report<T>(
         stop.now();
         outcome
     })
+}
+
+/// The number on a report to herdr: the wall clock in nanoseconds, so a later
+/// report always outnumbers an earlier one, and herdr drops the older.
+fn report_seq() -> u128 {
+    SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map_or(0, |since| since.as_nanos())
+}
+
+/// Read herdr's session file, or nothing when it cannot be read.
+fn read_session_file(path: &std::path::Path) -> Option<String> {
+    std::fs::read_to_string(path).ok()
 }
 
 /// A flag one thread raises and another sleeps on.
@@ -3116,7 +3734,9 @@ fn devpod_session(
     // their `/proc/<pid>/environ`, and this `devpod` is the descendant it finds.
     // Sending it into the container as well would name the agent to a container
     // that is not the one running it.
-    let call = Call::new(args).with_env(herdr::inherited_with(forwarding.env, visibility.agent));
+    let call = Call::new(args)
+        .with_env(herdr::inherited_with(forwarding.env, visibility.agent))
+        .quieting(session.quiet.clone());
     notices.say(LaunchNotice::SshCommand { argv: call.argv() });
 
     // Only stderr is read, which under a pty carries devpod's own warnings and
@@ -3630,7 +4250,7 @@ impl HerdrTabRename {
 /// Both names for `name` on this host: the escape and the tab rename, together.
 ///
 /// For a caller that has something to name *before* it has a launch to take the
-/// name from. `aid` is the one: with no prompt on the line it opens the prompt
+/// name from. `dla` is the one: with no prompt on the line it opens the prompt
 /// editor first and boots the workspace behind it, deliberately, so the minute a
 /// container takes to come up and the minute a prompt takes to write are the same
 /// minute -- and for the whole of that minute there was no launch yet and so no
@@ -3714,6 +4334,9 @@ pub(crate) fn attach_workspace(
     forward: &mut dyn FnMut(&str),
     notices: &mut dyn Notices<LaunchNotice>,
 ) -> Result<Session, SessionRefused> {
+    // Ready before the attach stage opens: what follows is the session, which
+    // lasts as long as somebody works in it and is no part of the start.
+    timing::ready(Some(workspace_id));
     timing::stage_result(timing::Stage::Attach, || {
         // First, and unconditionally on the way to every session: the terminal is
         // about to belong to something else, and after that this process may not
@@ -4277,8 +4900,8 @@ fn recorded_label(cold: &mut dyn ColdMachinery<'_>, workspace_id: &str) -> Optio
 /// The same answer as [`recorded_label`], for a caller that has a cache directory
 /// and no launch.
 ///
-/// **`aid` is the caller, and the window it covers is the one nothing else can.**
-/// `aid <spec>` with no prompt on the line opens the prompt editor and boots the
+/// **`dla` is the caller, and the window it covers is the one nothing else can.**
+/// `dla <spec>` with no prompt on the line opens the prompt editor and boots the
 /// workspace behind it, so it names the terminal and the herdr tab itself, up
 /// front, from the spec read syntactically (`dl::name_before_launch`). The launch
 /// that would say [`recorded_label`]'s answer has not happened yet and does not
@@ -4317,6 +4940,52 @@ fn label_in(records: &MetadataStorage, workspace_id: &str) -> Option<String> {
             .ok()?
             .label(),
     )
+}
+
+/// The workspaces a tab name was given to, read backwards out of the records.
+///
+/// [`label_in`] the other way round. A launch names the herdr tab and the pane
+/// after the record (`devlaunch@main`), and that name outlives the session: the
+/// tab is closed, the container is still running, and the name is the one thing
+/// the person still has in their head. `dl rmt` typed in that tab reads the name,
+/// and this is how it finds the workspace behind it.
+///
+/// **Only ids `listed` admits come back**, and which of a record's two ids is
+/// asked first is [`stored_as`]'s order reversed on purpose: `devpod_workspace_id`
+/// is the name devpod was actually given, so it is the one a listing holds. A
+/// record nothing lists is a workspace deleted months ago -- `metadata.json` is
+/// append-mostly -- and must not turn a tab name into an id devpod has never
+/// heard of.
+///
+/// **More than one answer is an answer.** Names need not be unique: two owners'
+/// forks of one repo on one branch carry the same label, and so do two records of
+/// one triple under different id schemes. The caller refuses rather than picks,
+/// because the verb this serves, `rmt`, deletes.
+#[must_use]
+pub fn recorded_ids_labelled(
+    records: &MetadataStorage,
+    label: &str,
+    listed: impl Fn(&str) -> bool,
+) -> Vec<String> {
+    let mut ids: Vec<String> = records
+        .list_worktrees(crate::domain::metadata::WorktreeFilter::All)
+        .into_iter()
+        .filter(|record| {
+            WorkspaceId::new(&record.owner, &record.repo, &record.branch)
+                .is_ok_and(|workspace| workspace.label() == label)
+        })
+        .filter_map(|record| {
+            record
+                .devpod_workspace_id
+                .iter()
+                .chain(std::iter::once(&record.workspace_id))
+                .find(|id| listed(id))
+                .cloned()
+        })
+        .collect();
+    ids.sort();
+    ids.dedup();
+    ids
 }
 
 /// The devpod workspace id `metadata.json` holds for a triple, if any.
@@ -4579,6 +5248,10 @@ pub enum LaunchVerb {
     Code,
     /// `dl <spec> recreate`: rebuild the container, then attach.
     Recreate,
+    /// `dl --refresh-stale`: rebuild the container and start its held agents
+    /// again, as `recreate` does, and attach nothing. It runs unattended, after a
+    /// daily pull, where there is nobody to hand a session to.
+    RecreateUnattended,
     /// `dl <spec> reset`: clean slate, then attach.
     Reset,
     /// `dl <spec> restart`: stop and start without rebuilding, then attach.
@@ -4591,7 +5264,7 @@ impl LaunchVerb {
     /// What this verb asks devpod to rebuild.
     fn rebuild(&self) -> Rebuild {
         match self {
-            Self::Recreate => Rebuild::Recreate,
+            Self::Recreate | Self::RecreateUnattended => Rebuild::Recreate,
             Self::Reset => Rebuild::Reset,
             Self::Attach { .. } | Self::Up | Self::Code | Self::Restart | Self::Dotfiles => {
                 Rebuild::Reuse
@@ -4606,6 +5279,7 @@ impl LaunchVerb {
             Self::Attach { .. }
             | Self::Up
             | Self::Recreate
+            | Self::RecreateUnattended
             | Self::Reset
             | Self::Restart
             | Self::Dotfiles => Ide::NoIde,
@@ -4617,7 +5291,7 @@ impl LaunchVerb {
         match self {
             Self::Attach { command } => command.as_ref(),
             Self::Recreate | Self::Reset | Self::Restart => None,
-            Self::Up | Self::Code | Self::Dotfiles => None,
+            Self::Up | Self::Code | Self::Dotfiles | Self::RecreateUnattended => None,
         }
     }
 
@@ -4629,6 +5303,18 @@ impl LaunchVerb {
     /// either ran or it did not.
     fn warms_the_cache_when_up_refuses(&self) -> bool {
         matches!(self, Self::Up | Self::Code)
+    }
+
+    /// Whether this verb rebuilds the container in place: `recreate`, and the
+    /// unattended recreate `dl --refresh-stale` runs.
+    fn is_recreate(&self) -> bool {
+        matches!(self, Self::Recreate | Self::RecreateUnattended)
+    }
+
+    /// Whether nobody is there to read a notice or take a session: the recreate
+    /// `dl --refresh-stale` runs after a daily pull.
+    fn is_unattended(&self) -> bool {
+        matches!(self, Self::RecreateUnattended)
     }
 
     /// Whether this verb hands the user a session at the end.
@@ -4687,6 +5373,10 @@ pub enum LaunchRefusal {
         recorded_repo: String,
         recorded_branch: String,
     },
+    /// An unattended recreate of a stale workspace whose image devpod built, and
+    /// devpod's tag for it could not be removed. The recreate would build the
+    /// container from the older image again, so it does not run.
+    DerivedImageKept(DerivedImageKept),
     /// A bare `owner/repo` whose default branch could not be named.
     BranchNotNamed {
         owner: String,
@@ -5018,9 +5708,10 @@ impl<'a, 'r, 'l> Launch<'a, 'r, 'l> {
             LaunchVerb::Up => self.run_up_verb(&placement, devcontainer),
             LaunchVerb::Restart => self.run_restart(verb, devcontainer, &placement),
             LaunchVerb::Attach { .. } => self.run_attach(raw_spec, verb, devcontainer, &placement),
-            LaunchVerb::Code | LaunchVerb::Recreate | LaunchVerb::Reset => {
-                self.run_rebuild(verb, devcontainer, &placement)
-            }
+            LaunchVerb::Code
+            | LaunchVerb::Recreate
+            | LaunchVerb::RecreateUnattended
+            | LaunchVerb::Reset => self.run_rebuild(verb, devcontainer, &placement),
         }
     }
 
@@ -5086,14 +5777,39 @@ impl<'a, 'r, 'l> Launch<'a, 'r, 'l> {
         session
     }
 
-    /// `dl <ws> code`, `recreate`, `reset`.
+    /// `dl <ws> code`, `recreate`, `reset`, and the unattended recreate.
     fn run_rebuild(
         &mut self,
         verb: &LaunchVerb,
         devcontainer: Option<&DevcontainerPath>,
         placement: &Placement,
     ) -> Result<Launched, LaunchAborted> {
-        if let Some(refused) = self.bring_up(verb, devcontainer, placement)? {
+        if verb.is_recreate()
+            && let Some(refused) = self.drop_derived_image(placement.workspace_id(), verb)
+        {
+            return Ok(Launched::Refused(refused));
+        }
+        // Only a recreate: `code` keeps the container when nothing changed, and a
+        // `reset` drops the volumes, so neither is the case this is for.
+        let held = if verb.is_recreate() && placement.is_running() {
+            self.hold_agent_sessions(placement.workspace_id(), verb)
+        } else {
+            None
+        };
+        let up = self.bring_up(verb, devcontainer, placement);
+        // `Blocked` comes only from the OS refusing to start `devpod up`, so the old
+        // container and its agents still run. `NotInstalled` is not here: it also
+        // stands for a devpod gone after an `up` that did recreate, and a refusal
+        // is a devpod that ran and may have removed the container before failing.
+        let untouched = matches!(up, Err(LaunchAborted::DevpodNotRun(NotRun::Blocked(_))));
+        if let Some((manager, held)) = held.filter(|_| !untouched) {
+            if matches!(up, Ok(None)) {
+                self.restart_agent_sessions(&manager, &held);
+            } else {
+                self.hand_back_agent_sessions(&held);
+            }
+        }
+        if let Some(refused) = up? {
             return Ok(Launched::Refused(refused));
         }
         if !verb.attaches() {
@@ -5103,6 +5819,144 @@ impl<'a, 'r, 'l> Launch<'a, 'r, 'l> {
         let session = self.attach(placement, verb.command());
         self.forced_refresh();
         session
+    }
+
+    /// Remove the tag devpod built a stale workspace's image under, so that the
+    /// recreate builds it again from the newer reference (devlaunch#673).
+    ///
+    /// devpod names that tag by a hash of the config, not of the reference, and
+    /// reuses a tag it finds: without this a recreate leaves the workspace on the
+    /// older image. Nothing to do for a workspace that is current, or whose
+    /// container was made from the reference itself. When the tag stays, a
+    /// recreate the user asked for goes ahead with a notice; an unattended one is
+    /// refused, because it would recreate the workspace on every run and never
+    /// make it current.
+    fn drop_derived_image(
+        &mut self,
+        workspace_id: &str,
+        verb: &LaunchVerb,
+    ) -> Option<LaunchRefusal> {
+        let stale = crate::flows::stale_images::stale_images(
+            self.context.runner(),
+            self.host.devpod_home.as_ref(),
+            [workspace_id],
+        );
+        let image = stale.of(workspace_id)?.derived_image()?.to_owned();
+        let why = match docker::untag_image(self.context.runner(), &image) {
+            docker::Answer::Ran { exit, .. } if exit.is_success() => {
+                self.notices.say(LaunchNotice::DerivedImageRemoved {
+                    workspace_id: workspace_id.to_owned(),
+                    image,
+                });
+                return None;
+            }
+            docker::Answer::Ran { stderr, .. } => stderr.trim().to_owned(),
+            docker::Answer::NotInstalled => "docker was not found".to_owned(),
+            docker::Answer::NotStarted(failure) => {
+                format!("docker did not start ({:?})", failure.kind)
+            }
+        };
+        let kept = DerivedImageKept {
+            workspace_id: workspace_id.to_owned(),
+            image,
+            why,
+        };
+        if verb.is_unattended() {
+            return Some(LaunchRefusal::DerivedImageKept(kept));
+        }
+        self.notices.say(LaunchNotice::DerivedImageKept(kept));
+        None
+    }
+
+    /// Find the agents a recreate of `workspace_id` is about to end, and say what
+    /// will become of each (devlaunch#673).
+    ///
+    /// Every way this cannot find them is a notice. The recreate goes ahead.
+    fn hold_agent_sessions(
+        &mut self,
+        workspace_id: &str,
+        verb: &LaunchVerb,
+    ) -> Option<(agent_sessions::HerdrPanes, agent_sessions::HeldSessions)> {
+        let workspace_id = workspace_id.to_owned();
+        let Some(manager) = agent_sessions::HerdrPanes::from_host(self.host) else {
+            // Outside herdr the unattended recreate warns of nothing: `dl
+            // --refresh-stale` recreates there only a container it saw no Claude in.
+            if !verb.is_unattended() {
+                self.notices
+                    .say(LaunchNotice::AgentSessionsUnseen { workspace_id });
+            }
+            return None;
+        };
+        let Some(held) = agent_sessions::collect(
+            self.context.runner(),
+            &manager,
+            &workspace_id,
+            &read_session_file,
+        ) else {
+            self.notices
+                .say(LaunchNotice::AgentSessionsUnanswered { workspace_id });
+            return None;
+        };
+        for pane in &held.unresumable {
+            self.notices.say(LaunchNotice::AgentSessionUnresumable {
+                workspace_id: workspace_id.clone(),
+                pane_id: pane.pane_id.clone(),
+                agent: pane.agent.clone(),
+            });
+        }
+        if !held.sessions.is_empty() {
+            self.notices.say(LaunchNotice::AgentSessionsHeld {
+                workspace_id,
+                panes: held
+                    .sessions
+                    .iter()
+                    .map(|session| session.pane_id.clone())
+                    .collect(),
+            });
+        }
+        Some((manager, held))
+    }
+
+    /// When the recreate's `up` did not finish, hand each held agent's line to
+    /// the user to run by hand.
+    fn hand_back_agent_sessions(&mut self, held: &agent_sessions::HeldSessions) {
+        for session in &held.sessions {
+            self.notices.say(LaunchNotice::AgentSessionNotRestarted {
+                pane_id: session.pane_id.clone(),
+                line: session.shell_line(),
+            });
+        }
+    }
+
+    /// Start each held agent again in its pane, after the recreate's `up` finished.
+    fn restart_agent_sessions(
+        &mut self,
+        manager: &agent_sessions::HerdrPanes,
+        held: &agent_sessions::HeldSessions,
+    ) {
+        let restarted =
+            agent_sessions::restart(self.context.runner(), manager, held, &std::thread::sleep);
+        let unconfirmed =
+            report_typed_lines_again(self.context.runner(), manager, held, &restarted);
+        for outcome in restarted {
+            self.notices.say(match outcome {
+                agent_sessions::Restarted::Typed { pane_id } => {
+                    match unconfirmed.iter().find(|(pane, _)| *pane == pane_id) {
+                        Some((_, agent_sessions::LineKept::Unchecked)) => {
+                            LaunchNotice::AgentSessionLineUnchecked { pane_id }
+                        }
+                        Some(_) => LaunchNotice::AgentSessionLineNotKept { pane_id },
+                        None => LaunchNotice::AgentSessionRestarted { pane_id },
+                    }
+                }
+                agent_sessions::Restarted::NotTyped { pane_id, line } => {
+                    LaunchNotice::AgentSessionNotRestarted { pane_id, line }
+                }
+                agent_sessions::Restarted::OwnPane { line, .. } => {
+                    LaunchNotice::AgentSessionInThisPane { line }
+                }
+            });
+        }
     }
 
     /// `dl <ws> restart`: stop and start without rebuilding.
@@ -5198,7 +6052,9 @@ impl<'a, 'r, 'l> Launch<'a, 'r, 'l> {
                 Placement::Creating { workspace_id, .. } => Naming::Create { workspace_id },
                 Placement::Known { .. } | Placement::Listed { .. } => Naming::Anonymous,
             };
-            let request = UpRequest::new(placement.source(), naming);
+            let fallback_image = self.host.fallback_image.for_up(naming);
+            let request = UpRequest::new(placement.source(), naming)
+                .with_fallback_image(fallback_image.as_deref());
             let title = self.container_title(placement.title());
             let outcome = workspace_up(
                 self.context,
@@ -5220,7 +6076,8 @@ impl<'a, 'r, 'l> Launch<'a, 'r, 'l> {
             self.host,
             &self.token,
             &self.claude_seen,
-        );
+        )
+        .quieting(self.context.load_warnings());
         let refreshed = dotfiles_update(
             &session,
             placement.workspace_id(),
@@ -5238,7 +6095,9 @@ impl<'a, 'r, 'l> Launch<'a, 'r, 'l> {
         devcontainer: Option<&DevcontainerPath>,
         placement: &Placement,
     ) -> Result<Option<LaunchRefusal>, LaunchAborted> {
+        let fallback_image = self.host.fallback_image.for_up(placement.naming());
         let request = UpRequest::new(placement.source(), placement.naming())
+            .with_fallback_image(fallback_image.as_deref())
             .with_ide(verb.ide())
             .with_rebuild(verb.rebuild())
             .with_devcontainer(devcontainer);
@@ -5330,7 +6189,7 @@ impl<'a, 'r, 'l> Launch<'a, 'r, 'l> {
         // No records and no pass means no login forwarded, which is a real limit and
         // the least bad of three. Paying a pass here to find out was tried: it puts
         // two setup-stage warnings on the terminal of every first attach, on the
-        // hottest path dl has, and an aid test caught it. Forwarding anyway was the
+        // hottest path dl has, and a dla test caught it. Forwarding anyway was the
         // other option, and it would override a mounted credential that can refresh
         // itself, on every warm attach, for as long as no pass ran.
         //
@@ -5350,7 +6209,8 @@ impl<'a, 'r, 'l> Launch<'a, 'r, 'l> {
             self.host,
             &self.token,
             &self.claude_seen,
-        );
+        )
+        .quieting(self.context.load_warnings());
         let session = attach_workspace(
             &context,
             placement.workspace_id(),
@@ -5673,6 +6533,47 @@ mod tests {
                 .to_string(),
             )
             .expect("a create result");
+            self
+        }
+
+        /// devpod's record for a workspace whose container runs an image devpod
+        /// built, `proj-8260d:devpod-9409`, on an older `ghcr.io/o/img:latest`,
+        /// and docker's answers that make it stale.
+        fn with_stale_derived_image(self, workspace_id: &str) -> Self {
+            let home = self.devpod_home();
+            self.write_record(workspace_id);
+            std::fs::write(
+                home.result("default", workspace_id),
+                serde_json::json!({
+                    "ContainerDetails": {
+                        "ID": "c1",
+                        "Config": { "Image": "proj-8260d:devpod-9409" },
+                    },
+                    "MergedConfig": { "image": "ghcr.io/o/img:latest" },
+                })
+                .to_string(),
+            )
+            .expect("a create result");
+            let format = |kind: &str, format: &str| {
+                ["docker", "inspect", "--type", kind, "--format", format].map(str::to_owned)
+            };
+            self.runner.script(
+                format("container", "{{.Id}} {{.Image}}"),
+                Response::stdout("c1 sha256:derived\n"),
+            );
+            let image = format("image", "{{.Id}} {{.Created}} {{json .RootFS.Layers}}");
+            let mut derived = image.to_vec();
+            derived.push("sha256:derived".to_owned());
+            self.runner.script(
+                derived,
+                Response::stdout("sha256:derived 2026-10-01T00:00:00Z [\"l1\",\"f1\"]\n"),
+            );
+            let mut reference = image.to_vec();
+            reference.push("ghcr.io/o/img:latest".to_owned());
+            self.runner.script(
+                reference,
+                Response::stdout("sha256:base2 2026-10-05T00:00:00Z [\"l2\"]\n"),
+            );
             self
         }
 
@@ -6561,15 +7462,24 @@ mod tests {
     /// One `up` of `myws` that devpod parks on its workspace lock, against a host
     /// whose process table is `table`.
     fn up_blocked_against(table: &str) -> Blocked {
+        up_blocked_for_lines(table, 1)
+    }
+
+    /// The same, with devpod saying its lock line `lines` times before it gets
+    /// the lock.
+    fn up_blocked_for_lines(table: &str, lines: usize) -> Blocked {
+        up_blocked_through(&[table], lines)
+    }
+
+    /// The same, against a host whose process table reads `tables` in turn.
+    fn up_blocked_through(tables: &[&str], lines: usize) -> Blocked {
         let scene = Scene::new();
         scene.runner.script(
             ["devpod", "up"],
-            Response::exited(0).and_stdout(BLOCKED_ON_THE_LOCK),
+            Response::exited(0).and_stdout(BLOCKED_ON_THE_LOCK.repeat(lines)),
         );
-        scene
-            .runner
-            .script(["ps"], Response::stdout(table.to_owned()));
-        let mut context = CommandContext::new(&scene.runner);
+        let runner = TablesInTurn::new(&scene.runner, tables);
+        let mut context = CommandContext::new(&runner);
         let token = HostToken::new();
         let request = UpRequest::new(
             "owner/repo",
@@ -6594,7 +7504,61 @@ mod tests {
         Blocked {
             notices,
             signals: scene.runner.args_to("kill"),
-            tables_read: scene.runner.calls_to("ps").len(),
+            tables_read: runner.tables_read(),
+        }
+    }
+
+    /// A runner that answers `ps` with `tables` in turn, the last one for every
+    /// read after it, and hands every other spawn to `rest`.
+    struct TablesInTurn<'a> {
+        rest: &'a FakeRunner,
+        tables: Vec<FakeRunner>,
+        read: Mutex<usize>,
+    }
+
+    impl<'a> TablesInTurn<'a> {
+        fn new(rest: &'a FakeRunner, tables: &[&str]) -> Self {
+            assert!(!tables.is_empty(), "at least one table to answer with");
+            Self {
+                rest,
+                tables: tables
+                    .iter()
+                    .map(|table| FakeRunner::new().with_script(["ps"], Response::stdout(*table)))
+                    .collect(),
+                read: Mutex::new(0),
+            }
+        }
+
+        fn tables_read(&self) -> usize {
+            *self.read.lock().unwrap_or_else(PoisonError::into_inner)
+        }
+    }
+
+    impl Runner for TablesInTurn<'_> {
+        fn capture(&self, spec: &SpawnSpec) -> Outcome<CapturedText> {
+            if spec.program() != "ps" {
+                return self.rest.capture(spec);
+            }
+            let mut read = self.read.lock().unwrap_or_else(PoisonError::into_inner);
+            let table = &self.tables[(*read).min(self.tables.len() - 1)];
+            *read += 1;
+            table.capture(spec)
+        }
+
+        fn passthrough(&self, spec: &SpawnSpec) -> Outcome {
+            self.rest.passthrough(spec)
+        }
+
+        fn session(&self, spec: &SpawnSpec, on_stderr_line: &mut dyn FnMut(&str)) -> Outcome {
+            self.rest.session(spec, on_stderr_line)
+        }
+
+        fn watched(&self, spec: &SpawnSpec, on_line: &mut dyn FnMut(&str)) -> Outcome {
+            self.rest.watched(spec, on_line)
+        }
+
+        fn detach(&self, what: &Invocation) -> DetachOutcome {
+            self.rest.detach(what)
         }
     }
 
@@ -6705,6 +7669,75 @@ mod tests {
         );
     }
 
+    /// A wait that goes on is swept again, once a minute of devpod's lines. A
+    /// holder the first sweep spared because a live `dl` was behind it becomes an
+    /// orphan the moment that `dl` dies, and a launch that swept only once would
+    /// then wait on it for good. The repeat says nothing when it took nothing: the
+    /// first sweep's finding has already been said.
+    #[test]
+    fn an_up_that_stays_blocked_sweeps_again_and_repeats_no_finding() {
+        let lines = 1 + usize::try_from(devpod::SWEEP_AGAIN_EVERY).expect("a small count");
+        let blocked = up_blocked_for_lines(
+            "    1       0 /sbin/init\n 5000       1 dl myws\n 5001    5000 devpod up myws\n",
+            lines,
+        );
+
+        assert_eq!(
+            blocked.tables_read, 2,
+            "the launch swept on the first lock line and once more a minute later",
+        );
+        assert!(blocked.signals.is_empty(), "{:?}", blocked.signals);
+        assert_eq!(
+            blocked_notices(&blocked.notices),
+            1,
+            "{:?}",
+            blocked.notices
+        );
+        assert_eq!(
+            releases(&blocked.notices).len(),
+            1,
+            "a repeat that took nothing is not said: {:?}",
+            blocked.notices,
+        );
+    }
+
+    /// A holder the first sweep spared, because a live `dl` was behind it, is an
+    /// orphan once that `dl` dies. The later sweep that takes it is said, because
+    /// this time the sweep did something.
+    #[test]
+    fn an_up_whose_spared_holder_is_orphaned_later_reports_the_later_sweep() {
+        let lines = 1 + usize::try_from(devpod::SWEEP_AGAIN_EVERY).expect("a small count");
+
+        let blocked = up_blocked_through(
+            &[
+                "    1       0 /sbin/init\n 5000       1 dl myws\n 5001    5000 devpod up myws\n",
+                "    1       0 /sbin/init\n 5001       1 devpod up myws\n",
+                "    1       0 /sbin/init\n",
+            ],
+            lines,
+        );
+
+        assert_eq!(
+            blocked.signals.first().map(Vec::as_slice),
+            Some(["-TERM".to_owned(), "5001".to_owned()].as_slice()),
+            "the second sweep signalled the holder its `dl` left behind: {:?}",
+            blocked.signals,
+        );
+        let reported = releases(&blocked.notices);
+        let [kill::Released::Swept(spared), kill::Released::Swept(taken)] = reported.as_slice()
+        else {
+            panic!(
+                "the first sweep, then the sweep that took something: {:?}",
+                blocked.notices
+            );
+        };
+        assert!(spared.signalled.is_empty(), "{spared:?}");
+        assert!(
+            matches!(taken.freed(), kill::Freed::Entirely { .. }),
+            "{taken:?}"
+        );
+    }
+
     /// The launch's own `devpod up` is not something holding the workspace: it is
     /// the process *waiting* for it. It names the workspace in its own argv and
     /// its parent is this live `dl`, so the sweep's own reading finds it, calls it
@@ -6748,10 +7781,11 @@ mod tests {
         );
     }
 
-    /// Once per launch, however long devpod goes on repeating its line. The sweep
-    /// reads the process table and spends the escalation's grace, so a sweep on
-    /// devpod's five-second timer would spend the whole of a long wait signalling
-    /// things it had already signalled.
+    /// Not on every line devpod repeats. The sweep reads the process table and
+    /// spends the escalation's grace, so a sweep on devpod's five-second timer
+    /// would spend the whole of a long wait signalling things it had already
+    /// signalled. Three lines is well inside one [`devpod::SWEEP_AGAIN_EVERY`],
+    /// so they get one sweep.
     #[test]
     fn an_up_that_stays_blocked_sweeps_once() {
         let scene = Scene::new();
@@ -7088,6 +8122,28 @@ mod tests {
             std::os::unix::net::UnixStream::connect(&path).is_err(),
             "something is accepting on the placeholder"
         );
+        // The regression this whole change exists to fix: devpod's
+        // `ChownAgentSock` recursively `Lchown`s `filepath.Dir(SSH_AUTH_SOCK)`,
+        // unconditionally, after every `devpod up`. Before the socket got its own
+        // directory, that walk was rooted at the cache dir itself -- every clone,
+        // every control socket. It must not be, and the directory it *is* rooted
+        // at must hold nothing devpod did not put there and nothing else either.
+        let dir = path.parent().expect("the socket has a parent");
+        assert_ne!(
+            dir,
+            scene.cache_dir(),
+            "the placeholder's directory is the cache root -- devpod would chown the whole cache"
+        );
+        let siblings: Vec<_> = std::fs::read_dir(dir)
+            .expect("the placeholder's directory is readable")
+            .filter_map(Result::ok)
+            .map(|entry| entry.file_name())
+            .collect();
+        assert_eq!(
+            siblings,
+            vec![std::ffi::OsString::from(AGENT_SOCKET_FILE_NAME)],
+            "the placeholder's directory holds something devpod would also chown: {siblings:?}"
+        );
     }
 
     /// A host that has an agent is left exactly as it is: devpod inherits the
@@ -7192,6 +8248,70 @@ mod tests {
         assert!(theirs.exists(), "the other user's socket was destroyed");
     }
 
+    /// A symlinked directory where the placeholder's own directory should be is
+    /// refused rather than written into, the same way a symlinked socket is: the
+    /// directory is what devpod recursively chowns, so trusting one this process
+    /// did not make would let another user's tree be walked, or vice versa.
+    #[test]
+    fn a_directory_this_user_does_not_own_is_not_written_into() {
+        let dir = tempfile::tempdir().expect("a scratch dir");
+        let elsewhere = dir.path().join("elsewhere");
+        std::fs::create_dir(&elsewhere).expect("their directory");
+        let aliased = dir.path().join(AGENT_SOCKET_DIR_NAME);
+        std::os::unix::fs::symlink(&elsewhere, &aliased).expect("a symlinked directory");
+
+        assert!(
+            !ensure_our_dir(&aliased),
+            "a symlinked directory was accepted as ours"
+        );
+        assert_eq!(
+            bind_placeholder(&aliased.join(AGENT_SOCKET_FILE_NAME)),
+            None
+        );
+        assert!(
+            std::fs::read_dir(&elsewhere)
+                .expect("readable")
+                .next()
+                .is_none(),
+            "something was written into a directory this process does not own"
+        );
+    }
+
+    /// The same refusal when the socket is already there to be REUSED, which the
+    /// check above it used to return before.
+    ///
+    /// This is the case that makes the ordering load-bearing rather than tidy.
+    /// `is_our_socket` only declines to follow a symlink at the last component,
+    /// so a genuine socket of this user's, reached through a symlinked parent,
+    /// passes it: the reuse returns a path whose DIRECTORY belongs to whoever
+    /// made the link, and devpod recursively chowns exactly that directory.
+    #[test]
+    fn an_existing_socket_under_a_directory_this_user_does_not_own_is_not_reused() {
+        let dir = tempfile::tempdir().expect("a scratch dir");
+        let elsewhere = dir.path().join("elsewhere");
+        std::fs::create_dir(&elsewhere).expect("their directory");
+
+        // A real socket, bound by this process, so it is ours by every test
+        // `is_our_socket` makes -- the point being that the socket is fine and
+        // the directory is not.
+        let theirs = elsewhere.join(AGENT_SOCKET_FILE_NAME);
+        drop(std::os::unix::net::UnixListener::bind(&theirs).expect("a socket"));
+
+        let aliased = dir.path().join(AGENT_SOCKET_DIR_NAME);
+        std::os::unix::fs::symlink(&elsewhere, &aliased).expect("a symlinked directory");
+        let through_the_link = aliased.join(AGENT_SOCKET_FILE_NAME);
+        assert!(
+            is_our_socket(&through_the_link),
+            "the socket itself is this user's, which is what makes this a trap"
+        );
+
+        assert_eq!(
+            bind_placeholder(&through_the_link),
+            None,
+            "a socket under a directory this process does not own was handed to devpod"
+        );
+    }
+
     /// A path too long to hold a socket is refused before anything at it is
     /// removed, rather than after the bind fails.
     #[test]
@@ -7210,7 +8330,7 @@ mod tests {
     }
 
     /// The path is never absent, even for the instant between removing what was
-    /// there and binding. Two dl processes at once is ordinary -- aid spawns a
+    /// there and binding. Two dl processes at once is ordinary -- dla spawns a
     /// prewarm beside its own launch -- and a `devpod up` that resolves the bind
     /// source in that window is refused with `bind source path does not exist`.
     #[test]
@@ -7267,6 +8387,43 @@ mod tests {
         assert!(
             !path.starts_with(&scene.host.cache_dir),
             "the fallback is still inside the cache it could not bind in"
+        );
+        // The same regression as the cache path's: the fallback's directory must
+        // be its own, not the whole of the temp directory devpod would otherwise
+        // recursively chown.
+        let dir = path.parent().expect("the socket has a parent");
+        assert_ne!(
+            dir,
+            crate::osext::temp_dir(),
+            "the fallback's directory is the temp directory itself"
+        );
+        assert_ne!(
+            dir,
+            std::path::Path::new("/tmp"),
+            "the fallback's directory is /tmp itself"
+        );
+        let siblings: Vec<_> = std::fs::read_dir(dir)
+            .expect("the fallback's directory is readable")
+            .filter_map(Result::ok)
+            .map(|entry| entry.file_name())
+            .collect();
+        assert_eq!(
+            siblings,
+            vec![std::ffi::OsString::from(AGENT_SOCKET_FILE_NAME)],
+            "the fallback's directory holds something devpod would also chown: {siblings:?}"
+        );
+        // The arithmetic the doc on `absent_agent_socket` claims: uid-keyed
+        // directory plus filename still clears `SUN_PATH` even at `/tmp`, the
+        // shortest candidate `osext::temp_dir` tries.
+        // SAFETY: `getuid` reads the calling process's real uid. It cannot fail.
+        let uid = unsafe { libc::getuid() };
+        let worst_case = PathBuf::from("/tmp")
+            .join(format!("devlaunch-{uid}-agent-sock"))
+            .join(AGENT_SOCKET_FILE_NAME);
+        assert!(
+            worst_case.as_os_str().len() < SUN_PATH,
+            "{} does not fit sun_path even for this host's uid",
+            worst_case.display()
         );
     }
 
@@ -7743,7 +8900,8 @@ mod tests {
             Naming::Create {
                 workspace_id: "brand-new",
             },
-        );
+        )
+        .with_fallback_image(Some("example.com/fallback:1"));
 
         let args = up_args(&request, &ContextOptions::default(), &pixi, &[]);
 
@@ -7754,6 +8912,8 @@ mod tests {
                 "brand-new".to_owned(),
                 "--id".to_owned(),
                 "brand-new".to_owned(),
+                "--fallback-image".to_owned(),
+                "example.com/fallback:1".to_owned(),
                 "--ide".to_owned(),
                 "none".to_owned(),
                 "--init-env".to_owned(),
@@ -7768,6 +8928,34 @@ mod tests {
                 "--dotfiles-script-env".to_owned(),
                 "PIXI_CACHE_DIR=/var/tmp/devlaunch-pixi".to_owned(),
             ]
+        );
+    }
+
+    #[test]
+    fn a_workspace_devpod_already_knows_gets_no_fallback_image() {
+        // devpod reads the fallback only when it finds no devcontainer config, and
+        // that is decided once, at the create. On a later `up` the flag would say
+        // nothing, so the argv does not carry it (devlaunch#706).
+        let request = UpRequest::new(
+            "myws",
+            Naming::Known {
+                workspace_id: "myws",
+            },
+        )
+        .with_fallback_image(Some("example.com/fallback:1"));
+
+        let args = up_args(
+            &request,
+            &ContextOptions::default(),
+            &PixiCache::NotADirectory {
+                source: PathBuf::from("/nope"),
+            },
+            &[],
+        );
+
+        assert!(
+            !args.iter().any(|arg| arg == "--fallback-image"),
+            "{args:?}"
         );
     }
 
@@ -8142,7 +9330,7 @@ mod tests {
 
     #[test]
     fn a_quoted_prompt_reaches_the_agent_intact() {
-        // `aid repo fix the bug` becomes one quoted argument; it must stay one.
+        // `dla repo fix the bug` becomes one quoted argument; it must stay one.
         let payload = RemotePayload::wrap(
             &RemoteCommand::argv(&["claude", "fix the bug"]),
             ZellijWrap::Off,
@@ -9293,7 +10481,7 @@ mod tests {
     }
 
     /// A Scene in a herdr pane that has not consented to container reporting, with
-    /// `aid`'s resume line handed over.
+    /// `dla`'s resume line handed over.
     fn in_a_pane_resuming(mut scene: Scene, line: &[&str]) -> Scene {
         scene.host.herdr = crate::clients::herdr::HostEnv {
             in_pane: Some("1".to_owned()),
@@ -9348,6 +10536,48 @@ mod tests {
         assert_eq!(
             report[argv_at..],
             ["dl", "myws", "--", "claude", "--resume", "u-1"]
+        );
+    }
+
+    /// A dev build resumes under itself: the line names the `dl` this process was
+    /// started as, by file name, so `dl-next` does not come back as the released `dl`
+    /// (devlaunch#677). Both lines: the one reported now and the hook's prefix.
+    #[test]
+    fn a_resume_line_names_the_dl_that_was_run() {
+        let mut scene = in_a_pane_resuming(
+            Scene::new().on_a_terminal(&["myws"]).with_running("myws"),
+            &["claude", "--resume", "u-1"],
+        );
+        scene.host.invoked_as = Some("/home/u/.local/bin/dl-next".to_owned());
+        let _ = a_session(&scene, Some(&RemoteCommand::argv(&["claude"])));
+        let reports = resume_reports(&scene);
+        let report = reports.first().expect("a resume report");
+        let argv_at = report
+            .iter()
+            .position(|word| word == "--")
+            .expect("an argv")
+            + 1;
+        assert_eq!(
+            report[argv_at..],
+            ["dl-next", "myws", "--", "claude", "--resume", "u-1"]
+        );
+
+        let line = ["claude", "--resume", "u-1"];
+        let by_id: &[&str] = &["claude", "--resume"];
+        let mut scene = consenting_and_resuming(
+            Scene::new().on_a_terminal(&["myws"]).with_running("myws"),
+            &line,
+            Some(by_id),
+        );
+        scene.host.invoked_as = Some("dla-next".to_owned());
+        let _ = a_session(&scene, Some(&RemoteCommand::argv(&["claude"])));
+        assert_eq!(
+            coordinated_ssh(&scene)
+                .env
+                .entries
+                .get(herdr::RESUME_PREFIX_VAR)
+                .map(String::as_str),
+            Some("dl-next myws -- claude --resume")
         );
     }
 
@@ -9505,7 +10735,7 @@ mod tests {
     }
 
     /// A Scene whose pane has consented to container reporting and reaches the
-    /// manager's `Ready` arm, with `aid`'s resume line and its `by_id` handed over.
+    /// manager's `Ready` arm, with `dla`'s resume line and its `by_id` handed over.
     ///
     /// The binary is a real file, because `prepare` measures it; the forward and
     /// the probe are the fake's unscripted successes.
@@ -9828,7 +11058,7 @@ mod tests {
     /// OpenSSH route is unavailable: no alias published yet (a workspace devpod has
     /// only just created), no ssh config, or output redirected. The agent's name
     /// reached the OpenSSH route alone, so on any of those the launch was silently
-    /// nameless -- and `aid`, which sets the variable in its own process before
+    /// nameless -- and `dla`, which sets the variable in its own process before
     /// exec'ing, covered both routes all along.
     #[test]
     fn a_command_that_names_an_agent_names_it_on_the_devpod_route_too() {
@@ -12324,7 +13554,7 @@ mod tests {
     #[test]
     fn the_records_answer_a_reader_holding_only_a_cache_directory_the_same_name() {
         // `recorded_label_in` is the way in for a caller that has no launch to ask.
-        // `aid <id>` with no prompt on the line names the tab in front of a boot it
+        // `dla <id>` with no prompt on the line names the tab in front of a boot it
         // cannot wait for, so it has a cache directory, an id, and nothing else --
         // and it has to reach the name the launch will reach, or the tab carries the
         // bare id for the whole editor window and an entire `devpod up`
@@ -12361,6 +13591,44 @@ mod tests {
             !scene.cache_dir().join("no-cache-here").exists(),
             "a look creates nothing, which is what lets this sit in front of a launch",
         );
+    }
+
+    #[test]
+    fn a_tab_name_reads_back_to_the_listed_workspaces_that_carry_it() {
+        // The tab says `devlaunch@main` long after the session that named it has
+        // gone, and that name is what `dl rmt` reads from the tab. The
+        // record that names the tab is the record that answers, and only for ids
+        // devpod still lists: a stale record must not become an id to act on.
+        let scene = Scene::new();
+        record_worktree(
+            scene.cache_dir(),
+            "blooop",
+            "devlaunch",
+            "main",
+            "devlaunch-main-legacy",
+        );
+        record_worktree(
+            scene.cache_dir(),
+            "someone",
+            "devlaunch",
+            "main",
+            "devlaunch-main-fork",
+        );
+        let records = MetadataStorage::look(MetadataStorage::path_in(scene.cache_dir()));
+
+        assert_eq!(
+            recorded_ids_labelled(&records, "devlaunch@main", |id| id
+                == "devlaunch-main-legacy"),
+            ["devlaunch-main-legacy"],
+        );
+        // Two forks on one branch are one tab name, and both come back: which one
+        // the person meant is theirs to say.
+        assert_eq!(
+            recorded_ids_labelled(&records, "devlaunch@main", |_| true),
+            ["devlaunch-main-fork", "devlaunch-main-legacy"],
+        );
+        assert!(recorded_ids_labelled(&records, "devlaunch@main", |_| false).is_empty());
+        assert!(recorded_ids_labelled(&records, "devlaunch@other", |_| true).is_empty());
     }
 
     #[test]
@@ -13402,6 +14670,736 @@ mod tests {
         assert!(up.contains(&"--recreate".to_owned()), "{up:?}");
     }
 
+    /// A recreate keeps the workspace, so it keeps every volume its containers
+    /// used: per-workspace caches are what a recreate is meant to survive.
+    #[test]
+    fn a_recreate_reads_and_removes_no_volume() {
+        let scene = Scene::new().with_running("myws");
+        let updater = SelfInvocation::new("dl");
+        let completion = scene.cache_dir().join("completion.json");
+        let mut parts = launching(&scene.runner, &updater, &completion);
+        let mut cold = NeverCold;
+        let mut launch = Launch::new(
+            &mut parts.context,
+            &mut parts.refresh,
+            &mut cold,
+            &parts.provision,
+            &scene.host,
+            &mut parts.chatter,
+            &mut parts.said,
+        );
+
+        let _ = launch.run("myws", &LaunchVerb::Recreate, None);
+
+        let volume_calls: Vec<_> = scene
+            .runner
+            .argvs()
+            .into_iter()
+            .filter(|argv| {
+                argv.first().map(String::as_str) == Some("docker")
+                    && (argv.get(1).map(String::as_str) == Some("volume")
+                        || argv.iter().any(|arg| arg.starts_with("volume=")))
+            })
+            .collect();
+        assert_eq!(volume_calls, Vec::<Vec<String>>::new());
+    }
+
+    /// A scene whose launch runs in herdr pane `w1:p9`, with one other pane, `w1:p1`,
+    /// running Claude in `myws` and a saved line to start it again (devlaunch#673).
+    fn in_herdr_beside_claude(scene: &mut Scene) -> Vec<String> {
+        const HERDR: &str = "/opt/herdr/bin/herdr";
+        let socket = scene.cache_dir().join("herdr.sock");
+        scene.host.herdr = herdr::HostEnv {
+            in_pane: Some("1".to_owned()),
+            pane_id: Some("w1:p9".to_owned()),
+            socket: Some(socket.display().to_string()),
+            ..herdr::HostEnv::default()
+        };
+        scene.host.herdr_bin = Some(HERDR.to_owned());
+        let line = vec![
+            "dl",
+            "myws",
+            "--",
+            "claude",
+            "--remote-control=myws",
+            "--resume",
+            "4b1e",
+        ];
+        std::fs::write(
+            scene.cache_dir().join("session.json"),
+            format!(
+                r#"{{"workspaces":[{{"id":"w1","public_pane_numbers":{{"1":1}},"tabs":[{{"panes":{{"1":{{"agent_resume":{{"argv":{}}}}}}}}}]}}]}}"#,
+                serde_json::to_string(&line).expect("json")
+            ),
+        )
+        .expect("a session file");
+        scene.runner.script(
+            [HERDR, "pane", "list"],
+            Response::stdout(
+                r#"{"id":"l","result":{"type":"pane_list","panes":[{"pane_id":"w1:p1","tab_id":"w1:t1","focused":false},{"pane_id":"w1:p9","tab_id":"w1:t2","focused":true}]}}"#,
+            ),
+        );
+        scene.runner.script(
+            [HERDR, "pane", "process-info", "--pane", "w1:p1"],
+            Response::stdout(
+                r#"{"id":"p","result":{"type":"pane_process_info","process_info":{"foreground_processes":[{"argv":["devpod","ssh","myws"]}]}}}"#,
+            ),
+        );
+        scene.runner.script(
+            [HERDR, "agent", "get", "w1:p1"],
+            Response::stdout(
+                r#"{"id":"a","result":{"type":"agent","agent":{"agent":"claude","agent_status":"idle"}}}"#,
+            ),
+        );
+        scene.runner.script([HERDR, "pane", "run"], Response::ok());
+        scene
+            .runner
+            .script([HERDR, "pane", "report-agent-session"], Response::ok());
+        scene.runner.script([HERDR], Response::exited(1));
+        line.into_iter().map(str::to_owned).collect()
+    }
+
+    /// The recreate ends the agent in `w1:p1`, and the launch types its line back
+    /// in once the new container is up and before its own shell takes this pane.
+    #[test]
+    fn a_recreate_starts_the_agents_it_ended_again_in_their_panes() {
+        let mut scene = Scene::new().with_running("myws");
+        let line = in_herdr_beside_claude(&mut scene);
+        let updater = SelfInvocation::new("dl");
+        let completion = scene.cache_dir().join("completion.json");
+        let mut parts = launching(&scene.runner, &updater, &completion);
+        let mut cold = NeverCold;
+        let launched = {
+            let mut launch = Launch::new(
+                &mut parts.context,
+                &mut parts.refresh,
+                &mut cold,
+                &parts.provision,
+                &scene.host,
+                &mut parts.chatter,
+                &mut parts.said,
+            );
+            launch.run("myws", &LaunchVerb::Recreate, None)
+        };
+
+        assert_eq!(
+            launched,
+            Ok(Launched::Session(Session::RemoteExit { status: 0 }))
+        );
+        let argvs = scene.runner.argvs();
+        let at = |wanted: &dyn Fn(&[String]) -> bool| {
+            argvs
+                .iter()
+                .position(|argv| wanted(argv))
+                .unwrap_or_else(|| panic!("not run: {argvs:?}"))
+        };
+        let up = at(&|argv| argv.get(1).map(String::as_str) == Some("up"));
+        let listed = at(&|argv| argv.get(1..3) == Some(&["pane".to_owned(), "list".to_owned()]));
+        let typed = at(&|argv| argv.get(1..3) == Some(&["pane".to_owned(), "run".to_owned()]));
+        let session = at(&|argv| {
+            argv.first().map(String::as_str) == Some("devpod")
+                && argv.get(1).map(String::as_str) == Some("ssh")
+        });
+        assert!(listed < up, "the panes were read after the container went");
+        assert!(
+            up < typed,
+            "the line was typed before the new container was up"
+        );
+        assert!(typed < session, "the line waited behind this pane's shell");
+        assert_eq!(
+            argvs[typed][3..],
+            [
+                "w1:p1".to_owned(),
+                crate::shell::join(line.iter().map(String::as_str))
+            ]
+        );
+        // The typed `dl` reports no line, so the recreate reports the one it
+        // typed: without it the next recreate finds none and ends the agent.
+        let reported = at(&|argv| {
+            argv.get(1..4)
+                == Some(&[
+                    "pane".to_owned(),
+                    "report-agent-session".to_owned(),
+                    "w1:p1".to_owned(),
+                ])
+        });
+        assert!(
+            typed < reported,
+            "the line was reported before it was typed"
+        );
+        assert_eq!(argvs[reported][11..], line[..]);
+        assert!(
+            !parts.said.contains(&LaunchNotice::AgentSessionLineNotKept {
+                pane_id: "w1:p1".to_owned(),
+            }),
+            "{:?}",
+            parts.said
+        );
+        assert!(
+            parts.said.contains(&LaunchNotice::AgentSessionsHeld {
+                workspace_id: "myws".to_owned(),
+                panes: vec!["w1:p1".to_owned()],
+            }),
+            "{:?}",
+            parts.said
+        );
+        assert!(
+            parts.said.contains(&LaunchNotice::AgentSessionRestarted {
+                pane_id: "w1:p1".to_owned(),
+            }),
+            "{:?}",
+            parts.said
+        );
+    }
+
+    /// The thread that reports a typed line panics, so nothing confirmed the
+    /// line. The pane counts as not kept, the same as a refused report.
+    #[test]
+    fn a_report_that_panics_leaves_its_line_not_kept() {
+        let held = agent_sessions::HeldSessions {
+            sessions: vec![
+                agent_sessions::HeldSession {
+                    pane_id: "w3:pAX".to_owned(),
+                    line: vec!["dl".to_owned()],
+                },
+                agent_sessions::HeldSession {
+                    pane_id: "w3:pB2".to_owned(),
+                    line: vec!["dl".to_owned()],
+                },
+            ],
+            unresumable: Vec::new(),
+        };
+        let restarted = [
+            agent_sessions::Restarted::Typed {
+                pane_id: "w3:pAX".to_owned(),
+            },
+            agent_sessions::Restarted::Typed {
+                pane_id: "w3:pB2".to_owned(),
+            },
+        ];
+
+        let unconfirmed = unconfirmed_lines(&held, &restarted, &|session| {
+            assert!(session.pane_id != "w3:pAX", "the report broke");
+            agent_sessions::LineKept::Kept
+        });
+
+        assert_eq!(
+            unconfirmed,
+            [("w3:pAX".to_owned(), agent_sessions::LineKept::NotKept)]
+        );
+    }
+
+    /// herdr refuses the report of the typed line, so the next recreate would
+    /// find no line for the pane. The recreate says so, rather than that all went
+    /// well.
+    #[test]
+    fn a_recreate_says_when_herdr_did_not_keep_a_restarted_agents_line() {
+        let mut scene = Scene::new().with_running("myws");
+        scene.runner.script(
+            ["/opt/herdr/bin/herdr", "pane", "report-agent-session"],
+            Response::failed(1, r#"{"error":{"code":"pane_not_found"}}"#),
+        );
+        in_herdr_beside_claude(&mut scene);
+        let updater = SelfInvocation::new("dl");
+        let completion = scene.cache_dir().join("completion.json");
+        let mut parts = launching(&scene.runner, &updater, &completion);
+        let mut cold = NeverCold;
+        {
+            let mut launch = Launch::new(
+                &mut parts.context,
+                &mut parts.refresh,
+                &mut cold,
+                &parts.provision,
+                &scene.host,
+                &mut parts.chatter,
+                &mut parts.said,
+            );
+            launch
+                .run("myws", &LaunchVerb::Recreate, None)
+                .expect("a launch");
+        }
+
+        assert!(
+            parts.said.contains(&LaunchNotice::AgentSessionLineNotKept {
+                pane_id: "w1:p1".to_owned(),
+            }),
+            "{:?}",
+            parts.said
+        );
+        assert!(
+            !parts.said.contains(&LaunchNotice::AgentSessionRestarted {
+                pane_id: "w1:p1".to_owned(),
+            }),
+            "{:?}",
+            parts.said
+        );
+    }
+
+    /// Outside herdr there are no panes to read, so the recreate says it ends the
+    /// agents and goes ahead.
+    #[test]
+    fn a_recreate_outside_herdr_says_it_cannot_see_the_agents_and_goes_ahead() {
+        let scene = Scene::new().with_running("myws");
+        let updater = SelfInvocation::new("dl");
+        let completion = scene.cache_dir().join("completion.json");
+        let mut parts = launching(&scene.runner, &updater, &completion);
+        let mut cold = NeverCold;
+        let launched = {
+            let mut launch = Launch::new(
+                &mut parts.context,
+                &mut parts.refresh,
+                &mut cold,
+                &parts.provision,
+                &scene.host,
+                &mut parts.chatter,
+                &mut parts.said,
+            );
+            launch.run("myws", &LaunchVerb::Recreate, None)
+        };
+
+        assert_eq!(
+            launched,
+            Ok(Launched::Session(Session::RemoteExit { status: 0 }))
+        );
+        assert!(
+            parts.said.contains(&LaunchNotice::AgentSessionsUnseen {
+                workspace_id: "myws".to_owned(),
+            }),
+            "{:?}",
+            parts.said
+        );
+    }
+
+    /// A recreate whose `up` fails types nothing, and hands each line over to be
+    /// run by hand.
+    #[test]
+    fn a_recreate_that_fails_hands_over_the_lines_it_did_not_type() {
+        let mut scene = Scene::new().with_running("myws");
+        let line = in_herdr_beside_claude(&mut scene);
+        scene
+            .runner
+            .script(["devpod", "up"], Response::failed(7, "devpod: no\n"));
+        let updater = SelfInvocation::new("dl");
+        let completion = scene.cache_dir().join("completion.json");
+        let mut parts = launching(&scene.runner, &updater, &completion);
+        let mut cold = NeverCold;
+        let launched = {
+            let mut launch = Launch::new(
+                &mut parts.context,
+                &mut parts.refresh,
+                &mut cold,
+                &parts.provision,
+                &scene.host,
+                &mut parts.chatter,
+                &mut parts.said,
+            );
+            launch.run("myws", &LaunchVerb::Recreate, None)
+        };
+
+        assert_eq!(
+            launched,
+            Ok(Launched::Refused(LaunchRefusal::UpRefused {
+                exit: Exit::Code(7)
+            }))
+        );
+        assert!(
+            !scene
+                .runner
+                .argvs()
+                .iter()
+                .any(|argv| argv.get(1..3) == Some(&["pane".to_owned(), "run".to_owned()])),
+            "a line was typed after a failed recreate"
+        );
+        assert!(
+            parts
+                .said
+                .contains(&LaunchNotice::AgentSessionNotRestarted {
+                    pane_id: "w1:p1".to_owned(),
+                    line: crate::shell::join(line.iter().map(String::as_str)),
+                }),
+            "{:?}",
+            parts.said
+        );
+    }
+
+    /// `dl --refresh-stale` runs unattended: the recreate starts the agents
+    /// again in their panes, and hands no session to anybody.
+    #[test]
+    fn an_unattended_recreate_starts_the_agents_again_and_attaches_nothing() {
+        let mut scene = Scene::new().with_running("myws");
+        in_herdr_beside_claude(&mut scene);
+        let updater = SelfInvocation::new("dl");
+        let completion = scene.cache_dir().join("completion.json");
+        let mut parts = launching(&scene.runner, &updater, &completion);
+        let mut cold = NeverCold;
+        let launched = {
+            let mut launch = Launch::new(
+                &mut parts.context,
+                &mut parts.refresh,
+                &mut cold,
+                &parts.provision,
+                &scene.host,
+                &mut parts.chatter,
+                &mut parts.said,
+            );
+            launch.run("myws", &LaunchVerb::RecreateUnattended, None)
+        };
+
+        assert_eq!(launched, Ok(Launched::Ready));
+        let argvs = scene.runner.argvs();
+        let up = argvs
+            .iter()
+            .find(|argv| argv.get(1).map(String::as_str) == Some("up"))
+            .expect("an up");
+        assert!(up.contains(&"--recreate".to_owned()), "{up:?}");
+        assert!(
+            argvs
+                .iter()
+                .any(|argv| argv.get(1..3) == Some(&["pane".to_owned(), "run".to_owned()])),
+            "the agent was not started again: {argvs:?}"
+        );
+        assert!(
+            !argvs.iter().any(|argv| {
+                argv.first().map(String::as_str) == Some("devpod")
+                    && argv.get(1).map(String::as_str) == Some("ssh")
+            }),
+            "a session was opened: {argvs:?}"
+        );
+        assert!(
+            parts.said.contains(&LaunchNotice::AgentSessionRestarted {
+                pane_id: "w1:p1".to_owned(),
+            }),
+            "{:?}",
+            parts.said
+        );
+    }
+
+    fn recreate(
+        scene: &Scene,
+        verb: &LaunchVerb,
+    ) -> (Result<Launched, LaunchAborted>, Vec<LaunchNotice>) {
+        let updater = SelfInvocation::new("dl");
+        let completion = scene.cache_dir().join("completion.json");
+        let mut parts = launching(&scene.runner, &updater, &completion);
+        let mut cold = NeverCold;
+        let launched = {
+            let mut launch = Launch::new(
+                &mut parts.context,
+                &mut parts.refresh,
+                &mut cold,
+                &parts.provision,
+                &scene.host,
+                &mut parts.chatter,
+                &mut parts.said,
+            );
+            launch.run("myws", verb, None)
+        };
+        (launched, parts.said)
+    }
+
+    const UNTAG: [&str; 5] = ["docker", "image", "rm", "--force", "proj-8260d:devpod-9409"];
+
+    /// devpod reuses the tag it built a workspace's image under, so a recreate
+    /// of a stale workspace removes that tag first, and devpod builds the image
+    /// again from the newer reference.
+    #[test]
+    fn a_recreate_of_a_stale_derived_image_removes_devpods_tag_before_the_up() {
+        let scene = Scene::new()
+            .with_running("myws")
+            .with_stale_derived_image("myws");
+        scene.runner.script(UNTAG, Response::ok());
+
+        let (launched, said) = recreate(&scene, &LaunchVerb::RecreateUnattended);
+
+        assert_eq!(launched, Ok(Launched::Ready));
+        let argvs = scene.runner.argvs();
+        let at = |wanted: &dyn Fn(&[String]) -> bool| {
+            argvs
+                .iter()
+                .position(|argv| wanted(argv))
+                .unwrap_or_else(|| panic!("not run: {argvs:?}"))
+        };
+        let untagged = at(&|argv| argv == UNTAG);
+        let up = at(&|argv| argv.get(1).map(String::as_str) == Some("up"));
+        assert!(untagged < up, "the tag was removed after the up");
+        assert!(
+            said.contains(&LaunchNotice::DerivedImageRemoved {
+                workspace_id: "myws".to_owned(),
+                image: "proj-8260d:devpod-9409".to_owned(),
+            }),
+            "{said:?}"
+        );
+    }
+
+    /// A tag that stays would make `dl --refresh-stale` recreate the workspace
+    /// on every run and never make it current, so it does not recreate it.
+    #[test]
+    fn an_unattended_recreate_that_cannot_remove_devpods_tag_does_not_run() {
+        let scene = Scene::new()
+            .with_running("myws")
+            .with_stale_derived_image("myws");
+        scene.runner.script(
+            UNTAG,
+            Response::failed(1, "Error response from daemon: busy\n"),
+        );
+
+        let (launched, _) = recreate(&scene, &LaunchVerb::RecreateUnattended);
+
+        assert_eq!(
+            launched,
+            Ok(Launched::Refused(LaunchRefusal::DerivedImageKept(
+                DerivedImageKept {
+                    workspace_id: "myws".to_owned(),
+                    image: "proj-8260d:devpod-9409".to_owned(),
+                    why: "Error response from daemon: busy".to_owned(),
+                }
+            )))
+        );
+        assert!(
+            !scene
+                .runner
+                .argvs()
+                .iter()
+                .any(|argv| argv.get(1).map(String::as_str) == Some("up")),
+            "the recreate ran"
+        );
+    }
+
+    /// A recreate the user asked for goes ahead, and says the workspace stays
+    /// on the older image.
+    #[test]
+    fn a_recreate_that_cannot_remove_devpods_tag_goes_ahead_and_says_so() {
+        let scene = Scene::new()
+            .with_running("myws")
+            .with_stale_derived_image("myws");
+        scene.runner.script(
+            UNTAG,
+            Response::failed(1, "Error response from daemon: busy\n"),
+        );
+
+        let (launched, said) = recreate(&scene, &LaunchVerb::Recreate);
+
+        assert_eq!(
+            launched,
+            Ok(Launched::Session(Session::RemoteExit { status: 0 }))
+        );
+        assert!(
+            scene
+                .runner
+                .argvs()
+                .iter()
+                .any(|argv| argv.get(1).map(String::as_str) == Some("up")),
+            "the recreate did not run"
+        );
+        assert!(
+            said.contains(&LaunchNotice::DerivedImageKept(DerivedImageKept {
+                workspace_id: "myws".to_owned(),
+                image: "proj-8260d:devpod-9409".to_owned(),
+                why: "Error response from daemon: busy".to_owned(),
+            })),
+            "{said:?}"
+        );
+    }
+
+    /// Outside herdr, `dl --refresh-stale` recreates only a workspace it has seen
+    /// no Claude process in, so the warning that the recreate ends unseen agents
+    /// would be false there.
+    #[test]
+    fn an_unattended_recreate_outside_herdr_does_not_warn_of_agents_it_ends() {
+        let scene = Scene::new().with_running("myws");
+        let updater = SelfInvocation::new("dl");
+        let completion = scene.cache_dir().join("completion.json");
+        let mut parts = launching(&scene.runner, &updater, &completion);
+        let mut cold = NeverCold;
+        let launched = {
+            let mut launch = Launch::new(
+                &mut parts.context,
+                &mut parts.refresh,
+                &mut cold,
+                &parts.provision,
+                &scene.host,
+                &mut parts.chatter,
+                &mut parts.said,
+            );
+            launch.run("myws", &LaunchVerb::RecreateUnattended, None)
+        };
+
+        assert_eq!(launched, Ok(Launched::Ready));
+        assert!(
+            !parts
+                .said
+                .iter()
+                .any(|notice| matches!(notice, LaunchNotice::AgentSessionsUnseen { .. })),
+            "{:?}",
+            parts.said
+        );
+    }
+
+    /// A recreate whose `devpod up` the OS would not start never touched the
+    /// container, so the agent in `w1:p1` still runs: nothing is typed and no line
+    /// is handed over to start a second one.
+    #[test]
+    fn a_recreate_whose_up_never_started_leaves_the_agents_alone() {
+        let mut scene = Scene::new().with_running("myws");
+        in_herdr_beside_claude(&mut scene);
+        let failure = crate::runner::OsFailure {
+            kind: std::io::ErrorKind::PermissionDenied,
+            errno: Some(13),
+        };
+        scene
+            .runner
+            .script(["devpod", "up"], Response::NotStarted(failure));
+        let updater = SelfInvocation::new("dl");
+        let completion = scene.cache_dir().join("completion.json");
+        let mut parts = launching(&scene.runner, &updater, &completion);
+        let mut cold = NeverCold;
+        let launched = {
+            let mut launch = Launch::new(
+                &mut parts.context,
+                &mut parts.refresh,
+                &mut cold,
+                &parts.provision,
+                &scene.host,
+                &mut parts.chatter,
+                &mut parts.said,
+            );
+            launch.run("myws", &LaunchVerb::Recreate, None)
+        };
+
+        assert_eq!(
+            launched,
+            Err(LaunchAborted::DevpodNotRun(NotRun::Blocked(failure)))
+        );
+        assert!(
+            !scene
+                .runner
+                .argvs()
+                .iter()
+                .any(|argv| argv.get(1..3) == Some(&["pane".to_owned(), "run".to_owned()])),
+            "a line was typed into a pane whose agent still runs"
+        );
+        assert!(
+            !parts.said.iter().any(|notice| matches!(
+                notice,
+                LaunchNotice::AgentSessionNotRestarted { .. }
+                    | LaunchNotice::AgentSessionInThisPane { .. }
+            )),
+            "{:?}",
+            parts.said
+        );
+    }
+
+    /// A `code` or a `reset` is not a recreate: herdr is not asked.
+    #[test]
+    fn only_a_recreate_asks_herdr_for_the_agents_it_would_end() {
+        for verb in [LaunchVerb::Code, LaunchVerb::Reset] {
+            let mut scene = Scene::new().with_running("myws");
+            in_herdr_beside_claude(&mut scene);
+            let updater = SelfInvocation::new("dl");
+            let completion = scene.cache_dir().join("completion.json");
+            let mut parts = launching(&scene.runner, &updater, &completion);
+            let mut cold = NeverCold;
+            let mut launch = Launch::new(
+                &mut parts.context,
+                &mut parts.refresh,
+                &mut cold,
+                &parts.provision,
+                &scene.host,
+                &mut parts.chatter,
+                &mut parts.said,
+            );
+            let _ = launch.run("myws", &verb, None);
+
+            assert!(
+                !scene
+                    .runner
+                    .argvs()
+                    .iter()
+                    .any(|argv| argv.get(1).map(String::as_str) == Some("pane")),
+                "{verb:?}: {:?}",
+                scene.runner.argvs()
+            );
+        }
+    }
+
+    /// A stopped workspace has no container for an agent to run in, so there is
+    /// nothing a recreate ends and herdr is not asked.
+    #[test]
+    fn a_recreate_of_a_stopped_workspace_asks_herdr_nothing() {
+        let mut scene = Scene::new().with_stopped("myws");
+        in_herdr_beside_claude(&mut scene);
+        let updater = SelfInvocation::new("dl");
+        let completion = scene.cache_dir().join("completion.json");
+        let mut parts = launching(&scene.runner, &updater, &completion);
+        let mut cold = NeverCold;
+        let mut launch = Launch::new(
+            &mut parts.context,
+            &mut parts.refresh,
+            &mut cold,
+            &parts.provision,
+            &scene.host,
+            &mut parts.chatter,
+            &mut parts.said,
+        );
+        let _ = launch.run("myws", &LaunchVerb::Recreate, None);
+
+        assert!(
+            !scene
+                .runner
+                .argvs()
+                .iter()
+                .any(|argv| argv.get(1).map(String::as_str) == Some("pane")),
+            "{:?}",
+            scene.runner.argvs()
+        );
+    }
+
+    /// herdr that will not list its panes is a recreate that cannot see the
+    /// agents, said as such, and the recreate goes ahead.
+    #[test]
+    fn a_recreate_whose_herdr_will_not_list_its_panes_says_so_and_goes_ahead() {
+        const HERDR: &str = "/opt/herdr/bin/herdr";
+        let mut scene = Scene::new().with_running("myws");
+        scene.host.herdr = herdr::HostEnv {
+            in_pane: Some("1".to_owned()),
+            pane_id: Some("w1:p9".to_owned()),
+            socket: Some(scene.cache_dir().join("herdr.sock").display().to_string()),
+            ..herdr::HostEnv::default()
+        };
+        scene.host.herdr_bin = Some(HERDR.to_owned());
+        scene
+            .runner
+            .script([HERDR, "pane", "list"], Response::exited(1));
+        let updater = SelfInvocation::new("dl");
+        let completion = scene.cache_dir().join("completion.json");
+        let mut parts = launching(&scene.runner, &updater, &completion);
+        let mut cold = NeverCold;
+        let launched = {
+            let mut launch = Launch::new(
+                &mut parts.context,
+                &mut parts.refresh,
+                &mut cold,
+                &parts.provision,
+                &scene.host,
+                &mut parts.chatter,
+                &mut parts.said,
+            );
+            launch.run("myws", &LaunchVerb::Recreate, None)
+        };
+
+        assert_eq!(
+            launched,
+            Ok(Launched::Session(Session::RemoteExit { status: 0 }))
+        );
+        assert!(
+            parts.said.contains(&LaunchNotice::AgentSessionsUnanswered {
+                workspace_id: "myws".to_owned(),
+            }),
+            "{:?}",
+            parts.said
+        );
+    }
+
     #[test]
     fn a_reset_asks_for_a_clean_slate_and_then_attaches() {
         let scene = Scene::new().with_running("myws");
@@ -13431,6 +15429,24 @@ mod tests {
             .find(|argv| argv.first().map(String::as_str) == Some("up"))
             .expect("an up");
         assert!(up.contains(&"--reset".to_owned()), "{up:?}");
+    }
+
+    #[test]
+    fn only_the_two_recreates_recreate_and_only_refresh_stale_runs_unattended() {
+        // (verb, is_recreate, is_unattended)
+        for (verb, recreate, unattended) in [
+            (LaunchVerb::Attach { command: None }, false, false),
+            (LaunchVerb::Up, false, false),
+            (LaunchVerb::Code, false, false),
+            (LaunchVerb::Recreate, true, false),
+            (LaunchVerb::RecreateUnattended, true, true),
+            (LaunchVerb::Reset, false, false),
+            (LaunchVerb::Restart, false, false),
+            (LaunchVerb::Dotfiles, false, false),
+        ] {
+            assert_eq!(verb.is_recreate(), recreate, "{verb:?}");
+            assert_eq!(verb.is_unattended(), unattended, "{verb:?}");
+        }
     }
 
     #[test]

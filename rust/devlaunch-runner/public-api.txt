@@ -6,6 +6,7 @@ pub fn devlaunch_runner::interrupt::Registration::fmt(&self, &mut core::fmt::For
 impl core::ops::drop::Drop for devlaunch_runner::interrupt::Registration
 pub fn devlaunch_runner::interrupt::Registration::drop(&mut self)
 pub unsafe fn devlaunch_runner::interrupt::cleanup_and_exit(i32) -> never
+pub fn devlaunch_runner::interrupt::ends_with_this_process(&mut std::process::Command, i32)
 pub fn devlaunch_runner::interrupt::register_dir(&std::path::Path) -> core::option::Option<devlaunch_runner::interrupt::Registration>
 pub fn devlaunch_runner::interrupt::register_file(&std::path::Path) -> core::option::Option<devlaunch_runner::interrupt::Registration>
 pub fn devlaunch_runner::interrupt::register_pid(i32) -> core::option::Option<devlaunch_runner::interrupt::Registration>
@@ -170,6 +171,7 @@ pub fn devlaunch_runner::ProcessRunner::watched(&self, &devlaunch_runner::SpawnS
 pub struct devlaunch_runner::SpawnSpec
 pub devlaunch_runner::SpawnSpec::invocation: devlaunch_runner::Invocation
 pub devlaunch_runner::SpawnSpec::own_group: bool
+pub devlaunch_runner::SpawnSpec::quiet_lines: alloc::vec::Vec<alloc::string::String>
 pub devlaunch_runner::SpawnSpec::stdin: devlaunch_runner::StdinPlan
 pub devlaunch_runner::SpawnSpec::stdout_is_log: bool
 pub devlaunch_runner::SpawnSpec::timeout: core::option::Option<core::time::Duration>

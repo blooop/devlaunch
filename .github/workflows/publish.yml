@@ -119,7 +119,7 @@ jobs:
         with:
           # `packaging/wheel/pyproject.toml` is the published project: maturin
           # bin bindings over `rust/dl`, whose two bin targets are `dl` and (behind
-          # the `wheel` feature) `aid`.
+          # the `wheel` feature) `dla`.
           working-directory: packaging/wheel
           # Built in a manylinux container rather than on the runner, because the
           # tag is computed from the glibc the binaries actually got linked
@@ -163,7 +163,7 @@ jobs:
           python3 -m venv /tmp/wheel-check
           /tmp/wheel-check/bin/pip install --quiet "$wheel"
           test "$(/tmp/wheel-check/bin/dl --version)" = "dl $version"
-          test "$(/tmp/wheel-check/bin/aid --version)" = "aid $version"
+          test "$(/tmp/wheel-check/bin/dla --version)" = "dla $version"
 
       - name: Publish to PyPI
         if: steps.decide.outputs.publish == 'true'

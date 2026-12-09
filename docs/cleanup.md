@@ -24,8 +24,8 @@ workspaces](#cleaning-up-workspaces)), and **the named Docker volumes that
 workspace's devcontainer created**. Every path that removes a workspace does all three:
 `dl <ws> rm`, `dl <ws> rme`, `dl <ws> --rm`, and `--purge`.
 
-Two volumes per workspace, both named from what devpod recorded substituting into
-the devcontainer:
+Two of them are named from what devpod recorded substituting into the
+devcontainer:
 
 | volume | declared by |
 | --- | --- |
@@ -41,11 +41,11 @@ removes the container and never a volume, and Docker never garbage-collects a
 Three things about how the removal behaves, all of them so that a delete cannot
 be made worse by it:
 
-- **The names are read from devpod's own record, never guessed from a pattern.**
-  devpod writes down what it substituted, and that is the only thing consulted. A
-  workspace devpod never finished creating has no such record, so nothing is named
-  and no `docker` command runs at all, rather than one carrying a made-up name,
-  which would be somebody else's disk.
+- **These two names are read from devpod's own record, never guessed.** devpod
+  writes down what it substituted, and that is the only thing consulted. A
+  workspace devpod never finished creating has no such record, so neither is
+  named, rather than a made-up name, which would be somebody else's disk. Every
+  other volume is one a workspace container mounts, [below](#every-other-volume-only-the-workspace-used).
 - **It is best-effort, and cannot fail a delete.** The workspace is gone either
   way; reporting failure would send you looking for a workspace that is not there.
   A volume Docker will not release, one another container still holds, say, is a
@@ -54,6 +54,57 @@ be made worse by it:
 - **Images are still yours.** See [the disk neither command
   frees](#the-disk-neither-command-frees). That boundary is about images now, and
   deliberately stays there.
+
+#### Every other volume only the workspace used
+
+The two templates above are not the whole list. A repository can declare any named
+volume: a compose named volume over a build cache, or a pixi volume it spells its own
+way. So `rm`, `rme`, `kill` and `--rm` also read, before `devpod delete`, the named
+volumes that every container of the workspace mounts: the dev container (by devpod's
+`dev.containers.id` label) and its compose sidecars (by the compose project devpod names
+after the same uid). After the delete, each such volume is removed when both of these
+hold:
+
+- **No container that is left uses it.** dl asks Docker after the workspace's own
+  containers are gone, so a volume another workspace still mounts stays.
+- **It is the workspace's own.** Compose made it for the workspace's project under
+  compose's default name, `<project>_<volume>`, or its name holds one of devpod's uids
+  for the workspace as a whole part, as `dind-var-lib-docker-<uid>` does. A name that
+  holds the workspace id as a whole part, as `<id>-pixi` does, counts only when a
+  container of devpod's current uid mounts it and dl read devpod's create result for
+  that uid: only that result says which names the config spells literally.
+
+A compose volume is also found by its label, not only by what mounts it. A volume compose
+made for one of the workspace's projects under the default name `<project>_<volume>` is
+the workspace's own even when no container is left to mount it, as when `dl --ls` shows
+the workspace `NotFound`. The workspace's projects are devpod's current uid for it, every
+older uid dl kept from an earlier `up` (devpod makes a record again under a new uid, and
+the old project's volumes keep the old one), and the project of each leftover container
+the delete removes that devpod made for this workspace. dl keeps the older uids by
+workspace id alone, so when two devpod contexts hold the same id, dl reads none of them:
+an older uid may be the other context's workspace. A leftover project somebody
+started by hand in the clone is named after its folder, and `<folder>_<volume>` is shared
+by every folder of that name, so its volumes stay. A volume of the workspace's own that stays because another container
+still uses it is named on stderr, with the command that finds that container.
+
+Two kinds of volume are shared on purpose and always stay: a name the devcontainer config
+spells literally, with no `${...}` in it (`team-tracker-pixi`), and a volume compose made
+under an explicit `name:`, which compose labels with a name other than `<project>_<volume>`.
+A volume the compose files mark `external: true` (or `external: { name: ... }`) stays as
+well. Compose did not make it, so it has no compose label, and dl reads the compose files
+instead: the ones each container names in its `com.docker.compose.project.config_files`
+label, and the files those name in `include:`, resolved the way compose resolves them.
+`extends:` brings in one service and no top-level volume, so dl does not follow it. If dl
+cannot read or parse one of those files, or a file names an external volume or an
+included path with a `$VAR` or `${...}` variable, the delete removes none of these volumes
+and says why on stderr.
+Keeping a volume can be undone; deleting a shared one cannot. A volume created before
+compose ran, and not marked external, has no compose label: it stays only when its name
+holds neither the workspace id nor devpod's uid. Each volume removed is named on stderr. A volume Docker will not
+remove is a line, never a failed delete. A delete that the guard refuses, that devpod
+refuses, or a `kill` whose `devpod delete` times out, removes no volume, except the
+compose volumes of leftover containers the delete itself removed. `stop`, `up`, `recreate` and `--refresh-stale` never
+run this, so the caches a recreate keeps stay.
 
 ### The volumes of a workspace devpod has already forgotten
 
@@ -96,6 +147,47 @@ none, which is what makes the scratch convention safe here by construction. And 
 records died before any of this existed, no route reaches them that is not the
 pattern above, and they stay. See [the disk neither command
 frees](#the-disk-neither-command-frees).
+
+### Containers a forgotten workspace left running
+
+`devpod delete` finds a workspace's container by one label,
+`dev.containers.id=<uid>`, and runs `compose down` only when it finds it. Two
+ordinary events leave a compose project running after devpod has dropped its
+record:
+
+- A forced delete (`devpod delete --force`, which `dl <ws> kill` runs) whose
+  `compose down` failed. A compose file that no longer interpolates is enough, for
+  example a required variable from a `.env` that the `initializeCommand` wrote and
+  that is gone from the clone. devpod logs the error and drops the record anyway.
+- A record made again under a new uid. A `devpod up` over the leftovers makes a
+  new record, then fails because a compose file that pins `container_name:` cannot
+  make a second container with that name. The next `devpod delete` looks for the
+  new uid, finds no container, and reports success. The leftovers stay up.
+
+So `dl <ws> rm` (and `kill`), once devpod holds no record of the workspace in any
+context, removes every container whose compose labels
+(`com.docker.compose.project.working_dir`, `com.docker.compose.project.config_files`)
+name a path inside devpod's own directory for that workspace id
+(`<devpod home>/agent/contexts/<context>/workspaces/<id>`, where devpod writes its
+compose override) or inside the clone dl made for it. A launch does the same
+before its `devpod up` for a workspace devpod has no record of, so the new compose
+project does not trip over the old names. Each removal is named on stderr:
+
+```
+Removed containers <id> left behind: <name>, <name>
+```
+
+A workspace devpod still holds is left alone (a record dl cannot read counts as
+held), and so is a container that names
+only a local folder opened with `dl ./folder`: that folder is yours, and a compose
+project you started in it by hand is not a leftover. Names are never matched.
+
+When any doubt remains, the container stays. A container is left when one of
+its labels names devpod's directory for a *different* workspace id, or a path
+inside a folder that devpod holds as another workspace's source and that sits
+in the clone (a local folder opened with `dl ./folder` can sit inside a clone).
+When devpod's records cannot be read, a container that names only the clone
+stays too.
 
 ### What a delete says while it does it
 
@@ -458,6 +550,65 @@ pushed-and-merged branches as unpushed. Whether a third party claims the site is
 the lock, and a lock is an *unproved*, never a loss: git documents it as saying
 nothing about whether anybody is working in there, so reporting it as work would
 be inventing work that may not exist.
+
+**One lock can be proved stale: Claude Code's own agent lock.** Claude Code locks
+each worktree it makes for a subagent with the reason
+`claude agent <id> (pid <N> start <T>)`, where `N` is the agent's pid and `T` its
+start time (field 22 of `/proc/<N>/stat`, clock ticks since boot). When the agent
+is dead the lock stays behind, and `dl <ws> rm` used to refuse on it with "could
+not tell" although nothing was at risk. Now the lock is stale, and stops
+standing the site, only when every pid namespace that could have written it says
+the process is gone:
+
+- The namespaces are this machine, when the recorded path resolves here to the
+  site, and every container whose mounts put the recorded path on the site. A
+  path nothing maps to the site is "could not tell". A running container whose
+  mount source is no longer on this machine is asked by device and inode whether
+  the path is the site, because a bind mount follows a renamed directory.
+- A container that is exited, created or dead has no process left. In a running
+  container, or on this machine, the process table is read: the agent is still
+  running when a process has start time `T` and pid `N`, in that namespace or as
+  the innermost entry of its `NSpid` line (a nested container). A pid `N` with
+  another start time is a reused pid.
+- First of all, the same test runs over every process on the machine. That
+  needs `dl` in the machine's own pid namespace (its `/proc` lists kernel
+  threads) and a `/proc` that reads in full. An agent in a namespace the mounts
+  did not point at still keeps the lock. Without that table, nothing is proved
+  gone: `dl` run in a container or sandbox with a pid namespace of its own, or a
+  `/proc` mounted with `hidepid`, always gives "could not tell". `dl` in a
+  container started with `--pid=host` sees the kernel threads, and the proof
+  runs.
+- The whole machine's table does not replace the containers' own. A container
+  whose runtime gives it a kernel of its own (Docker Desktop on Linux, colima
+  or lima, kata, gVisor) is in no table on this machine's kernel, so reading
+  its table through `docker exec` is the only way its agent is seen.
+- Everything else is "could not tell" and the lock stands as before: a reason in
+  any other shape (a `claude session` lock, one with no start time, one written
+  on macOS), a docker that is missing, refuses or times out, a process table that
+  does not list pid 1, a lock written on this machine but read from inside a pid
+  namespace of its own, a line that does not parse, and a paused
+  container.
+
+Three things this cannot see. A writer outside the running containers your docker
+lists that shares the path (a VM that mounts your home at the same path, an NFS
+home, another machine) is in no process table here. When the worktree is on a
+network or shared filesystem (NFS, SMB, 9p, FUSE, Ceph and the like) the lock
+is "could not tell". Only that side is seen: from the host that exports your
+home to a VM, the VM's lock still reads as stale.
+A gVisor or kata container your docker runs is asked through `docker exec` like
+any other. And a writer in another time
+namespace would show a shifted start time; docker's containers do not use one.
+And a guest: Claude Code lets a second session resume an agent worktree that
+another session has locked, and leaves the owner's lock in place. Once the owner
+exits, the lock reads as stale while the guest still runs, so `dl <ws> rm` can
+delete a live guest's checkout. The clean-and-pushed checks below bound that:
+no work is lost, but the guest loses its working directory.
+
+A stale lock removes only the lock from the answer. The worktree still has to be
+clean and have nothing unpushed. The lock file is not touched. This proof runs
+only for the answers about a whole clone: `dl <ws> rm`, `dl --ls --json` and the
+orphan rule. The worktree sweep above keeps every lock a claim, because it would
+drop the registration with `git worktree remove`, which git refuses on a lock.
 
 **One limit, stated because it is a limit and not an oversight: gitignored
 content is not weighed.** `git worktree remove` deletes a worktree whose only
@@ -971,6 +1122,24 @@ answers it is:
 | `{"wouldLose": "<what>"}` | Uncommitted changes (untracked files included), commits no remote has, or both. |
 | `{"couldNotTell": "<why>"}` | `git` could not read the clone as a repository: a half-removed `.git`, an interrupted delete. The files are still there and nothing has established that they exist anywhere else. |
 
+Two kinds of untracked file do not count, because devpod writes them and nobody else
+does ([#707](https://github.com/blooop/devlaunch/issues/707)):
+
+- the `.devcontainer.json` devpod saves for its fallback image in a repository with no
+  devcontainer config, while it holds only `{"image": "..."}`;
+- the build files devpod writes for a config with features into `.devpod-internal/` in
+  the build context: `.devcontainer/` by default, the clone root for
+  `"context": ".."`, the config's own folder for a config in a subfolder. devpod removes
+  the folder when the build ends, so it stays only after an interrupted build. An
+  untracked `.devcontainer/` or `.devcontainer/<name>/` that git reports whole does not
+  count either when all it holds is that `.devpod-internal/`.
+
+The `.devpod-internal` rule is narrow on purpose. It covers only a folder (not a file)
+at the clone root, in `.devcontainer/`, or in `.devcontainer/<name>/`, which are the
+places devpod writes it. A `.devpod-internal` anywhere else is your work, and `rm`
+refuses. A rule that is too narrow makes `rm` refuse and `--force` gets past it; a rule
+that is too wide deletes your files.
+
 The commits half of that answer is asked of **every ref in the clone**, not of the
 branch it happens to have checked out. Commit on `wip`, switch back to `main`, and
 the work on `wip` is still the only copy of itself; a question scoped to the
@@ -984,7 +1153,7 @@ cherry-pick and a squash merge all put the same change on the remote under a new
 hash, so by hash the old commit is on no remote ref. A kinisi_ros workspace refused
 `rm` over 23 commits that way, and none of them was lost: its remote branch had
 been rebased, a merged PR had been squashed into `main`, and five of the commits
-were merges of `origin/main`. Three more rules now run after the count:
+were merges of `origin/main`. Four more rules now run after the count:
 
 - A commit drops out when a remote ref holds a copy of it: a commit that makes
   the same change in the same place. The candidates come from the patch id,
@@ -1032,12 +1201,29 @@ were merges of `origin/main`. Three more rules now run after the count:
   branch's first-parent line, so work added after the squash stays counted and
   the squashed commits under it do not. A branch that changes nothing since it
   left the remote ref proves nothing, because any merge of it gives the remote
-  ref's tree, so a commit and its revert on their own still count. A commit
+  ref's tree, so this rule leaves a commit and its revert on their own to the
+  next one. A commit
   drops out only when every ref that reaches it is a branch that passed: a
   second branch that grew from it and does not pass holds it back, and so do
   the stash, a local tag and a detached HEAD.
+- A commit and the commit that reverts it drop out together. Together they
+  change nothing, so a push of them would change nothing either. A kinisi_ros
+  workspace refused `rm` over a probe commit and its revert, left on a backup
+  branch after the PR was squashed. The pair is two counted commits with one
+  parent each, the second on top of the first, where the second's tree is the
+  tree under the first and the first's tree is not. Trees, not patches, so the
+  revert must take back the whole change, byte for byte. An empty commit is
+  never the first of a pair, because its message is all it holds. A root
+  commit is never one either, because there is no tree under it, and nor is a
+  merge on either side. When another rule already cleared the first commit,
+  the revert stays counted: it is the only record of taking that change out
+  again. A commit is in one pair at most, and the pairs are taken from the
+  bottom, so a revert of a revert stays counted, because it puts the change
+  back. The pair stays counted when anything else holds the state of the
+  first commit: a branch, a tag or a worktree's HEAD on it, or a second
+  commit that grew from it, such as another branch or the stash.
 
-All three rules can only take commits out of the count, and only when git
+All four rules can only take commits out of the count, and only when git
 answers. A question git refuses clears nothing, and so does a merge with a
 conflict. That is the limit of the third rule: when the remote edited the lines
 the squash wrote, the merge conflicts, and the squashed commits still count,
@@ -1049,6 +1235,25 @@ and a branch whose merges do not fit still counts. A commit that reached a passi
 branch only through a merge's second parent still counts unless another rule
 clears it, even when the squash does hold its change. In each case the refusal is yours to
 judge.
+
+The line for an agent worktree under `.claude/worktrees/` runs the same four
+rules. Its count is the commits under that worktree's HEAD that no remote ref
+reaches, less every commit the rules clear from the clone's own count, so a
+commit cleared in one line is cleared in all of them. A commit that stays
+counted is named in the clone's line and again in the line of each worktree
+that reaches it, so the lines can add up to more than the commits there are.
+Each line is still true of its own directory. Before this, a worktree line
+counted by hash alone, and a pure merge of two pushed branches on an agent's
+branch refused `rm` although the clone's own line cleared it.
+
+**An agent worktree answers for itself.** A clone whose `.claude/` is not
+gitignored shows `?? .claude/worktrees/` in its own `git status` whenever it holds
+an agent worktree. That line used to count as an uncommitted change on its own,
+even when every worktree under it was clean and pushed. It now drops out when
+everything under it is a worktree the clone weighs, because each of those
+reports its own work and its own lock, under its own path, as described in "The
+agent worktrees inside a clone it keeps". Anything else under `.claude/`, and
+any change to a tracked file there, still counts.
 
 Tags are the one ref kind the answer has to think about, and both directions of
 getting it wrong have a ticket. A tag your remote carries, but which no remote
