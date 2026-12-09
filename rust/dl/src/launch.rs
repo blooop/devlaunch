@@ -33,9 +33,11 @@
 
 use std::path::Path;
 
+use devlaunch_core::clients::AgentResume;
 use devlaunch_core::domain::spec::DevcontainerPath;
 use devlaunch_core::domain::workspace_id::WorkspaceId;
 use devlaunch_core::flows::completion_cache;
+use devlaunch_core::flows::launch::RemoteCommand;
 use devlaunch_core::flows::launch::{
     self, ColdPath, Host, Launch, LaunchAborted, LaunchRefusal, LaunchVerb, Launched, Plan,
     Session, ToolProvisioning,
@@ -101,19 +103,14 @@ pub(crate) fn family(verb: &Verb) -> Family {
         // ending rather than to this pass over one workspace.
         Verb::Remove { force, after: _ } => return Family::Remove { force: *force },
         Verb::Attach { rm } => (LaunchVerb::Attach { command: None }, *rm),
-        // Python's `" ".join(args[2:])`: the words are rejoined with single spaces
-        // and the result is one shell command, quoted whole into the remote
-        // payload. A word that needed quoting to survive the *host's* shell has
-        // already been unquoted by it, so the join is what the user typed.
+        // Handed over as the argv it is. The quoting lives in
+        // [`RemoteCommand::line`] now, so this no longer composes a command line
+        // at all -- which is the point: the words arriving here have had their
+        // quoting removed by the *host's* shell, and whoever turns them back into
+        // one line has to be the one that knows they are words.
         Verb::Run(words, rm) => (
             LaunchVerb::Attach {
-                command: Some(
-                    words
-                        .iter()
-                        .map(String::as_str)
-                        .collect::<Vec<&str>>()
-                        .join(" "),
-                ),
+                command: Some(RemoteCommand::Argv(words.clone())),
             },
             *rm,
         ),
@@ -143,6 +140,7 @@ pub(crate) fn render_launch<'r>(
     devcontainer: Option<&DevcontainerPath>,
     claude_profile: Option<&str>,
     recognised: Option<WorkspaceId>,
+    resume: Option<AgentResume>,
 ) -> Ran {
     // A path or git source whose derived id is empty — `dl /`, `//`, `/.`, `/..`,
     // all of which normalise to a leaf with no final component — would otherwise
@@ -169,14 +167,18 @@ pub(crate) fn render_launch<'r>(
     // stored with the workspace, unlike `--devcontainer`, so no workspace can
     // silently forward an account chosen weeks ago. The name is carried as typed;
     // `clients::claude` owns the check and the refusal.
-    let host = Host::from_process(cache).with_claude_profile(claude_profile.map(str::to_owned));
+    let host = Host::from_process(cache)
+        .with_claude_profile(claude_profile.map(str::to_owned))
+        .with_agent_resume(resume);
     // The pass's events stream through a sink of their own, and it is the same
     // printer as the launch's notices: one line on stderr at the moment core makes
     // the event, which is Python's order. A cold install streams hundreds of
     // megabytes, and a warning about it is worth something while it is still
     // happening.
     let mut lending = render::Saying;
-    let provision = ToolProvisioning::from_env(cache, &mut lending);
+    // `for_verb` is what turns `dla --codex` into a pass that installs codex: the
+    // verb holds the command, and core reads the agent out of it.
+    let provision = ToolProvisioning::from_env(cache, &mut lending).for_verb(verb);
     // Verbatim and as it happens: this is devpod's own stderr, minus the line it
     // buries a remote exit status in, and a session's warnings belong on the
     // terminal while the session is running.
@@ -322,11 +324,94 @@ fn ran(outcome: Result<Launched, LaunchAborted>, cache: &Path) -> Ran {
                 | LaunchRefusal::UnknownWorkspace { .. }
                 | LaunchRefusal::IdCollision { .. }
                 | LaunchRefusal::BranchNotNamed { .. }
-                | LaunchRefusal::NotPrepared { .. } => Ran {
+                | LaunchRefusal::NotPrepared { .. }
+                | LaunchRefusal::DerivedImageKept(_) => Ran {
                     ending: Ending::Refused,
                     reached: Reached::Nothing,
                 },
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use devlaunch_core::domain::workspace_state::NonEmpty;
+    use devlaunch_core::flows::launch::LaunchVerb;
+
+    use super::{Family, family};
+    use crate::cli::{RmOnExit, Verb};
+
+    /// The command line `dl <ws> -- <words>` would hand the remote shell.
+    ///
+    /// The join is [`RemoteCommand::line`]'s now rather than this crate's, so what
+    /// these tests pin is the seam: the words go over as words, and the quoting
+    /// that makes them survive happens once, in core.
+    fn run_command(words: &[&str]) -> String {
+        let verb = Verb::Run(
+            NonEmpty::of(words.iter().map(|word| (*word).to_owned())).expect("a command"),
+            RmOnExit::No,
+        );
+        match family(&verb) {
+            Family::Launch {
+                verb:
+                    LaunchVerb::Attach {
+                        command: Some(command),
+                    },
+                ..
+            } => command.line().into_owned(),
+            _ => panic!("`-- <cmd>` is a launch that attaches with a command"),
+        }
+    }
+
+    #[test]
+    fn a_plain_command_is_unchanged() {
+        // The common case has nothing to quote, and quoting it anyway would put
+        // `'make' 'test'` in front of every reader of a `--command` line.
+        assert_eq!(run_command(&["make", "test"]), "make test");
+    }
+
+    #[test]
+    fn a_word_with_spaces_stays_one_word() {
+        // The host's shell had already removed the quotes from `dl <ws> --
+        // claude 'fix the bug'`, so rejoining on spaces handed the remote shell
+        // four words and the agent was prompted with `fix`.
+        assert_eq!(
+            run_command(&["claude", "fix the bug"]),
+            r#"claude 'fix the bug'"#
+        );
+    }
+
+    #[test]
+    fn a_word_holding_a_comment_does_not_swallow_the_rest() {
+        // The failure this was found through: `#10848` began a comment, so everything
+        // after it -- including every hard rule the prompt carried -- was
+        // discarded by the remote shell before the command ran.
+        assert_eq!(
+            run_command(&["claude", "review PR #10848 now"]),
+            r#"claude 'review PR #10848 now'"#
+        );
+    }
+
+    #[test]
+    fn a_word_holding_a_substitution_is_not_executed() {
+        // Command substitution in a prompt is not hypothetical: PR titles and
+        // review bodies reach `dl -- claude <prompt>` from a supervisor, and the
+        // remote shell has the forwarded token.
+        assert_eq!(
+            run_command(&["echo", "uid=$(id -u)"]),
+            r#"echo 'uid=$(id -u)'"#
+        );
+    }
+
+    #[test]
+    fn a_shell_snippet_is_still_writable_the_documented_way() {
+        // `-- <command>` is argv, so a snippet is asked for by naming a shell.
+        // That spelling was broken before the quoting too: `bash -lc a && b`
+        // ran `bash -lc a` and then `b`.
+        assert_eq!(
+            run_command(&["bash", "-lc", "a && b"]),
+            r#"bash -lc 'a && b'"#
+        );
     }
 }

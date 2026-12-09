@@ -7,6 +7,1531 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **A failed `up` of a workspace whose id contains `arm` names the agent binary
+  devpod picked.** devpod chooses which agent to inject by globbing `uname -a` for
+  `arm`, and `uname -a` carries the container's hostname, so a workspace whose
+  branch contains `alarm`, `warm`, `charm`, `swarm`, `harm` or `armature` gets the
+  arm64 agent on an x86 host and a launch that dies saying only `exit status 126`,
+  which means "not executable" and names neither the architecture nor the word that
+  chose it. `dl` writes the workspace id into that hostname itself, so it is one of
+  the ways the name gets there.
+
+  **The line is a conditional, and deliberately.** `devpod up` runs with `dl`'s own
+  terminal, because an image build's progress belongs on your screen rather than
+  through a pipe, so `dl` never reads devpod's message: what it holds when the
+  build fails is an exit code and a name. That is enough to know the trap is set
+  and not enough to know it fired, so the sentence says what to look for in
+  devpod's own output above it instead of asserting what happened. An `up` that
+  failed on an image pull for a workspace called `alarm-clock` gets one sentence it
+  can ignore, and a host whose own architecture is ARM gets none, because there
+  devpod's guess is the right one.
+
+  `docs/cli.md` carries the whole diagnosis: the one-line check for any running
+  container, the `docker cp` that unblocks one already in that state, and why a
+  recreate undoes it. The match itself is devpod's, upstream, and is not fixed
+  here
+  ([#562](https://github.com/blooop/devlaunch/pull/562)).
+
+## [0.66.0] - 2026-12-09
+
+### Added
+
+- **`dl --claude-profiles --json` prints the profiles as JSON.** Each profile has its
+  `name`, whether it is the `default`, its `state` (`authed` or `not-logged-in`), its
+  `account`, the profiles it `sharesAccountWith`, and its `usageSnapshot`, so a tool can
+  read what a machine has without parsing the table
+  ([#650](https://github.com/blooop/devlaunch/pull/650)).
+
+### Fixed
+
+- **The placeholder agent socket gets a directory of its own.** On a host with no ssh
+  agent, `dl` put the placeholder `SSH_AUTH_SOCK` straight in its cache root, and
+  devpod chowns the whole directory of that socket after each `up`. An entry in the
+  cache that the container user could not chown failed the launch. The placeholder
+  now sits in a private directory that holds only the socket
+  ([#648](https://github.com/blooop/devlaunch/pull/648)).
+- **The check for unpushed work no longer asks git once per branch and remote ref.**
+  The check for unpushed work compared each local branch with each remote ref in a
+  separate `git rev-list`, so its cost grew with the square of the branches. It now
+  asks once per branch, with the same answer. On a kinisi_ros clone with 36 branches
+  that check fell from 146 `git` spawns and 20 s to 8 spawns and 0.5 s
+  ([#720](https://github.com/blooop/devlaunch/pull/720)).
+- **The squash rule no longer merges pairs that cannot pass.** It merged every
+  point of a branch into every remote ref it compares with, and on a kinisi_ros clone
+  one `dl --ls` row made 824 merges, none of which could pass. One `git rev-parse` of
+  the merge bases and one `git diff-tree` of the changed paths now rule those pairs out
+  first, and any failure of either merges every pair as before. On that clone the rule
+  fell from 18–20 s to 4–6 s, with the same answer
+  ([#721](https://github.com/blooop/devlaunch/pull/721)).
+
+## [0.65.0] - 2026-11-21
+
+### Added
+
+- **`dl` and `dla` keep an event log.** Each launch, session end, `stop`, `kill`, `rm`
+  and `prune` appends one JSON line to `$XDG_STATE_HOME/devlaunch/events.jsonl`
+  (`~/.local/state/devlaunch/events.jsonl` by default), with the start's seconds,
+  whether it was cold, and its stages. `dla` adds `aid_start` and `aid_end` lines.
+  `DEVLAUNCH_EVENTS=0` turns it off. A line that cannot be written never fails the
+  command. See [The event log](docs/performance.md#the-event-log)
+  ([#723](https://github.com/blooop/devlaunch/pull/723)).
+
+## [0.64.3] - 2026-11-18
+
+### Fixed
+
+- **`rm` and `kill` remove a workspace's compose volumes when its containers are gone.**
+  A workspace whose containers were already gone (`NotFound` in `dl --ls`) left its
+  `<uid>_bazel-output` and every other compose volume behind. `kill` now finds a compose
+  workspace's running containers by devpod's uid instead of by the workspace id. See
+  [Every other volume only the workspace used](docs/cleanup.md#every-other-volume-only-the-workspace-used)
+  for which volumes go. A volume that only the workspace id names now stays unless a
+  container of the current uid mounts it
+  ([#719](https://github.com/blooop/devlaunch/pull/719)).
+
+## [0.64.2] - 2026-10-31
+
+### Fixed
+
+- **Ctrl-C works at the shell again after a session that ends without cleaning up.**
+  Claude Code switches on xterm `modifyOtherKeys` and focus reports in the container.
+  When the session ended without its own reset reaching the terminal, both stayed on:
+  Ctrl-C reached bash as `ESC[27;5;99~`, so it typed `;5;99~` into the line instead of
+  cancelling it, and focus changes printed `^[[I` and `^[[O`. The restore `dl` writes
+  after every session now also turns off both modes
+  ([#718](https://github.com/blooop/devlaunch/pull/718)).
+
+## [0.64.1] - 2026-10-30
+
+### Added
+
+- **`docs/herdr.md` lists what `dl` and `dla` do in a herdr pane.** One page names each
+  herdr feature (the tab name, the pane shell, the editor split, restores, the in-container
+  report, `dl rmt`), what each one needs, and links to the detail in `docs/cli.md` and
+  `docs/workspace-tools.md`. The README gains a short herdr section that points at it
+  ([#717](https://github.com/blooop/devlaunch/pull/717)).
+
+### Fixed
+
+- **`dl --help` names `dl rmt`.** The help showed `rme` and never `rmt`. It now has a
+  `dl rmt` line in its examples and a paragraph that says what `rmt` does and when it
+  refuses ([#717](https://github.com/blooop/devlaunch/pull/717)).
+
+## [0.64.0] - 2026-10-25
+
+### Added
+
+- **`docs/dl-ready-repos.md` says how to convert a repository so `dl` opens it fast and
+  clean.** The target devcontainer shape, the tips and the blockers from the October 2026
+  sweep across blooop's repositories, with links to the dl fixes for the blockers dl had.
+
+### Changed
+
+- **The dev container image is Ubuntu 26.04 with pixi 0.83.0.** It builds `FROM
+  mcr.microsoft.com/devcontainers/base:3-ubuntu26.04` (was `ubuntu-24.04`, a tag Microsoft
+  stopped rebuilding in 2025) and pins pixi v0.83.0 (was v0.77.0), the pixi that now writes
+  `pixi.lock`. Five lifecycle tests that need a stale `origin/*` ref now set it themselves:
+  git 2.56, which the 26.04 image ships, moves the tracking ref on a push to the URL
+  `origin` names, and git 2.51 did not.
+
+### Fixed
+
+- **dl names a devpod record that devpod cannot load, once, instead of letting devpod
+  repeat its warning on every call.** An empty or garbled `workspace.json` under
+  devpod's home made devpod print `could not load workspace: workspace=<id>, ...` up to
+  four times on each `dl` call, and dl never said which record it was or how to clear
+  it. dl now prints one line on stderr that names the workspace and gives the
+  `rm -r <dir>` that clears it (`devpod delete --force` cannot: devpod answers that the
+  workspace is not found). It then drops devpod's matching lines from the `up`, the
+  `delete` and the session it forwards. The line shows on `--ls`, the picker and every
+  workspace verb (#705).
+
+  `devlaunch_runner::SpawnSpec` gains a public field, `quiet_lines`: lines a
+  `Runner::watched` run hands to its callback but does not echo. An out-of-tree
+  `Runner` that builds a `SpawnSpec` by struct literal must now name it, or end the
+  literal with `..Default::default()`; one built with `SpawnSpec::new` or `From`
+  needs nothing. One row of `devlaunch-runner/public-api.txt` moves.
+
+- **`dl rm` no longer counts the files devpod writes into a clone as work.** A
+  repository with no devcontainer config gets devpod's fallback saved as an untracked
+  `.devcontainer.json`, and an interrupted build of a config with features leaves
+  devpod's build files under `.devpod-internal/` in its build context (`.devcontainer/`
+  by default, the clone root for `"context": ".."`, the config's own folder for a
+  config in a subfolder). Either one made `rm` refuse the workspace without `--force`,
+  and `--ls --json` reported it as `wouldLose`. Both are now left out
+  of the check, the `.devcontainer.json` only while it holds devpod's one `image` key,
+  and `.devpod-internal` only as a folder at the clone root, in `.devcontainer/` or in
+  `.devcontainer/<name>/`, where devpod writes it. A `.devpod-internal` anywhere else
+  is still work ([#707](https://github.com/blooop/devlaunch/issues/707)).
+
+- **`[worktree] fallback_image` reaches devpod, and defaults to the shared image.** The
+  key in `config.toml` was parsed and read by nothing, so a repository with no
+  devcontainer config always opened on devpod's own `mcr.microsoft.com/devcontainers/base:ubuntu`.
+  A create now passes `devpod up --fallback-image`, with
+  `ghcr.io/blooop/python_template/devcontainer:latest` when the file sets nothing
+  ([#706](https://github.com/blooop/devlaunch/issues/706)).
+
+- **The dev container builds again on Ubuntu 26.04.** The docker-in-docker feature now sets
+  `"moby": false` and installs Docker CE from Docker's apt repo. Its default, Microsoft's
+  moby packages, has no `resolute` builds, and the feature stopped every build with
+  "The 'moby' option is not supported on ubuntu 'resolute'".
+
+- **A hostname that cannot be set no longer reads as a failed launch step.** `sudo
+  hostname` needs CAP_SYS_ADMIN, which Docker drops by default, so on most cold launches
+  dl printed `<id>: the hostname setup stage exited 1.`, as loud as a real stage failure.
+  dl now says `<id>: did not set the hostname (exit 1; setting it usually needs
+  CAP_SYS_ADMIN, which Docker drops by default), so the prompt keeps the container's own
+  hostname. Nothing else is affected.` A failure of the session-name or title stage, the
+  other two info-level stages, now also says that nothing else is affected (#704).
+
+- **The devcontainer image no longer trusts the compromised emSign ECC Root CA - G3.**
+  The base image's `ca-certificates` (20260601 on 26.04) still trusts the root whose
+  intermediates had their private keys cracked in October 2026 (CVE-2026-111943). The
+  image now upgrades `ca-certificates`, and the build fails if G3 is still there.
+
+## [0.63.2] - 2026-10-23
+
+### Fixed
+
+- **A delete keeps a volume that compose marks `external`.** Since 0.63.1, `rm`, `rme`,
+  `kill` and `--rm` removed a mounted volume whose name holds the workspace id or devpod's
+  uid as a whole part. A volume a compose file marks `external: true` (or
+  `external: { name: }`) has no compose label, so a shared external volume such as
+  `<id>-cache` went too. dl now reads the compose files that the containers name in their
+  `com.docker.compose.project.config_files` label, and the files they `include:`, and keeps
+  each external volume. If one of those files cannot be read or parsed, or names an
+  external volume or an included path with a `$VAR` or `${...}` variable, the delete
+  removes none of the volumes it read off the containers and says why.
+
+## [0.63.1] - 2026-10-22
+
+### Fixed
+
+- **A new workspace is trusted by Claude Code when the container has no `python3`.**
+  The trust stage merged `projects[<workspace>].hasTrustDialogAccepted` into the
+  `.claude.json` with `python3` inside the container, and the default image
+  (`ghcr.io/blooop/python_template/devcontainer`) has none, so every new workspace asked
+  "Do you trust the files in this folder?". The stage now only reports the workspace path
+  and its config directory, and `dl` does the merge on the host with `serde_json`. It
+  merges only where `docker inspect` shows that directory is your `$CLAUDE_CONFIG_DIR` or
+  `~/.claude` bind-mounted read-write, and only for the workspace folder devpod recorded,
+  which must be the clone's mount point or a folder under it, never your home directory,
+  a folder in it or above it, or `/`. The merge
+  keeps key order, indentation and file mode, writes a scratch file and renames it, and
+  follows a link only to another `.claude.json` inside the same directory. See docs/workspace-tools.md, "The trust
+  prompt, which is keyed on a path".
+- **A delete removes every named volume only that workspace used.** `rm`, `rme`, `kill` and
+  `--rm` used to remove two volumes named from fixed templates (`<basename>-pixi` and the
+  docker-in-docker one), so any other per-workspace volume, such as a compose named volume
+  over a build cache, outlived the workspace. Before `devpod delete`, dl now reads the named
+  volumes every container of the workspace mounts (the dev container and its compose
+  sidecars). After the delete it removes each one that no remaining container uses and that
+  is the workspace's own: compose made it for the workspace's project under compose's default
+  `<project>_<volume>` name, or its name holds the workspace id or devpod's uid as a whole
+  part. A name the devcontainer config spells literally (`team-tracker-pixi`) is shared and
+  stays, and so does a volume compose made under an explicit `name:`. A volume compose did
+  not make (`external: true`, or one created before compose ran) has no compose label, so
+  it stays only when its name holds neither the id nor the uid. Each removed volume is named;
+  one docker will not remove is a line, never a failed delete. A `kill` whose delete times
+  out removes no volume. `stop`, `up`, `recreate` and
+  `--refresh-stale` keep every volume.
+
+## [0.63.0] - 2026-10-22
+
+### Removed
+
+- **`aid` is gone, and `dla` is its only name** (#689). `dla` arrived in 0.60.0 as a second name for
+  `aid` (#679). It is now the program itself: the crate is `rust/dla`, `dla --version` answers
+  `dla <version>`, and every message, usage line and help text says `dla`. The wheel, the conda
+  package and `./dev.sh` (as `dla-next`) no longer ship an `aid` or an `aid-next`, and bash
+  completion no longer completes `aid`. A script that runs `aid` must run `dla` instead. The
+  two settings keep their names, `DEVLAUNCH_AID_AGENT` and `DEVLAUNCH_AID_REMOTE_CONTROL`, so a
+  shell that sets them needs no change, and so does the file of recent picks,
+  `<cache>/aid-recent.tsv`, so the pickers keep their recent choices. `./dev.sh` removes an
+  `aid-next` that an earlier run of it installed.
+
+## [0.62.1] - 2026-10-19
+
+### Fixed
+
+- **`rm`, `kill` and a launch remove the containers a forgotten workspace left running** (#682).
+  `devpod delete` finds a container only by the uid of the record it deletes, so a forced
+  delete whose `compose down` failed, or a record made again under a new uid, left the old
+  compose project up with nothing that owned it. Its fixed `container_name`s then failed every
+  later `up` of that workspace with `Conflict. The container name ... is already in use`.
+  Once devpod holds no record of the workspace, dl now removes every container whose compose
+  labels name devpod's directory for that id or the clone dl made, and names each one. A
+  workspace devpod still holds (or whose record dl cannot read), a local folder's own compose
+  projects, and any container that names another workspace's devpod directory or a folder
+  devpod holds as another workspace's source, are left alone.
+
+## [0.62.0] - 2026-10-16
+
+### Added
+
+- **`dl rmt` deletes the workspace a herdr tab is named after** (#685). A launch names its herdr tab
+  `repo@branch`, and the name stays after the session closes. Typed in that tab, `dl rmt` reads
+  the name with `herdr tab get`, finds the one workspace devpod lists with that name, prints its
+  id, deletes it with the guard `rm` has (`--force` as for `rm`), and then closes the tab by
+  hanging up its shell, as `rme` does. No workspace name and no selector. A tab name that
+  matches no workspace, or two, is refused, and the tab stays open.
+
+## [0.61.0] - 2026-10-16
+
+### Added
+
+- **`dl --ls` says which workspaces run an older image than their reference names** (#673).
+  A pull moves an image reference and leaves every running container on the image it was
+  created from, so long-lived workspaces drifted days behind and nothing said so. `dl --ls`
+  now prints one line under the table for each such workspace, naming the reference and
+  `dl <ws> recreate`, and `dl --ls --json` appends a `staleImage` key to its row. The check
+  reads devpod's `workspace_result.json` and asks docker for the container's image and the
+  reference's current one; where devpod built a derived image on top of the declared one,
+  it compares layers. Every doubt reads as current.
+- **`dl <ws> recreate` starts the agents it ends again, in the panes they held** (#673).
+  A recreate ended every agent session in the container, which is why a stale workspace
+  was left alone. In a herdr pane, the recreate now reads which panes hold a live agent in
+  the workspace and the line herdr saved to start each one again
+  (`dl <ws> -- ... claude ... --resume <uuid>`). Once the new container is up, it types
+  each line back into its pane with `herdr pane run`, and then attaches. For a pane that
+  will not take its line, it prints the line to run by hand. Outside herdr there is no
+  line to print, so it says that the recreate ends the agents and that `claude --resume`
+  in the new container picks a conversation up again. No failure here refuses the
+  recreate. See docs/cli.md, "A recreate starts the agents it ends again".
+- **`dl --refresh-stale` recreates the stale workspaces that are idle** (#673). It runs
+  the recreate above, with no attach, on each workspace `dl --ls` calls stale, so it can
+  run after the daily pull. It skips a workspace, and says why, when another `dl` is
+  launching it, a build runs in it, an agent (`claude`, `codex` or `gemini`) runs a
+  command in it or is not idle, or it holds an agent session `dl` cannot start again
+  (outside herdr, any agent session). It prints its plan first and a count last, checks
+  each workspace again just before its recreate, and exits 1 when a recreate failed.
+  See docs/cli.md, "`--refresh-stale`: recreate the stale workspaces that are
+  idle".
+
+## [0.60.1] - 2026-10-16
+
+### Changed
+
+- **A cold launch's setup pass starts one shell, not one per stage** (#678). Each stage (session
+  name, zellij, codex, title, onboarding, trust) ran in a nested `bash -c`, and every new
+  bash reads the image's `$BASH_ENV`. An image that points it at a heavy shell profile
+  (for example a ROS environment) can pay about 1.1s a read inside `devpod ssh`, so the
+  trip took about 11s. The stages now run in subshells of the pass
+  (`( eval '<script>' )`), which keep each stage's `exit`, `set -u` and parse errors to
+  itself as the nested bash did. Measured over six cold launches of such an image, the
+  setup trip went from 10.9s to 11.1s down to 6.7s to 6.9s.
+
+## [0.60.0] - 2026-10-16
+
+### Added
+
+- **`dla` is a second name for `aid`** (#679). It is easier to type: `dl` and one letter. It is the
+  same program, built from the same source, so it takes the same flags, prints the same
+  messages and answers `dla --version` as `aid <version>`. The wheel, the conda package and
+  `./dev.sh` (as `dla-next`) ship it, and bash completion treats it as `aid`. An existing
+  install gets `dla` completion after it runs `dl --install` again.
+
+## [0.59.4] - 2026-10-05
+
+### Fixed
+
+- **`rm` and `--ls --json` can tell that a dead Claude agent's worktree lock is stale** (#670). A
+  workspace refused `rm` on 2026-10-05 with "git is holding it locked (claude agent ... (pid
+  8621 start 329153))", although the agent's pid was in no process table and the worktree
+  was clean and pushed. Claude Code's own agent lock names the process that holds it. The
+  lock no longer stands the clone when every pid namespace that could have written it (this
+  machine when the recorded path resolves here, and each container whose mounts put the
+  path on the worktree) says no process has that pid and start time, and the machine's whole
+  process table does too. A stopped container counts as gone. `dl` run inside a pid
+  namespace of its own cannot read that table and proves nothing gone. Every other lock, a live agent, and every failure to tell (no docker, a
+  timeout, a line that does not parse) still refuse, and now say why. `--prune`'s worktree
+  sweep keeps every lock a claim. A worktree on NFS, SMB, 9p, FUSE or another shared
+  filesystem is "could not tell", because its agent may run on another machine.
+- **`?? .claude/worktrees/` no longer counts as an uncommitted change by itself** (#670). When
+  every entry under it is an agent worktree the clone weighs, each worktree answers for
+  itself, so a clone whose only "change" was that line reads as nothing to lose.
+- **An agent worktree's line in `rm` and `--ls --json` applies the clone line's rules** (#669).
+  A worktree line counted every commit under its HEAD that no remote ref reached, so a pure
+  merge of two pushed branches was counted in each of 6 worktree lines while the clone line
+  cleared it by the merge rule (#653), and a worktree with only that merge refused `rm`. A
+  worktree line now takes out every commit the merge, copy, squash and revert rules clear
+  from the clone line, so the lines agree about each commit. A commit the clone line still
+  counts stays in each worktree line that reaches it.
+
+## [0.59.3] - 2026-10-02
+
+### Fixed
+
+- **A `devpod up` no longer outlives the `dl` or `aid` that started it** (#668). Two `devpod up`
+  processes were found on a host reparented to init after their `aid --boot-up` parent died,
+  holding devpod's workspace lock for four hours, and every later `dl <ws>`, `rm` and
+  `devpod delete` waited on them with no end. On Linux each `devpod up` now takes a SIGKILL
+  from the kernel when its `dl` dies, however it dies (`PR_SET_PDEATHSIG`), and `aid`'s
+  background boot takes a SIGINT when `aid` dies, so it cancels as a Ctrl-C would. The
+  interrupt handler also gives the `devpod up` group two seconds to act on its SIGTERM and
+  then SIGKILLs it, where it used to send the SIGTERM and exit at once.
+- **`rm`, `rme` and `--rm` clear an orphan holding devpod's lock, as a launch does** (#668). A
+  delete blocked on the lock used to print advice to run `dl <ws> kill` in another
+  terminal and then wait. It now runs the launch's sweep: orphans holding the workspace are
+  signalled, a holder somebody is still waiting on is spared, and the line says what was
+  found. Both a launch and a delete also sweep again about once a minute while the wait
+  goes on, because a holder spared once can lose its parent later.
+
+## [0.59.2] - 2026-10-01
+
+### Fixed
+
+- **`aid <workspace>` goes straight to the prompt editor again** (#666). 0.59.0 asked for the
+  agent, the model and the effort on every promptless launch on a terminal. Only a line
+  with no workspace, such as a bare `aid` or `aid --codex`, is asked now. A line that
+  names its workspace starts the agent on its defaults and the line's flags, as 0.58.0 did.
+  The fix merged after 0.59.1 was published, so 0.59.1 did not include it.
+
+## [0.59.1] - 2026-10-01
+
+### Fixed
+
+- **`rm` no longer counts a commit and the commit that reverts it** (#664). Neither has a
+  copy on a remote, and a branch that changes nothing proves nothing to the squash rule,
+  so after #653 and #659 `rm` and `dl --ls --json` still counted both. Now a counted
+  commit whose tree is the tree under the counted commit it sits on drops out with that
+  commit, when both have one parent and the lower one changes something. A commit is in
+  one pair at most and the pairs are taken from the bottom, so a revert of a revert
+  still counts. A ref or a worktree's HEAD on the reverted commit holds the pair back,
+  and so does a second commit that grew from it, such as a branch or the stash. A merge,
+  a root commit, an empty commit and a revert of a commit that another rule cleared
+  still count, and so does an earlier draft of a commit that was edited later.
+
+## [0.59.0] - 2026-09-30
+
+### Added
+
+- **`aid --model` and `aid --effort`** (#662). Each agent is told them in its own spelling:
+  `claude --model/--effort`, `codex --model` and `-c model_reasoning_effort=`, and
+  `gemini --model`. The values are passed on as typed, since the agents add models
+  faster than `aid` is released. `--effort` beside `--gemini` is refused, as gemini has
+  no such setting. Both work with `aid resume` too.
+- **`aid` asks for the agent, the model and the effort before the prompt** (#662). Each is a
+  picker that lists the recent choices first, so one Enter repeats the last launch. The
+  agent picker has one row per Claude login that `dl --claude-profiles` lists, then
+  `codex` and `gemini`. A name that is not listed can be typed. A flag on the line
+  skips its picker, and Esc stops the background boot.
+- **A bare `aid` picks a workspace** (#662), as a bare `dl` does. So does a line of flags with
+  no workspace, such as `aid --codex`.
+
+### Fixed
+
+- **A pasted prompt arrives whole** (#662). The prompt editor read the terminal in line mode,
+  which cut a paste off at 4096 bytes, submitted at its first line break, and left
+  lines that arrived late for the agent to read as keystrokes. It is now a raw-mode
+  editor with bracketed paste: a paste keeps its line breaks, Alt-Enter or Ctrl-J adds
+  a line, and Enter submits.
+- **The agent, model and effort pickers no longer panic** (#662) on a terminal with a size of
+  zero, and take the workspace picker's `TERM` fallback. With no terminal they can draw
+  on, they are skipped, and the prompt editor still opens.
+
+## [0.58.0] - 2026-09-30
+
+### Added
+
+- **An `aid` agent comes back by itself after herdr restarts** (#657). In a herdr pane, `aid`
+  now names a fresh claude session (`--session-id`) and `dl` tells herdr the line that
+  reopens it: `dl <workspace id> -- <the same agent line> --resume <id>`, with no prompt.
+  With herdr's `resume_agents_on_restore` on, a server restart or a reboot brings every
+  such pane back into its own conversation, with no `aid resume` and no pickers. `aid
+  resume` hands herdr claude's `--continue`, codex gets `resume --last` and gemini
+  `--resume`. With `DEVLAUNCH_HERDR=1` the container hook also sends the new session id
+  on every `SessionStart`, so a restore after `/clear` or an in-agent `/resume` reopens
+  the session you were in. herdr older than 0.9.2, or any refusal, costs the restore and
+  never the launch.
+
+## [0.57.2] - 2026-09-30
+
+### Fixed
+
+- **`rm` no longer refuses over a branch squashed into `main` as one commit** (#659). A squash of
+  several commits matches none of them, so after #653 `rm` and `dl --ls --json` still
+  counted each one as unpushed. Now a branch whose whole change a remote ref already
+  holds is not counted: `git merge-tree` merges the branch into the remote refs the
+  copy rule compares with (its upstream, every other local branch's upstream, the
+  same-named remote branch and `origin/HEAD`), and the merge must be clean and give that
+  ref's tree exactly. Work added after the squash still counts, and so does a squash the
+  remote reverted, a squash the remote then edited on the same lines, a commit that
+  reached the branch only through a merge's second parent, and a commit that the stash,
+  a local tag, a detached HEAD or a branch that does not pass still reaches.
+  This merge and the copy rule's replay both run with merge attributes switched off, so
+  a `merge=union` or a custom merge driver cannot make a merge clean that drops the
+  branch's side, and a clone whose `info/attributes` file holds anything clears nothing.
+  The merges run in one `git merge-tree --stdin` per branch, at most 4,096 in a clone, so
+  a clone with many branches of local work pays about one git spawn per branch for them.
+
+## [0.57.1] - 2026-09-29
+
+### Fixed
+
+- **`rm` no longer refuses over commits the remote holds as new commits** (#653). After a
+  rebase, a cherry-pick or a squash merge, the old commits are on no remote ref, so
+  `rm` and `dl --ls --json` counted them as unpushed although nothing in them was
+  lost. A commit whose exact change a local branch's upstream, the same-named remote
+  branch or `origin/HEAD` already holds as a commit of its own is no longer counted:
+  git replays the commit on that copy's parent and must get the copy's tree. Nor is
+  a merge that adds nothing to its parents. A merge with a conflict resolved by hand,
+  the stash, and every commit with no copy still count.
+
+- **The picker no longer panics when `TERM` names no usable terminal** (#647). With `TERM` unset,
+  or naming a terminfo entry the machine does not have, `dl`'s workspace picker (and
+  `aid resume`'s) aborted with a panic before it drew a row. A name like `xterm-kitty`
+  with no entry behind it did not panic but drew a garbled picker, because the entry it
+  got could not move the cursor. Now any `TERM` whose entry cannot move the cursor is
+  drawn as `xterm-256color`, the picker says so once it closes, and the session it opens
+  gets your own `TERM` back. When `xterm-256color` cannot move the cursor here either,
+  the picker is not started, and the command says why and how to name the workspace
+  instead.
+
+## [0.57.0] - 2026-09-28
+
+### Added
+
+- **`aid resume` reopens an agent session in one command.** After a restart, `aid resume`
+  opens the workspace picker, starts the workspace, and starts the agent with its own
+  resume words: `claude --resume` and `codex resume` open their session pickers, and
+  `gemini --resume` reopens the latest session. The agent is started as a fresh `aid`
+  launch starts it, so full auto, Remote Control named after the workspace id, `--rm`
+  and `--no-remote` all still apply. `aid resume <workspace>` skips the workspace picker.
+
+## [0.56.0] - 2026-09-28
+
+### Added
+
+- **A GitHub branch link is a spec.** `dl https://github.com/owner/repo/tree/feature/x`
+  opens `owner/repo@feature/x`, the same workspace with the same id. It used to go to
+  devpod as a clone URL, and GitHub refused it as "not a valid repository name". The
+  scheme and `www.` are optional, and a trailing slash, query or fragment is ignored.
+  Every segment after `tree/` is the branch, because a link cannot say where a branch
+  with a slash in it stops. Only `github.com` links are read this way. `aid` takes the
+  link too, and names its Remote Control session after the workspace id.
+
+## [0.55.1] - 2026-09-28
+
+### Fixed
+
+- **`rm` no longer refuses over a `git filter-branch` backup** (#642). The
+  unpushed-commit probe asked `git log --all --not --remotes`, and `--all` reaches
+  `refs/original/`, where filter-branch keeps the old tip of each ref it rewrote.
+  After a rewrite that was pushed, every pre-rewrite commit read as unpushed: a
+  kinisi_ros workspace refused `rm` over "5 unpushed commit(s)", and all five were on
+  the remote in their rewritten form. The probe now excludes `refs/original/*` beside
+  `refs/tags/*`. The query that names commits only a local tag reaches uses the same
+  exclusions, so a backup ref no longer hides a tagged commit from that attribution
+  either. A rewrite that was not pushed still refuses, because the rewritten branch is
+  a local branch like any other.
+
+## [0.55.0] - 2026-09-28
+
+### Fixed
+
+- **An agent `aid` started can be messaged by other agents** (#640). `aid` named each
+  Remote Control session after the spec as typed, `--remote-control=blooop/bencher@msg-b`,
+  and Claude Code's `SendMessage` refuses any address with a `/` in it: "to must be a
+  bare teammate name - there is only one team per session". Every `aid` session was in
+  every other agent's `ListAgents` and none of them could send it a word. The session
+  is now named after the workspace id, `bencher-msg-b-r49i`, which is the name
+  `dl --ls`, devpod and the hostname stage already use, so there is no new name to
+  learn. `aid` asks dl for it the way `dl <ws> kill` does, through a new
+  `dl::workspace_id_of`: a bare id costs nothing, and a triple costs one `devpod status`
+  with a five second limit before the derived id is used. Only a line with Remote
+  Control on asks.
+- **A `claude --remote-control` you start yourself is named after the workspace
+  too.** Claude Code names such a session after the hostname, and the hostname stage
+  cannot set one in most containers, so the session was named after the container
+  (`76e99b699a40-tender-snowflake`). A new `session-name` setup stage writes
+  `export CLAUDE_REMOTE_CONTROL_SESSION_NAME_PREFIX=<workspace id>` to the login
+  profile, on every launch and whatever `DEVLAUNCH_NO_TITLE` says, so the name starts
+  with the workspace id. Claude Code still replaces it with a title from the
+  conversation after the first message, since dl does not add flags to your command.
+
+## [0.54.0] - 2026-09-25
+
+### Fixed
+
+- **`dl <ws> rm` asks the remote before it refuses over unpushed commits**
+  (#638). A workspace clone's `refs/remotes/origin/*` moves only when something
+  in the workspace fetches or pushes through `origin`, so commits pushed to the
+  URL instead (what an agent falls back to when SSH fails in the container) left
+  the clone reading `ahead 4` and `rm` refusing over work the forge already had.
+  The only ways past were a manual fetch in the clone or `--force`, which skips
+  the guard entirely.
+
+  When unpushed commits are the only thing standing, `rm` now runs one
+  `git fetch --no-tags --no-prune origin` in the clone under a 30 second deadline
+  and asks again. Commits the remote has drop out of the count; the rest still
+  refuse. A clean clone, a dirty tree, `kill` and `rm --force` never fetch. The
+  fetch never prunes, whatever the host's `fetch.prune` says, so a merged and
+  deleted branch keeps counting as pushed. A fetch that fails, times out or cannot
+  authenticate keeps the refusal and says the remote could not be reached.
+
+  `RemovalRefused` in `devlaunch_core::api` gained a `remote: RemoteCheck` field
+  saying whether the remote was asked, and `LifecycleNotice` a `CheckingRemote`
+  arm said before the fetch.
+
+## [0.53.0] - 2026-09-18
+
+### Changed
+
+- **A tab is a name for the workspace, not a rendering of the id it was addressed
+  by.** `dl blooop/devlaunch@herdr_title2` named the herdr tab
+  `devlaunch@herdr_title2`, and opening a second pane in that tab put
+  `devlaunch-herdr-title2-tg2z` back over it: no `@`, the branch slugged, and the
+  four-character suffix on the end. The pane herdr spawns asks the pane beside it
+  what it is running and re-enters as `dl <workspace_id>`, which was the one arm
+  that resolved no triple, so the tab got the id because the id was all the launch
+  had. It is also the arm that renames the tab last, which is why an arm that reads
+  as an edge case is the one somebody actually looks at.
+
+  A branch still cannot be read back out of an id, and it no longer has to be:
+  `metadata.json` has stored the triple beside the id derived from it since dl made
+  the workspace, so the id is looked up rather than parsed. Every launch that
+  reaches a workspace by its bare id now names the tab from that record's triple,
+  which is the herdr pane and `dl devlaunch-main-3j1t` typed by hand alike, and a
+  workspace reached both ways installs one profile line instead of two. A workspace
+  dl holds no record of still shows its id, and so do a path and a source URL,
+  which never had a branch for an `@` to precede.
+
+  **The record is the authority on what the workspace is**, because it is the file
+  dl wrote when it made the workspace rather than a guess about which one this is.
+  So a workspace made under an older id scheme, addressed by the id its record
+  stores rather than by the one its triple derives today, now reads `devlaunch@main`
+  on the tab while its `dl --ls` row still reads `devlaunch-main-legacy`. That is
+  the intended answer and not a slip: the tab says what the workspace is, the row
+  says what it is called, and nothing addresses a workspace by its tab. The one
+  triple still checked against the id is the selector's, because its branch comes
+  from a live `HEAD` that a `git switch` inside the container moves, and a stale one
+  now falls through to the records rather than to the id.
+
+  `aid <spec>` with no prompt on the line names the tab in front of the boot, and
+  says what the launch will say. It opens the prompt editor and boots the workspace
+  behind it, so `aid devlaunch-herdr-title2-tg2z` used to hold that bare id on the
+  tab for the whole editor window and the whole of a cold `devpod up`, and the
+  launch corrected it at the end, which is the one moment nobody is waiting. That
+  row is read out of the same records through the same function, so the name in
+  front of a launch and the name the launch gives cannot disagree.
+
+  The lookup reads the records and brings no clone manager, `config.toml` or cache
+  migration up, so a warm attach costs what it did before.
+  ([#632](https://github.com/blooop/devlaunch/issues/632))
+
+## [0.52.0] - 2026-09-17
+
+### Changed
+
+- **The name dl puts on a tab spells the branch as you typed it.** `dl
+  blooop/devlaunch@feat/ABC_123` titles the terminal, the herdr tab and the
+  container's prompt `devlaunch@feat/ABC_123`, where all three read
+  `devlaunch@feat-abc-123` before. 0.50.0 did this for the `/` and stopped there,
+  which left the case, the `_` and the `.` still flattened on no principle that
+  told them apart from the slash: all four come off a branch because the workspace
+  *id* has to be a DNS label, and a tab is neither a DNS label nor a devpod name.
+  Each of them is inert in all three places a title lands, the OSC 2 escape ends at
+  a BEL, `herdr tab rename` takes the title as argv with no shell, and the profile
+  line is re-expanded rather than re-parsed, so only `$`, a backtick and a
+  backslash would ever act and a branch name cannot hold one.
+
+  What the tab still shares with the id is its structure: one derivation decides
+  which branch segments survive and what budget they are cut to, so a long branch is
+  cut and a middle segment the id dropped is missing from the tab too. What it gives
+  up is matching the id character for character, which is the price the decision was
+  made at: the cut can land on a different character in each, and slugging the tab's
+  branch half answers the id's readable half only while neither was cut. The repo half stays slugged, because owner and repo are matched
+  case-insensitively and so "as typed" names no particular spelling of them.
+
+  Nothing about an id, a clone directory or a devpod workspace moves. The
+  renderings table in [docs/workspaces.md](docs/workspaces.md#workspace-ids) is
+  where the tab's spelling is written down.
+
+## [0.51.0] - 2026-09-17
+
+### Added
+
+- **A Herdr workspace can carry its own environment and Claude login across
+  every new tab and split.** `dl --herdr-setup` installs the pane launcher, and
+  `dl --herdr-env` saves ordinary overrides or selects an existing Claude profile
+  for one workspace, with `set`, `unset`, `show`, `clear` and `profile`.
+  `--herdr-workspace` targets another workspace on the same server. Settings are
+  scoped by Herdr server socket and workspace ID, so two workspaces on one server
+  keep separate environments, and a named profile is resolved again each time a
+  pane opens, which is what stops a retargeted profile leaving host and container
+  panes on different accounts.
+
+  Setup preserves the comments and symlinks in an existing Herdr config, and
+  refuses rather than overwriting when chezmoi owns the file, naming the source
+  it found. A selector it cannot use costs the overrides and never the pane: the
+  shell still opens, inheriting the server's environment.
+
+- **Herdr agent launches can open an editor beside the agent.** Set
+  `NVIM_SPLIT=1` to opt in. An `aid` launch or a
+  direct `dl <workspace> -- claude`, `codex`, or `gemini` launch waits until Herdr
+  sees the agent, then opens the editor in a vertical split inside the same
+  devlaunch workspace. It uses `$VISUAL`, then `$EDITOR`, and falls back to
+  `nvim`. The agent pane keeps focus. Tabs that already have a split keep their
+  existing layout.
+
+## [0.50.0] - 2026-09-17
+
+### Changed
+
+- **The name dl puts on a tab spells the branch's slashes.** `dl
+  blooop/devlaunch@feature/auth` titles the terminal, the herdr tab and the
+  container's prompt `devlaunch@feature/auth`, where all three read
+  `devlaunch@feature-auth` before. The flattening was the workspace *id*'s to do,
+  because an id is a devpod workspace name and a DNS label and can hold no slash;
+  a tab is neither, and it was paying a cost that was never its own. What it cost
+  was the one thing a tab is for: `feature/auth` and the different branch
+  `feature-auth` are two workspaces with two ids, and both tabs said
+  `devlaunch@feature-auth`.
+
+  The label is still a rendering of the id rather than a second reading of the
+  spec, which is what keeps a tab matchable by eye against a `dl --ls` row: the
+  same slugs, the same middle segments dropped, the same cut, one character per
+  separator either way. So `dependabot/github_actions/codecov/codecov-action-6`
+  reads as `devlaunch@dependabot/codecov-action-6` beside the id
+  `devlaunch-dependabot-codecov-action-6-amlt`.
+
+  The slash lands where the branch had one and nowhere else: it comes from the
+  segment split, not from a pass over the finished id, so a dash `slug` made
+  inside a segment stays a dash (`github_actions` reads as `github-actions`, never
+  `github/actions`). Nothing about a workspace id, a clone directory, a hostname
+  or a devpod name moves, and the golden id vectors are untouched.
+
+## [0.49.0] - 2026-09-14
+
+### Fixed
+
+- **A cold `dl <ws> -- <command>` no longer writes devpod's build log to stdout.**
+  `docs/agents-using-dl.md` promises a caller that stdout is the command's output
+  and nothing else, which is what makes `output=$(dl ws -- cat some.json)` safe to
+  parse. devpod's logger sends `info` to stdout and only `error` and `fatal` to
+  stderr; the launch watches its `devpod up` and echoed every line back to the
+  stream it arrived on; so a call against a *stopped* workspace put the whole
+  start transcript on stdout in front of the command's own output. Measured at
+  26KB against a prebuilt image, ahead of an 18-byte answer.
+
+  Every test of that clause asked a **warm** workspace, which runs no `up` at all,
+  so the page and its guard agreed with each other and not with the binary. The
+  new `test_stdout_is_still_the_commands_when_the_workspace_was_cold` stops the
+  workspace first, which is the entire difference and costs one start.
+
+  The launch's `up` now says that its output is progress
+  (`Call::whose_output_is_progress`, reaching `SpawnSpec::stdout_is_log`) and both
+  of devpod's streams leave on stderr. Per call rather than for every watched
+  child, because the other one is `dl <ws> rm`, whose stdout is devpod's own
+  "Successfully deleted workspace" report and is pinned as such by
+  `dl/tests/grammar.rs`. Nothing is lost by moving the launch's: both streams
+  reach a terminal either way, so a person watching a build sees exactly what they
+  saw before.
+
+- **A command's stderr now comes back as the command wrote it.** `dl <ws> -- <cmd>`
+  reaches the container through `devpod ssh --command`, which asks for no pty, and
+  without a pty the container's stderr is folded into devpod's own -- through
+  devpod's stream logger, which reformats every line it carries. Measured against
+  devpod 0.26.1, `dl ws -- sh -c 'echo ERR >&2'` gave back a timestamp, a coloured
+  `info` tag, the text, and `stream_logger.go:492`. stdout was already clean and
+  had been for as long as anyone had looked, so a caller could parse a command's
+  JSON and not its compiler's diagnostics, and `docs/agents-using-dl.md` carried a
+  whole section saying so beside a `2>&1` workaround. That section is gone; stderr
+  is the fifth clause of the published contract now, and
+  `test_stderr_is_the_commands_output_verbatim` has stopped being a strict xfail.
+
+  The fix is devpod's own `--log-output json`, on the `devpod ssh` invocation and
+  nowhere else. Its neighbour `raw` is the obvious choice and is a trap worth
+  naming, because taking it would have broken the *first* clause of the same
+  contract while fixing the last. devpod means to pass a remote exit status
+  through and cannot: its top-level handler type-asserts on `*ssh.ExitError` after
+  wrapping it three times with `%w`, so every nonzero remote exit lands on the
+  generic failure path and exits 1 with the real status buried in a `fatal` line.
+  dl recovers the number by reading that line, and it anchors on the word `fatal`
+  to be sure the sentence is devpod's report and not a remote program printing the
+  same words. Under `raw` the report is `tunnel to container: run in container:
+  ssh session: Process exited with status 42` with no tag at all, the recovery
+  returns nothing, and `dl ws -- 'exit 42'` quietly stops exiting 42. `--silent`
+  fails the other way and swallows the command's stderr outright.
+
+  json keeps the level as a field. So the fatal is now read off `"level":"fatal"`
+  rather than off a coloured tag in the text, which is both a stronger anchor and
+  one a remote program cannot forge: devpod wraps whatever the container writes in
+  a record of its own at `info`, escaping it, so a container printing an entire
+  fatal record verbatim arrives as that record's `message` and is forwarded as the
+  text it is. Everything else is forwarded as the bare `message`, which for the
+  command's stderr is the command's bytes. A line that is not a record at all --
+  an older devpod, the plain log of the attach route, anything on the stream that
+  is not a log line -- falls through to the predicates that were already there, so
+  nothing about a devpod that does not know the flag changes.
+
+  Deliberately not passed on a bare `dl <ws>` attach. That route gets a pty, and
+  under one the container's stderr never touches this stream: the only thing json
+  would change is the look of devpod's own warnings to the person sitting in front
+  of them, trading a coloured `warn` tag for nothing. So an interactive session
+  logs exactly as it did, and the flag goes only where there is something to
+  unwrap.
+
+  Two things the clause does not promise, both now written on the page. Lines are
+  still read one at a time, so a command's unterminated last line arrives with a
+  newline it did not write; and devpod's logger strips ANSI escapes from what it
+  carries, so a tool that colours its errors arrives uncoloured -- which, since
+  the command is looking at a pipe rather than a terminal, most tools would have
+  done for themselves.
+
+## [0.48.0] - 2026-09-13
+
+### Fixed
+
+- **A herdr upgraded in place no longer takes the tab names down with it.**
+  `HERDR_BIN_PATH` is herdr's own export and herdr computes it from
+  `/proc/self/exe` -- once, at start, and never again. `pixi global update herdr`
+  relinks the environment rather than editing the file in place, so a server that
+  was already running holds an unlinked inode from then on, and the kernel spells
+  that `readlink` target `<path> (deleted)`. Those eleven bytes are `readlink`
+  narrating, not a path, and every pane the server goes on to spawn carries them.
+
+  All three readers of the variable then fail, and all three fail quietly. The
+  tab rename spawns a program that is not there and ignores the 127, because a
+  tab label is decoration and may not cost a launch anything -- so the tab keeps
+  herdr's fallback label, which is its *number*, and the launch says nothing about
+  why. The lend refuses with `HERDR_BIN_PATH names X, which this host cannot read`
+  about a binary sitting unharmed at a path eleven bytes shorter, and an agent
+  inside that container is never seen again. Worst of the three, a new pane opened
+  in a workspace's tab asks that binary which panes the tab holds, gets no answer,
+  and cannot tell that from a tab whose session has exited -- so it drops the user
+  on a host shell while the workspace is up and running.
+
+  The suffix is taken back off now, and only on evidence: the stripped path is
+  used when the raw one will not run and the stripped one will. A file genuinely
+  named `foo (deleted)` keeps its name, and an unrunnable path this cannot explain
+  is handed on unchanged so the lend still refuses it *by name*. Falling back to a
+  bare `PATH` lookup is deliberately not the repair -- `HERDR_BIN_PATH` exists
+  because a per-environment herdr need not be the `herdr` on `PATH`, or on `PATH`
+  at all, and the stripped path is that same environment's.
+
+## [0.47.0] - 2026-09-13
+
+### Changed
+
+- **The command `dl --prune` prints beside a reclaimable environment is now one
+  that runs.** It said `pixi install -e <name>`, and that is not what any of the
+  measurements behind the feature were taken with. Plain `pixi install` compares
+  the lockfile's hash to the manifest and re-solves when they disagree, which is
+  network, and a *stale* lock is precisely the case this reclaims: the pointer
+  somebody reads after the bytes are gone would have gone to the network the
+  plan's own footer promises it will not need. It now prints
+  `pixi install --frozen -e <name>`, which restores 5507 of 5507 files in 0.52 s
+  with every proxy variable pointed at a dead port.
+
+  A lockfile no pixi project owns is no longer read as a recipe at all, for the
+  same reason: the environment stands and is named with its bytes instead of
+  being offered a command nobody can carry out. The question asked is pixi's own
+  rather than a file name. `pixi install` in a directory holding a lockfile alone
+  exits with `could not find pixi.toml or pyproject.toml with tool.pixi`, and
+  beside a `pyproject.toml` carrying no `[tool.pixi]` table it exits with `found
+  pyproject.toml without tool.pixi section` -- the shape a repository leaves
+  behind when it migrates off pixi, which is exactly the abandoned environment
+  this path goes looking for. Whether that table is *there* is the whole of what
+  is read out of the manifest, so a stale manifest changes nothing: derivability
+  is still the lock's answer.
+
+### Fixed
+
+- **A withheld derivative no longer reports a cache tag as gone when it is
+  sitting on disk.** The acting pass decided *the tag is gone* from the absence of
+  a classification, and a site that goes collectable between the plan and the `y`
+  produces exactly that absence without anything having been removed: the weighing
+  hands its subtree back as one removable unit and weighs no derivative inside it.
+  The report then told somebody a directory had been deleted that was still there.
+  The gate is put to the path a second time now, so *the tag is gone* is a
+  measurement, and *this run no longer weighs these bytes on their own account* is
+  an arm of its own.
+
+## [0.46.0] - 2026-09-13
+
+### Added
+
+- **A new workspace no longer asks whether you trust it.** Claude Code keys "Do
+  you trust the files in this folder?" on an absolute path, in `projects{}` in
+  `.claude.json`, and dl mints one clone per workspace: every workspace is a path
+  it has never been told about, so every first launch asked again. Trusting
+  `/workspaces` once does not help, because the walk up the tree is floored at the
+  git root and a workspace *is* a clone, so the walk starts and ends in the
+  workspace directory. The setup pass now records the entry itself (#617).
+
+  Two writes, because the config file has two shapes. Where there is no
+  `.claude.json` at all the existing onboarding seed writes both keys at once,
+  which needs no JSON parser because there is nothing to merge with. Where one is
+  already there, which is what a container sharing the host's config directory
+  has, a new `trust` stage merges the single key with `python3` and leaves every
+  other byte alone. A textual insert has no sound spelling: after the opening
+  brace it loses to the original on last-key-wins, before the closing brace it
+  wins and takes every project the user had with it.
+
+  The path recorded is the pass's own working directory, resolved, never one
+  composed from the workspace id: `devpod ssh` given no `--workdir` lands in the
+  `workspaceFolder` from devcontainer.json, which is where a session starts, and a
+  repo that sets `workspaceFolder` puts that somewhere `/workspaces/<id>` does not
+  name. A path holding a quote or a backslash is left unrecorded rather than
+  escaped.
+
+  A container with no `python3` gets nothing from the merge and says nothing about
+  it, so where a `.claude.json` is already there the prompt appears as it did
+  before. Installing an interpreter on every cold launch to spare one keypress is
+  the wrong trade, and a stage that failed would warn on every launch of an image
+  that is working correctly. The seed needs no interpreter, so a virgin config
+  directory is recorded either way.
+
+  This records a decision rather than only fixing a nuisance: **the container is
+  the trust boundary.** A fresh clone of somebody else's repo is trusted because
+  dl put it in a container, not because anyone read it, which is the boundary the
+  rest of dl already draws when a stranger's `postCreateCommand` runs unread on
+  every cold launch. `CLAUDE_CODE_SANDBOXED=1` would close the same prompt and is
+  blunter: it also opens project-scoped permission grants, so a repo's checked-in
+  `.claude/settings.json` could grant itself `allow` rules and
+  `additionalDirectories` merely because you opened it. Seeding the path keeps the
+  grant to workspaces dl created and leaves that gate shut.
+
+## [0.45.0] - 2026-09-12
+
+### Added
+
+- **When a devcontainer asks this machine for something it does not have, dl says
+  so.** Two failures stop a create before any container exists, and devpod's own
+  words for them arrive in the middle of a build log naming no remedy: `bind mount
+  source path does not exist /home/dev/.config/gh`, and docker's `invalid mount
+  config for type "bind": field Source must not be empty`. Both read as dl having
+  broken. What has happened is that the repo's `devcontainer.json` asked for a
+  host path that is not there, or for a `${localEnv:X}` this host does not set,
+  which becomes an empty source because devcontainer manifests have no
+  conditional mounts. dl now names the path where devpod named one, and says
+  where to look where docker named nothing (#614).
+
+  It creates nothing, and that is the decision rather than an omission. A repo's
+  devcontainer.json is the repo's to satisfy, and `$HOME` is not dl's to write
+  into on behalf of a third-party repo somebody happened to open. There is also
+  no way to tell from a manifest whether a mount source should be a file or a
+  directory, and guessing wrong is worse than failing. What was missing was never
+  the `mkdir`; it was the sentence saying which `mkdir`.
+
+  Worth knowing how ordinary this is. devlaunch's own devcontainer had exactly
+  this bug until 0.44.0, and a survey of other repos found the same shape solved
+  inconsistently or not at all: one inlines a `mkdir` in its manifest, one
+  delegates to a copied `init-host.sh` with a hole in it and is still broken on a
+  fresh machine, one has nothing to go wrong. Every repo answers this separately.
+  dl is the one place that sees all of them, which is why the message belongs
+  here even though the fix does not.
+
+## [0.44.0] - 2026-09-12
+
+### Fixed
+
+- **A fresh machine can open a workspace.** Installing devlaunch on a bare
+  Xubuntu 26.04 and following the README and nothing else hit three refusals in a
+  row, each of which stopped the launch outright and the first two before any
+  container existed, which reads as a broken tool rather than as a machine
+  missing a thing (#611).
+
+  devpod ships with no provider registered and devlaunch's install adds none, so
+  `devpod up` exited 1 with `no default provider found` -- devpod's words, naming
+  a concept the reader has not met and no command to fix it. `dl` now registers
+  one on the first launch that finds devpod with **no provider at all**, and says
+  on the terminal that it did. Only on empty, which is the point: `devpod
+  provider add` also makes what it adds the default, so a guard keyed on "is
+  docker registered" would answer no on a machine deliberately driving kubernetes
+  and silently move every future `up` onto docker. A devpod anyone has configured
+  is left exactly as they configured it. The guard runs immediately before
+  `devpod up`, so it costs a `devpod provider list` only on the path already
+  spending seconds to minutes in a build, and nothing on the fast-attach arm. It
+  cannot fail a launch: a list it cannot read is a warning and the `up` runs
+  anyway.
+
+  This repo's own devcontainer mounts `~/.config/gh`, and nothing created it, so
+  a host that had never run `gh auth login` got `bind mount source path does not
+  exist`. `init-host.sh` exists precisely to create the host paths the manifest
+  mounts; the guard over it filtered the mount list to `~/.ssh/` and so proved
+  nothing about a mounted host path anywhere else. It now reads the whole list,
+  and removing the new `mkdir` fails it.
+
+  The agent socket mount had no source on a host with no agent. Binding
+  `${localEnv:SSH_AUTH_SOCK}` expands to nothing when the variable is unset -- a fresh desktop
+  before any dotfiles have run -- and docker refuses the whole run with `field
+  Source must not be empty`; binding `~/.ssh/agent.sock` as a bare assumption
+  refused a gpg-agent host instead. Both made "no agent" mean "no container". The
+  manifest now binds a path `init-host.sh` maintains: a symlink to the agent the
+  host has, an untouched socket something already bound there, or an empty
+  placeholder when there is none. The hook starts no agent, because a container
+  launcher's pre-create hook is the wrong owner for a daemon that outlives it and
+  holds the user's keys.
+
+- **A workspace says when it has no SSH key, instead of letting you find out.**
+  A host with no agent gives every workspace a container that cannot push over
+  SSH, and nothing said so: the first sign was `git push` failing with
+  `Permission denied (publickey)` in a workspace that came up looking fine. An
+  `up` now reports it, names the variable the answer came from, and says that
+  GitHub still works over HTTPS with the forwarded token (#612).
+
+- **Every repo that forwards an ssh-agent can be opened without one.** #611 fixed
+  devlaunch's own manifest by editing it; any other repo binding `${localEnv:SSH_AUTH_SOCK}` --
+  the ordinary way to forward an agent -- still refused the create. devcontainer
+  manifests have no conditional mounts, so the environment `dl` hands `devpod up`
+  is the only place it can be answered for every repo at once. When the variable
+  is unset or names something that is not a socket, the `up` now runs with it
+  pointing at a placeholder socket dl maintains (#612).
+
+  Measured against devpod 0.26.1 rather than assumed, because devpod does not
+  simply pass the variable through: a live agent is replaced by devpod's own
+  relay, a socket nothing listens on is passed through as the source, and an
+  unset variable is the empty source that refuses the create. So the placeholder
+  is a real unix socket, bound and immediately dropped -- ssh inside the
+  container is refused by `connect()` the way it is by any agent that has gone
+  away, rather than failing on the file type. A host that has an agent is left
+  completely alone.
+
+## [0.43.0] - 2026-09-10
+
+### Added
+
+- **`aid --codex` works in a workspace that has never seen codex.** `aid` has
+  offered `--codex` since it offered `--claude`, but the provisioner only knew
+  about one of them: a fresh workspace had no `codex` binary, nothing forwarded a
+  Codex credential, and the launch died on `bash: line 1: codex: command not
+  found`. It exited 127, with the cause rendered as a devpod `info` line in the
+  middle of its own log. `aid --codex` worked only in a workspace where codex had
+  been installed by some other means (#605).
+
+  A launch that runs codex now provisions it. The binary arrives through the same
+  `pixi global install` rung that delivers `gh` and `claude`, as a stage of the
+  setup pass, and only on a launch that asked for codex. It is deliberately not
+  lent from the host, because the host's `claude` is a 21KB shim and `codex` is
+  244MB, which is not a thing to stream over the ssh channel on every cold
+  provision. Workspaces that never run codex are unchanged and pay nothing. A
+  workspace provisioned before, without codex, pays one pass on its first codex
+  launch and says so.
+
+  The login arrives separately, on the session rather than the `up`. Codex has no
+  environment variable to authenticate from and `codex login --with-access-token`
+  refuses an OAuth access token, so `dl` writes `$CODEX_HOME/auth.json` itself: the
+  host's `id_token`, `access_token`, `account_id` and `last_refresh`, with
+  `refresh_token` blanked. The host's file is never copied. The refresh token stays
+  on the host because a container that refreshed it could rotate the host's own
+  ChatGPT login away, which is the same trade the Claude token already makes.
+  Nothing is persisted in devpod's workspace environment, so a repo's
+  `postCreateCommand` still never sees either login.
+
+  That blank refresh token is also the mark of who wrote the file, so a `codex
+  login` made inside a workspace is never overwritten. The cost of not shipping a
+  refreshable credential is that a workspace outliving its access token reports a
+  refresh failure rather than prompting; another launch replaces it.
+
+  `DEVLAUNCH_NO_CODEX_TOKEN=1` opts out. `$CODEX_HOME` is honoured on both sides the
+  way `$CLAUDE_CONFIG_DIR` is, and replaces the default rather than preceding it, so
+  a host with two logins cannot silently forward the wrong one. A host that never
+  ran `codex login` forwards nothing and the workspace opens anyway; a host signed
+  in with an API key has no OAuth tokens to forward and is told so once, naming the
+  file and never its contents.
+
+  `aid --gemini` is untouched and still gets neither half: `gemini-cli` is not on
+  conda-forge, so there is nothing for the pixi rung to install.
+
+## [0.42.0] - 2026-09-10
+
+### Added
+
+- **A page for the other kind of agent, and a line in `--help` that finds it.**
+  `AGENTS.md` is for an agent working *on* devlaunch. Nothing was written for a
+  script or an agent harness driving `dl` as a tool, so the contract it depends on
+  was real but unstated: `dl <ws> -- <cmd>` returns the command's exit status,
+  gives it stdout and stdin, and needs no terminal. A contract nothing states is
+  one a refactor cannot see it is breaking. `docs/agents-using-dl.md` states it,
+  along with the one thing an orchestrator most needs to know (a workspace is one
+  branch, so two agents on one branch share one clone and collide inside it),
+  what `--ls --json` guarantees (an array, and the five shapes `unsaved` can
+  arrive in, two of which mean "do not delete this"), and which of the three
+  deletions to reach for.
+  `dl --help` now ends with a four-line pointer to it, spelled as a URL because
+  an agent handed the binary out of a pixi environment has no repository to
+  resolve a relative path against.
+- **The subprocess contract is now pinned by tests.**
+  `test/e2e/test_agent_subprocess_contract.py` asks each clause of it of a real
+  workspace over pipes, which is a different transport from the pty that
+  `test_interactive_session.py` already covers, and `test_agent_contract_doc.py`
+  holds the page and the `--help` pointer to still saying what those tests prove.
+
+### Fixed
+
+- **A launch blocked on devpod's workspace lock now clears the orphan holding it
+  and connects.** #601 gave that launch a voice: it printed, once, that devpod
+  was waiting for another process to let go of the workspace and that `dl <ws>
+  kill` in another terminal would clear it. The advice was right and the launch
+  still waited for as long as the holder lived, which for a `devpod up`
+  reparented to init is until the machine reboots — so the person who read the
+  line had to go and act on it by hand, from under fifty-odd devpod log lines
+  arriving every five seconds (#602).
+
+  Everything that line told them to do, dl now does. On devpod's lock line the
+  launch reaches the same sweep `dl <ws> kill` runs, kills whatever holds the
+  workspace that nothing is waiting on, and says what it killed by pid and
+  command line. The `up` is neither restarted nor abandoned: devpod's acquire
+  polls behind that five-second line, so the *blocked* `up` takes the freed flock
+  itself and goes on to build. Measured on a host, it does so within one second.
+
+  What it will not do is as much of the fix as what it will:
+
+  - **A holder somebody is waiting on is never signalled.** The distinction is
+    `kill`'s own — a `devpod up` with a live `dl` behind it is somebody's build,
+    and taking their workspace to get on with yours is not a repair. Behind one
+    of those the launch keeps #601's notice and #601's wait, which are right for
+    it.
+  - **Nothing is deleted.** `dl <ws> kill` deletes the workspace, because
+    somebody typing it has finished with it; somebody typing a launch is asking
+    for it. A fully built workspace wedged behind an orphaned `devpod`
+    subcommand needs its lock back and nothing else, and deleting it would throw
+    away a container and its volumes to fix a lock.
+  - **The flock is never unlinked**, devpod's busy marker is never touched, and
+    no container is killed. The kernel drops the lock when the holder dies, which
+    is why the sweep kills the holder; the marker and the containers belong to
+    the build this launch is itself running.
+
+  The notice it used to print has been rewritten, since it now describes work in
+  progress rather than homework: it says devpod is waiting and that the wait has
+  no deadline, and the line after it says what the sweep found. There are four
+  things that line can say, and they are read off both halves of the result
+  rather than off "did anything let go" alone: everything cleared, some cleared
+  and something still holding, nothing cleared, or nothing on this host holding
+  it at all. The third and fourth are findings rather than failures — one names a
+  holder to go and deal with, the other says the wait is out of dl's reach.
+
+  Wherever the sweep leaves a holder standing, the line also says what is left to
+  do, because those are the cases where dl looked and chose not to act. Behind
+  somebody's build that is `dl <ws> kill`, named with what it costs, since it
+  deletes the workspace under the build. Behind an orphan that sat through
+  SIGKILL it is nobody's command to type: `kill` would fail there for the reason
+  the sweep did, that the process is almost certainly another user's, so the line
+  says only that user or root can end it. The two kinds are kept apart rather
+  than folded together, so a workspace held by one of each is not reported as
+  though both were somebody's live work.
+
+  The launch's own `devpod up` is not counted among the holders. It names the
+  workspace in its own argv and has a live `dl` behind it, so the sweep's reading
+  finds it; it is the process *waiting* for the lock rather than one holding it,
+  and counting it made the report name the reader's own launch as the thing it
+  was waiting for.
+
+  **Not done here:** `ContainerState::Busy` is still dead data. devpod's status
+  parses the word, nothing reads it, so "another process is holding this
+  workspace right now" and "it is stopped" still reach a launch as the same
+  answer. Acting on it would let a launch heal a round trip earlier, before the
+  `up` is attempted. It is its own change and is not in this one.
+
+### Known issues
+
+- **A command killed by a signal comes back as 255, whichever signal it was.**
+  `dl <ws> -- <cmd>` passes through the status devpod's ssh server reports, and
+  that server reports a signalled remote process as `Process exited with status
+  255` without naming the signal. So a caller can tell a signalled command from
+  one that exited 42, and cannot tell SIGINT from SIGKILL, or either from a
+  command that genuinely exited 255. Measured on a container across SIGINT,
+  SIGTERM and SIGKILL; the page says so and says to have the command report its
+  own status when the distinction matters.
+- **A command's stderr still comes back reformatted by devpod's stream logger**,
+  timestamped and ANSI-coloured with a Go source location appended, which is
+  what a caller reading a compiler or a test runner cannot parse. The documented
+  workaround is to merge inside the container (`dl <ws> -- sh -c 'cmd 2>&1'`).
+  `test_stderr_is_the_commands_output_verbatim` is a strict `xfail` of the
+  behaviour we want, so fixing the transport turns the suite red and the
+  workaround section gets removed in the same change.
+
+## [0.41.0] - 2026-09-10
+
+### Fixed
+
+- **A launch parked on devpod's workspace lock now says so while it waits, and
+  names the `kill` that clears it.** devpod's lock acquire is a blocking `flock`
+  with no deadline: it logs `Trying to lock workspace …` every five seconds for as
+  long as the holder lives, and the usual holder is a `devpod up` that outlived
+  the `dl` that started it. `dl <ws> rm` has watched for that line since #484
+  and said what it means. A launch ran its `devpod up` as a plain passthrough and
+  read nothing, so the same wedge left `dl <ws>`, `up`, `restart`, `recreate`,
+  `reset`, `code` and `dotfiles` sitting silent behind devpod's own log (#600).
+
+  The launch now watches the `up`'s output and says, once, that devpod is
+  waiting for another process to let go of the workspace and will wait for as
+  long as that takes, that `dl <ws> kill` in another terminal clears whatever is
+  holding it, and that `kill` deletes the workspace so the launch is typed again
+  after it. Every line devpod prints is still forwarded, each to the stream it
+  came from, so nothing about the build's output changes.
+
+  Two things underneath moved with it. devpod's logger splits by level, `info`
+  to stdout and only `error` and `fatal` to stderr, and the lock line is an
+  `info`: the watch `rm` has used since #484 read stderr alone, so it never saw
+  the line on a real devpod, and this change's first cut inherited that and
+  said nothing against the very orphan the ticket reports. The runner gained a
+  spawn that reads both streams, and both `rm` and the launch watch through it.
+  And `devpod up` is spawned in a group of its own so a Ctrl-C tears the build
+  down with `dl` (#304); the new spawn keeps that group, where the
+  stderr-reading one it replaced had been dropping it for every child.
+
+## [0.40.0] - 2026-09-09
+
+### Added
+
+- **A GitHub pull request link goes where a branch name goes.**
+  `dl blooop/devlaunch@https://github.com/blooop/devlaunch/pull/579` opens the
+  branch that request is on. The link on its own is accepted too, and so is the
+  short `owner/repo@#579`. A review request arrives as a link rather than as a
+  branch name, and turning one into the other meant opening the page and copying
+  a string out of it.
+
+  It resolves to a spec and then stops being a pull request. `dl` asks `gh` which
+  branch the head is, rewrites the target into `owner/repo@branch`, prints the
+  line saying so, and hands that on; everything downstream is the ordinary branch
+  launch, with the same derived id, clone directory, metadata record and `dl --ls`
+  row. Launch a branch by its link today and by its name tomorrow and it is one
+  workspace, because there is one spec left by the time anything looks. The
+  rewrite happens once, in `dispatch`, before any use of the target word, which is
+  what stops `dl <pr-link> --rm` resolving differently on the way in and on the
+  way out.
+
+  A request from a fork opens the fork, because that is where the branch is:
+  checking that branch out of the base repository would find nothing, or find an
+  unrelated branch of the same name. The line `dl` prints names the repository it
+  picked.
+
+  Three things are refused before anything launches, each for the same reason,
+  that the alternative is a wrong workspace rather than an error. A spec naming
+  two different repositories (`a/b@https://github.com/c/d/pull/5`) is refused
+  rather than resolved either way. A reference with no usable number
+  (`.../pull/abc`) is refused as a malformed reference rather than passed on as a
+  URL for devpod to fail to clone, which is what made the old failure obscure. And
+  a spec `dl` cannot open is refused before anything is cloned. That is two checks
+  rather than one character class: the rewritten spec has to read back as the
+  triple it was built from, since one that re-reads as a different spec opens the
+  wrong workspace instead of failing, and `dl` has to be willing to name a
+  workspace after it, which is the stricter of the two. `%` is legal in a git ref
+  and legal in `spec`'s branch pattern, so `fix%20thing` passes the round trip and
+  is still turned down by `WorkspaceId::new`.
+
+  Two spellings deliberately do not work. A bare `owner/repo@579` stays a branch
+  name, because `579` is a legal branch name and someone has one. A GitHub
+  Enterprise URL is not recognised, because guessing that an unfamiliar host
+  speaks GitHub's API is worse than not matching.
+
+  `gh` is required for this and for nothing else in `dl`. A host without it gets a
+  refusal that says to name the branch instead, which is the remedy that needs
+  nothing installed. A merged or closed request still resolves, and `dl` says so
+  before the checkout, because GitHub deletes the head branch of most merged
+  requests and "couldn't find branch" is a confusing way to be told that something
+  landed.
+
+  `domain::pull_request` is the pure classification, `clients::gh::pull_request_head`
+  the one round trip, and `flows::pull_request` the join, whose whole output is
+  another spec.
+
+  `aid` accepts the same three spellings and resolves the reference itself, once,
+  before anything else. It has to: it holds the spec in three places `dl` never
+  sees, and one of them is a second `dl` run. The banner names the spec, the early
+  terminal tab is named after it, and the interactive flow's background boot is
+  `dl <spec> up` in a process of its own. Leaving the reference in place looked it
+  up twice, and two lookups can answer differently, so a boot could warm one
+  workspace while the launch attached to another. `dl::pull_request_spec` is the
+  entry point aid reaches that through, and dl's own rewrite then sees an ordinary
+  spec and does nothing. It also means the agent's Remote Control session is named
+  after the branch rather than after the link somebody pasted.
+
+## [0.39.0] - 2026-09-09
+
+### Fixed
+
+- **A launch cut short between `devpod up` and the end of dl's setup pass left a
+  workspace that never got provisioned, and no later launch ever noticed.** The
+  `up` finishes, devpod writes its create result, and what runs next is dl's own
+  `devpod ssh --command`: the hostname, the terminal title, the onboarding memo,
+  `gh` and `claude`. Ctrl-C there and the container is left running with none of
+  it. Nothing about that container says so. `devpod status` answers `Running` and
+  devpod's create record is complete, which is exactly what the fast attach asks,
+  so `dl <workspace>` attaches in one round trip and provisions nothing, and does
+  the same on every launch after that. The workspace is permanently half built and
+  the recovery is knowing to type `dl <workspace> up`, which nothing says either.
+  That is the "sometimes it works" of it: whether you get a whole workspace
+  depends on which second the Ctrl-C landed in.
+
+  A pass now writes down that it is running, before its first trip, in
+  `${XDG_CACHE_HOME:-~/.cache}/devlaunch/tool-verdicts/<workspace>.pass`, and
+  removes it after its last. dl's signal handler `_exit`s without unwinding, so a
+  record left standing is the one thing on the host that says a pass was cut
+  short, and a launch that finds one runs the pass before it hands over a shell.
+  The record carries the same `workspace_result.json` mtime the verdict marker
+  does, so one left by a container that has since been rebuilt describes nothing
+  standing and is ignored.
+
+  **After the last trip and not the first**, which is most of the fix rather than
+  a detail of it. A pass is up to three trips and the probe is the ~1.7s one; the
+  lend streams the host's binaries and the install fetches a `claude` of a few
+  hundred megabytes. A record closed when the probe answered would be open for the
+  window nobody interrupts and shut for the window everybody does. The one outcome
+  that leaves it standing is a trip the OS would not make at all, because nothing
+  was learned about the container and nothing was done to it.
+
+  It is positive evidence, never the absence of it. A workspace brought up by VS
+  Code, by a hand-typed `devpod up`, or by a build older than the record has no
+  record either, and those go on attaching in one round trip as before.
+
+## [0.38.0] - 2026-09-09
+
+### Changed
+
+- **`LaunchVerb::Attach` carries a `RemoteCommand` rather than an
+  `Option<String>`, and the change is a break for anyone driving
+  `devlaunch-core` directly.** The field meant two opposite things depending on
+  who filled it: `dl <ws> -- <command>` put words in it whose quoting the host's
+  shell had already stripped, and the dotfiles pass put a script in it that it
+  had composed itself, `&&` and `$(...)` included. Nothing in the type could tell
+  those apart, so the join that turns the first into a command line lived in `dl`
+  and the second survived only by nobody joining it. That is the shape 0.37.0
+  fixed one instance of.
+
+  `RemoteCommand::Argv(NonEmpty<String>)` and `RemoteCommand::Script(String)` are
+  the two senses, and `RemoteCommand::line` is now the only place either becomes a
+  command line. A caller passing argv writes `Argv` and a caller passing a script
+  writes `Script`; there is no longer a reading to get wrong.
+
+  Two things follow from holding words instead of a line. The program a session
+  manager is told about is now exact for argv, where it had to be guessed at by
+  splitting on whitespace. And `UnquotableCommand` carries the composed line, so
+  the refusal of a command holding a NUL names `echo '<NUL>hi'` where it used to
+  name `echo <NUL>hi`: there is no single string the caller gave any more, and the
+  line is the thing that could not be made into a shell word. The refusal itself
+  is unchanged.
+
+  Nothing about what reaches a workspace changes. Every payload assertion in the
+  suite is untouched.
+
+- **A version that is already published is refused before it can be merged.**
+  Two branches bumped to the same number and git merged it without a conflict,
+  because the same version line on both sides is one edit; the second merge then
+  published nothing and said so in the words an ordinary push gets.
+  `scripts/version_untaken.py` runs on the pull request, where the two versions
+  still differ, and `publish.yml` now separates a re-run over the commit it
+  published from a push moving the version onto somebody else's tag.
+
+## [0.37.0] - 2026-09-09
+
+### Fixed
+
+- **`dl <ws> -- <command>` no longer re-splits a quoted argument, and no longer
+  runs one as shell.** The words after `--` were rejoined with plain spaces and
+  handed to `bash -lc` as a command line, so every space the host's shell had
+  already consumed became a separator again. `dl <ws> -- claude 'fix the bug'`
+  arrived as four arguments where one was meant. Each word is quoted now
+  (`shell::join`), so the remote argv is the argv that was typed.
+
+  Two consequences beyond the splitting, both of them silent. A word holding `#`
+  commented out the rest of the line: a supervisor sending
+  `claude 'Address the open review on PR #10848 (...)'` reached the agent as the
+  single word `Address`, and everything after the `#` -- the whole prompt,
+  including every rule it carried -- was discarded by the remote shell before
+  `claude` ran. And a word holding `$(...)` or a backtick was *executed*, in a
+  workspace that has the forwarded `GH_TOKEN`, which made any text flowing into
+  a `dl --` command line (a PR title, a review body) shell code.
+
+  `aid` composed its own line and passed it as one word, which survived only
+  because the rejoin was an identity on a single argument. It hands dl argv now
+  and quotes nothing itself. The composed payload is byte for byte what it was:
+  a bare `NAME=value` needs no quoting, so the assignment-prefix spelling the
+  README documents still reaches the shell as one.
+
+  A shell snippet is still asked for by naming a shell -- `dl <ws> -- bash -lc
+  'a && b'` -- and that spelling was broken before this too, running `bash -lc a`
+  and then `b`. Passing a snippet as a single word no longer works, because a
+  single word is now a program name: `dl <ws> -- 'exit 7'` looks for a program
+  called `exit 7` and exits 127 where it used to exit 7. The e2e probes were the
+  only callers in the tree spelling it that way, and they name `bash -lc` now.
+  `dl <ws> -- ""` went from exit 0 to 127 for the same reason.
+
+## [0.36.0] - 2026-09-09
+
+### Fixed
+
+- **A flag before the workspace spec no longer stops tab completion.**
+  `aid --codex owner/repo<TAB>` offered nothing at all, and neither did
+  `aid --claude`, `aid --gemini` or `dl --devcontainer robot owner/repo<TAB>`.
+  The completion script found the spec by counting words from the command, word
+  two for the spec and word three for a verb, and neither grammar works that
+  way: `parse_aid_args` reads aid's leading flags and calls the first word that
+  is not one the spec, and dl is clap, which puts options anywhere among the
+  positional words.
+
+  The script now scans the words before the cursor and counts the positional
+  ones, stepping over a value option with its value and stopping at `--`, so
+  the spec is wherever it actually lands. `dl --rm my-ws<TAB>` completes a
+  workspace, `dl --rm my-ws <TAB>` completes a verb, and `aid --codex my-ws`
+  completes exactly what `aid my-ws` does, trailing space included.
+
+  That needs a distinction the old guard could not make, since it ended
+  completion on any leading `--`: a flag a spec may follow against one that
+  ends the line. The table lists the first, three flags for dl and nine for
+  aid, and every other flag ends the line. That direction is deliberate and it
+  is where the first attempt went wrong: listing the endings instead put ten
+  flags in the wrong arm, because the ones nobody thinks to list are all on
+  that side. `dl --repos my-workspace` answers "--repos takes no workspace",
+  `dl --json my-workspace` is a clap error about the missing `--ls`, and
+  `dl --force my-workspace` answers "Unknown workspace '--force'" because a
+  leading `--force` is the workspace slot itself. Completing a name onto any of
+  those is worse than completing nothing, so the default arm is the refusal.
+
+  Both tables are derived rather than hand-judged, and
+  `rust/dl/tests/completion_tables.rs` diffs them: dl's is every flag the
+  grammar declares minus clap's `what` group, minus the hidden ones, minus the
+  five that need something already on the line, and aid's is the three tables
+  `parse_aid_args` reads past.
+
+- **Editing prose under `.devcontainer/` no longer throws away the prebuilt
+  container.** Opening this repository with `dl` pulls a published image instead
+  of building one, and it had gone back to building. The prebuild tag is a hash
+  of the build context, and with a Dockerfile that `COPY`s nothing devpod hashes
+  the *whole* context directory -- so the feature's `README.md`, its
+  `TROUBLESHOOTING.md`, the host-side `initializeCommand`, and this manifest's
+  own comments were all hashed into a tag that is supposed to move only when the
+  image would differ. None of the four can reach the image.
+
+  Measured on devpod 0.26.1, amd64, at `4db3427`: one comment line appended to
+  `claude-code/README.md` and one to `claude-code/init-host.sh` moved the tag
+  from `devpod-5bf7be3e3e7e1b3f4fbb01a9b3ab88e7`, which CI had published and
+  every launch pulled, to `devpod-90e9641b9d3661f681e640eeedb3a410`, which
+  nothing had ever built. The cost was several minutes per launch, on every
+  branch carrying the edit, and the only symptom was that opening a container
+  was slow again -- devpod treats an unmatched tag as a cache miss and builds
+  locally without complaint.
+
+  `.devcontainer/.dockerignore` is the fix, and the narrowing is checked in both
+  directions rather than only the useful one. Prose, the host hook and
+  `devcontainer.json` stop moving the tag; the Dockerfile,
+  `claude-code/install.sh`, `claude-code/devcontainer-feature.json` and the
+  build inputs the manifest declares still do -- `build.cacheFrom` and an added
+  feature were both confirmed to move it, since devpod hashes those from the
+  parsed config rather than from the file. An exclusion too wide would be the
+  worse bug: a launch pulling an image built from a Dockerfile the branch no
+  longer has, coming up fine and being the wrong container.
+
+  **One rebuild is still owed.** The `.dockerignore` is itself part of the
+  context, so this commit moves the tag once; launches build locally until
+  `devcontainer-prebuild.yml` republishes on `main`.
+
+## [0.35.0] - 2026-09-09
+
+### Added
+
+- The local container feature shares `~/.agents/skills` with Codex and mounts
+  `~/.claude/shared-skills` read-only. Relative links between the shared roots
+  now resolve across host and container usernames, and writes through those
+  links cannot modify the host's shared skill bodies. Existing containers need
+  recreation to receive the mounts.
+
+### Fixed
+
+- **The feature's own troubleshooting page no longer claims protection it does
+  not provide.** `What's Protected (Read-Only)` listed `CLAUDE.md` and
+  `settings.json`, both of which are writable from the container and reach the
+  host, and a write to `settings.json` is host command execution because it can
+  name a hook command inline. The README's equivalent section had been
+  corrected; this copy was missed.
+- **The documented way to unblock a refused container create now creates every
+  directory the create needs.** `bind mount source path does not exist` told the
+  reader to make three of the seven mounted directories, so following it left
+  the create refused, and to run `echo '{}' > ~/.claude/settings.json`, which
+  truncates the settings file of anyone who already had one.
+
+## [0.34.0] - 2026-09-09
+
+### Fixed
+
+- **A forwarded Claude login no longer loses to an empty credentials file.**
+  `dl --claude-profile bear <ws>` resolved the profile, forwarded the token as
+  `CLAUDE_CODE_OAUTH_TOKEN`, and `claude` asked the operator to log in anyway.
+  The devcontainer feature seeded `{}` into `.credentials.json` when the file was
+  missing, and Claude Code reads that file before it reads the environment: an
+  empty one is not a placeholder, it is a logged-out session, and it wins.
+
+  The stub was invisible for as long as the feature mounted the host's real
+  credentials file *over* it, so the bug could only ever appear where the
+  forwarded token was the container's only login -- which is the one
+  configuration those mounts rule out, since `forwarded_claude` declines to
+  forward into a config directory it does not own. It surfaced the moment a
+  workspace had its Claude mounts removed, which is what wanting a profile
+  requires.
+
+  `.claude.json` went with it, and that half fixed something else. The
+  provisioner seeds `{"hasCompletedOnboarding":true}` there and exits early when
+  the file exists, so the stub had been suppressing devlaunch's own onboarding
+  seed: every container built from this feature met its operator with the trust
+  prompt. Claude Code creates the credentials file itself on first use, so
+  neither stub had anything to replace it.
+
+- **The ssh agent socket is bound from `$SSH_AUTH_SOCK` rather than from a guess
+  at where it lives.** The mount source was `${localEnv:HOME}/.ssh/agent.sock`,
+  which is not a path any agent picks by itself: gpg-agent listens on
+  `$XDG_RUNTIME_DIR/gnupg/S.gpg-agent.ssh` and `ssh-agent` on a `/tmp/ssh-XXXX`
+  mktemp path. On such a host `devpod up` refused the create outright with
+  `bind mount source path does not exist`, before the container existed, which
+  reads as a broken tool rather than as a manifest naming a path the host never
+  had. `init-host.sh` cannot paper over this the way it does for `known_hosts`:
+  that one is touched into existence, and there is no touching a socket into
+  being an agent.
+
+## [0.33.0] - 2026-09-07
+
+### Fixed
+
+- **`aid --codex` and `aid --gemini` now start in full auto, which only
+  `aid --claude` ever did.** The other two ran their CLIs bare, so codex stopped at
+  its first approval prompt and gemini at its first tool call: an
+  `aid owner/repo fix the bug` opened a workspace, printed a question and waited for
+  somebody who had already walked away. The reason for claude's
+  `--dangerously-skip-permissions` was never claude-specific. It is that the agent
+  is already inside a disposable container holding only this repo, so the per-tool
+  prompts buy nothing and stall the run, and that is true of every agent `aid`
+  starts.
+
+  One rule, three spellings, because each CLI has its own:
+
+  | Agent | Full-auto flag |
+  | --- | --- |
+  | `claude` | `--dangerously-skip-permissions`, with `IS_SANDBOX=1` beside it |
+  | `codex` | `--dangerously-bypass-approvals-and-sandbox` |
+  | `gemini` | `--yolo` |
+
+  **codex gets the bypass and not its `--full-auto`**, which is the trap in this
+  change, for two reasons of which the first is the one that matters: `--full-auto`
+  still escalates to a person. It is an approval policy plus a sandbox rather than an
+  absence of approvals, so an unattended run stops and asks, which is the whole of
+  the failure being fixed here. Only `--dangerously-bypass-approvals-and-sandbox`
+  sets the policy to never ask. The second reason is the sandbox `--full-auto` keeps:
+  workspace-write with the network off, so `gh`, `cargo fetch` and `pip install`
+  would fail inside a container that has a network and a checkout the agent is meant
+  to be able to push from. The container is already the sandbox; nesting a second one
+  inside it subtracts exactly the capabilities `dl` went to the trouble of
+  provisioning.
+
+  Held as a rule rather than as three assertions. `every_agent_starts_in_full_auto`
+  diffs the *names* it expects against the agent table's keys, so an agent added
+  later without a flag breaks a test instead of stopping somebody's unattended run.
+  The full-auto table now in `docs/cli.md` is a second hand-maintained copy of that
+  fact, so `the_full_auto_section_names_the_flags_each_agent_is_actually_started_with`
+  diffs the page against the command devpod receives. Both compare flags as whole
+  argv words: every truncation of a flag is a substring of it, and so is every flag
+  that merely starts with one, so `--yolo-dry-run` satisfied a substring test while
+  asking gemini for the opposite of what the page promised.
+
+  Unchanged: a command you typed yourself. `dl <ws> -- codex` runs codex, exactly as
+  written, with nothing added.
+
+## [0.32.0] - 2026-09-04
+
 ### Added
 
 - **A launch that attaches to a workspace devpod already has now says how far
@@ -49,29 +1574,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   attach that runs no `up` prints neither line, because it asked devpod for
   nothing.
 
-- **A failed `up` of a workspace whose id contains `arm` names the agent binary
-  devpod picked.** devpod chooses which agent to inject by globbing `uname -a` for
-  `arm`, and `uname -a` carries the container's hostname, so a workspace whose
-  branch contains `alarm`, `warm`, `charm`, `swarm`, `harm` or `armature` gets the
-  arm64 agent on an x86 host and a launch that dies saying only `exit status 126`,
-  which means "not executable" and names neither the architecture nor the word that
-  chose it. `dl` writes the workspace id into that hostname itself, so it is one of
-  the ways the name gets there.
-
-  **The line is a conditional, and deliberately.** `devpod up` runs with `dl`'s own
-  terminal, because an image build's progress belongs on your screen rather than
-  through a pipe, so `dl` never reads devpod's message: what it holds when the
-  build fails is an exit code and a name. That is enough to know the trap is set
-  and not enough to know it fired, so the sentence says what to look for in
-  devpod's own output above it instead of asserting what happened. An `up` that
-  failed on an image pull for a workspace called `alarm-clock` gets one sentence it
-  can ignore, and a host whose own architecture is ARM gets none, because there
-  devpod's guess is the right one.
-
-  `docs/cli.md` carries the whole diagnosis: the one-line check for any running
-  container, the `docker cp` that unblocks one already in that state, and why a
-  recreate undoes it. The match itself is devpod's, upstream, and is not fixed
-  here.
+- **`docs/cli.md` now names the cause of `inject agent … exit status 126`.** devpod
+  picks its agent binary by globbing `uname -a` for `arm`, and `uname -a` carries
+  the container's hostname, so a workspace whose branch contains `alarm`, `warm`,
+  `charm`, `swarm`, `harm` or `armature` gets the arm64 agent on an x86 host and a
+  launch that dies saying only "not executable". `dl` writes the workspace id into
+  that hostname itself, so it is one of the ways the name gets there. The entry
+  carries the one-line check, the way to unblock a container that is already in
+  that state, and the reason a recreate undoes it. The match itself is devpod's and
+  is not fixed here.
 
 ### Changed
 
@@ -83,6 +1594,61 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   now say what it does -- recreate the container and its volumes -- and
   `docs/cli.md` and `docs/workspaces.md` gained the sentence that `rm` is the only
   verb which refreshes git state.
+
+### Fixed
+
+- **`dl --prune` reclaims the per-workspace launch locks**, which nothing short
+  of `--purge` removing the whole cache directory had ever reached. Two `dl` runs
+  launching one workspace serialize on an empty file under
+  `<cache>/devlaunch/launch-locks/<workspace-id>.lock`; every workspace ever
+  launched left one and no removal path took it away. Measured on one host: 18 of
+  26 entries named no workspace `devpod list` still returns, against 8 live
+  workspaces, the oldest three weeks old.
+
+  Zero bytes of disk, and still the thing worth fixing. A directory that only
+  ever grows is one nobody can read as a description of anything, and "nothing
+  devlaunch causes to exist accumulates unreclaimed" is the rule the rest of the
+  cleanup contract is written to.
+
+  The precondition is the volumes' precondition, asked of the same listing: no
+  workspace `devpod list` returns carries that id, re-asked under the acting
+  pass's own second listing so the approved set can shrink between the plan and
+  the act and can never grow.
+
+- **Unlinking a lock file is safe now, which it was not before.** Removing an
+  `flock`'d file is the self-defeating move: a process holding the old inode
+  excludes nobody, while new arrivals lock a fresh file at the same path and walk
+  past it, and two `devpod up`s of one workspace run against each other. The rule
+  used to be that no lock file is ever deleted, which is what made the leak
+  above permanent.
+
+  What replaced the rule is one question asked after every `flock`, on both
+  sides: is the path still naming the inode I just locked? An acquisition that
+  has lost its file queues again against the live one rather than believing
+  itself alone, and a sweep that has lost its file re-opens rather than unlinking
+  whatever the path names by then. Both halves are needed. A sweep that only took
+  the lock would still have unlinked a live launch's file, because an inode
+  somebody else already unlinked has no holders and locking one always succeeds.
+
+  The unlink is then performed while holding the lock, and never queues for it: a
+  lock a launch is holding is left standing, reported as held, and reclaimed by
+  the next prune. That is not counted as a failure and does not change the exit
+  code, because it is the guard working.
+
+  **`--purge` is not the only other unlinker, it is the other unlinker that holds
+  no lock.** It removes the cache directory entire, launch locks with it, which is
+  what makes "somebody replaced this path" an ordinary event here rather than a
+  devlaunch bug, and why the question above is asked every time rather than as a
+  belt over a brace.
+
+- **devpod's own per-workspace lock is left alone, deliberately**, and the
+  cleanup contract now says so in a table row rather than by omission. The same
+  measurement found 70 of 78 stale entries under
+  `~/.devpod/contexts/default/locks`. They stay: it is another program's lock,
+  taken by processes devlaunch does not run, and the revalidation above is a
+  promise devlaunch can only make about a file only devlaunch opens. It is the
+  same file `dl <ws> kill` has always been careful never to unlink.
+
 ## [0.31.0] - 2026-09-04
 
 ### Added

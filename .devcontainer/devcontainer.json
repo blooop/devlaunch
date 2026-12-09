@@ -9,16 +9,22 @@
         // is a hash *of the build context* as well as of the config
         // (pkg/devcontainer/config/prebuild.go). With the root as context that
         // hash moved on every commit to any file in the repository, so a
-        // prebuilt image could never match one. Scoped here it moves when
-        // `.devcontainer/**` moves, which is exactly when the image has to be
-        // rebuilt -- this Dockerfile and the local `claude-code` feature's
-        // scripts included, since they sit inside the context and are hashed
-        // with it.
+        // prebuilt image could never match one.
         //
-        // The root `.dockerignore` is no longer read for this build (docker
-        // looks for one inside the context); its patterns existed to keep
-        // `.pixi/` and `rust/target/` out of a root-sized context, and nothing
-        // of that shape is in here.
+        // Scoping it here narrowed that to "every commit under
+        // `.devcontainer/**`", which is close to right but not the same claim as
+        // "every commit that changes the image", and the gap cost real launches.
+        // A Dockerfile with no COPY leaves devpod's includeFiles empty, and it
+        // then hashes the whole directory -- so this file's own comments, the
+        // feature's README, and the host-side `initializeCommand` were all
+        // hashed into the tag, none of which the image can see.
+        // `.dockerignore`, below, is what closes it; read that file for the
+        // measurement and the reasoning.
+        //
+        // The root `.dockerignore` is not read for this build -- docker looks
+        // for one inside the context, and there is one there now. The root
+        // file's patterns existed to keep `.pixi/` and `rust/target/` out of a
+        // root-sized context, and nothing of that shape is in here.
         "context": ".",
 
         // Best-effort layer cache for builders that know nothing about devpod
@@ -89,7 +95,15 @@
         // nesting under it -- and every port a process here listens on would be
         // a port on the host. Nothing this repo reaches for needs host
         // networking; a bridge network serves all of it.
-        "ghcr.io/devcontainers/features/docker-in-docker:2": {}
+        //
+        // "moby": false, because the default refuses to build on 26.04. The
+        // feature's default installs Microsoft's moby packages, which have no
+        // `resolute` builds, and it stops the build rather than fall back. False
+        // installs Docker CE from Docker's own apt repo, which does publish
+        // resolute packages for amd64 and arm64.
+        "ghcr.io/devcontainers/features/docker-in-docker:2": {
+            "moby": false
+        }
 
 		// "ghcr.io/devcontainers/features/common-utils:2": {},
 		// "ghcr.io/anthropics/devcontainer-features/claude-code:1.0": {},
@@ -120,9 +134,39 @@
         // known_hosts is read-only because nothing in here has any business
         // adding hosts to the developer's list.
         //
-        // The HOME-relative socket path is an assumption -- stock OpenSSH puts
-        // its agent socket in /tmp -- but a pre-existing one, since
-        // containerEnv already hardcodes the same path.
+        // The source is a path the host-side hook maintains, and that is the
+        // third design here, because the first two each refused the create
+        // outright on some host. `${localEnv:HOME}/.ssh/agent.sock` as "an
+        // assumption ... but a pre-existing one" was false for every agent that
+        // is not a hand-rolled symlink -- gpg-agent answers under
+        // $XDG_RUNTIME_DIR, ssh-agent(1) under /tmp -- so a gpg-agent host got
+        // `bind mount source path does not exist`. `${localEnv:SSH_AUTH_SOCK}`
+        // fixed that host and broke the opposite one: devcontainer.json has no
+        // conditional mounts, an unset variable expands to nothing, and docker
+        // refuses the whole run with `field Source must not be empty`. That is
+        // a fresh desktop before any dotfiles have run, which is the first
+        // machine every new user has, opening the repo the README tells them
+        // to open first.
+        //
+        // Both designs made "no agent" mean "no container". What the mount
+        // needs is only that its source exist; whether an agent answers there
+        // is a separate question with a separate answer (dl says so on the
+        // terminal). So the source is the same stable path as before, and
+        // `claude-code/init-host.sh` -- the initializeCommand, run on the host
+        // before every create -- is what makes it true rather than assumed:
+        // a symlink to $SSH_AUTH_SOCK when that names a live socket, untouched
+        // when something has bound a real socket here already, an empty
+        // placeholder when the host has no agent at all. The hook's own comment
+        // has the three arms and what each protects.
+        //
+        // containerEnv hardcodes the *target*, and that stays hardcoded. Inside
+        // the container SSH_AUTH_SOCK is /home/vscode/.ssh/agent.sock whatever
+        // the host called it, so the container end of the contract is
+        // unchanged by any of this.
+        //
+        // Still fixed at create: docker resolves the source on the host when it
+        // makes the container, so an agent that appears afterwards is not seen
+        // until `recreate`. The direct binding had the same limit.
         "source=${localEnv:HOME}/.ssh/agent.sock,target=/home/vscode/.ssh/agent.sock,type=bind",
         "source=${localEnv:HOME}/.ssh/known_hosts,target=/home/vscode/.ssh/known_hosts,type=bind,readonly",
         "source=${localEnv:HOME}/.config/gh,target=/home/vscode/.config/gh,type=bind"

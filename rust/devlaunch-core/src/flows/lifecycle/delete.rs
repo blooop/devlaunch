@@ -1,10 +1,12 @@
 //! `dl <ws> rm`: a workspace, its clone, and the volumes its devcontainer made.
 
-use std::path::Path;
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use super::delete_guard::{
-    Finding, Guarded, Insistence, Probe, Removal, RemovalRefused, guard_removal, unsaved_work_in,
+    Finding, Guarded, Insistence, Probe, RemoteCheck, Removal, RemovalRefused, asking_the_remote,
+    guard_removal, unsaved_work_in,
 };
 use super::notices::{LifecycleNotice, as_cache};
 use super::refresh::{Refresh, RefreshReason};
@@ -14,8 +16,11 @@ use crate::clients::docker;
 use crate::domain::metadata::MetadataStorage;
 use crate::domain::workspace_state::NonEmpty;
 use crate::flows::kept_copies::{self, KeptCopies};
+use crate::flows::kill;
 use crate::flows::listing::CommandContext;
+use crate::flows::orphan_containers::{self, OrphanSweep};
 use crate::flows::workspace_clone::{RemoveWorkspaceError, Removed, WorkspaceCloneManager};
+use crate::flows::workspace_volumes::{self, Recording, Swept};
 use crate::notices::Notices;
 use crate::runner::{Exit, OsFailure, Runner};
 
@@ -140,12 +145,16 @@ pub enum RemoveOutcome {
 ///
 /// 1. **Probe**, but only for a [`Removal`] that will act on the answer — see
 ///    [`Removal::probe`]. It is a `git status` and a `git log` per clone.
-/// 2. **Guard**, always asked with [`Insistence::NotInsisted`] whatever this
+/// 2. **Ask the remote**, but only for [`Removal::Guarded`] and only when the
+///    probe found unpushed commits and nothing else: one fetch of the clone's
+///    `origin`, bounded, then the probe again. See [`asking_the_remote`] for why
+///    that and nothing wider.
+/// 3. **Guard**, always asked with [`Insistence::NotInsisted`] whatever this
 ///    removal insists, because what is wanted from it is the *finding* rather than
 ///    the verdict: [`Removal::Wedged`] acts on the same finding differently, and
 ///    passing its own insistence would collapse the finding to
 ///    [`Guarded::MayRemove`] before it could.
-/// 3. **Name the volumes, then delete, then remove the clone**, which is
+/// 4. **Name the volumes, then delete, then remove the clone**, which is
 ///    [`workspace_delete`] and where the rest of the ordering lives.
 ///
 /// `git` is not a parameter: inside core it is [`CommandContext::git`], so the
@@ -182,8 +191,23 @@ pub fn workspace_remove(
             workspace_id,
             notices,
         );
+        // Only the removal that refuses asks the remote. `kill` acts on the same
+        // finding without stopping, and promises not to wait, so a fetch there
+        // would be a wait that changes nothing it does.
+        let (unsaved, remote) = match finding {
+            Finding::Refuses => asking_the_remote(
+                clones,
+                storage,
+                &context.git(),
+                cache_dir,
+                workspace_id,
+                unsaved,
+                notices,
+            ),
+            Finding::Says => (unsaved, RemoteCheck::NotAsked),
+        };
         if let Guarded::Refused(refusal) =
-            guard_removal(workspace_id, unsaved, Insistence::NotInsisted)
+            guard_removal(workspace_id, unsaved, remote, Insistence::NotInsisted)
         {
             match finding {
                 // The one thing dl refuses on its own account. Nothing below this
@@ -253,14 +277,44 @@ pub(crate) fn workspace_delete(
     // names live. Named afterwards, this would find nothing every time and look
     // like a working cleanup.
     let named = devcontainer_volumes(devpod_home, workspace_id);
-    let mut said = false;
-    let exit = match devpod::run_watching_stderr(
+    // Named before the delete for the same reason, and before the clone goes
+    // with it: the leftover sweep below matches containers by the clone's path.
+    let clone_path = managed_clone(clones, storage, workspace_id);
+    // Read while the containers are still there: what they mount is the only
+    // record of the volumes beyond the two above, and `devpod delete` takes the
+    // containers away. Removed only once devpod has let go, below.
+    let mounted = workspace_volumes::record(
         context.runner(),
-        &delete_call(workspace_id, insistence, persistence),
+        devpod_home,
+        &copies.uids(workspace_id),
+        workspace_id,
+    );
+    // The lock line is answered the way a launch answers it (devlaunch#602): said,
+    // and then *cleared*, by the same sweep `up` runs. It used to be said and
+    // nothing more, with advice to run `kill` in another terminal, which left an
+    // `rm` behind an orphaned `devpod up` waiting until somebody did. The sweep
+    // takes only orphans, so a holder somebody is still waiting on is spared here
+    // as it is there, and this delete's own `devpod delete` is this process's
+    // child and is never one of them. Swept again on [`devpod::LockWait`]'s count,
+    // for the launch's reason: a holder spared once can lose its parent later.
+    let runner = context.runner();
+    let mut lock_wait = devpod::LockWait::default();
+    let exit = match devpod::run_watching(
+        runner,
+        &delete_call(workspace_id, insistence, persistence)
+            .quieting(context.load_warnings().clone()),
         &mut |line| {
-            if !said && devpod::says_it_is_blocked(line) {
-                said = true;
+            let first = match lock_wait.read(line) {
+                devpod::LockLine::Nothing => return,
+                devpod::LockLine::First => true,
+                devpod::LockLine::SweepAgain => false,
+            };
+            if first {
                 stalled(DeleteStalled::OnTheLock);
+            }
+            let released = kill::release_the_lock(runner, workspace_id, &mut std::thread::sleep);
+            if first || released.signalled_any() {
+                stalled(DeleteStalled::Swept(released));
             }
         },
     ) {
@@ -273,6 +327,16 @@ pub(crate) fn workspace_delete(
         // `NotRun` here used to mean devpod was missing or would not exec.
         Err(NotRun::TimedOut) => {
             context.forget_workspaces();
+            let leftover_projects = sweep_leftovers(
+                context.runner(),
+                devpod_home,
+                workspace_id,
+                clone_path.as_deref(),
+                notices,
+            );
+            // The leftovers' containers are gone by this delete's hand whatever
+            // devpod did, so their volumes go with them here too.
+            sweep_leftover_volumes(context.runner(), workspace_id, &leftover_projects, notices);
             refresh.ask(context.runner(), RefreshReason::Forced);
             return Err(NotRun::TimedOut);
         }
@@ -281,7 +345,20 @@ pub(crate) fn workspace_delete(
     // Unconditionally: a delete that reports failure may still have got far enough
     // to change what devpod lists.
     context.forget_workspaces();
+    // On every outcome where devpod ran, and before the clone goes. The sweep
+    // acts only once devpod holds no record of this workspace in any context, so
+    // a delete devpod refused, which leaves the record, keeps its containers; a
+    // `--force` delete that gave up on `compose down` and dropped the record
+    // anyway does not leave them running.
+    let leftover_projects = sweep_leftovers(
+        context.runner(),
+        devpod_home,
+        workspace_id,
+        clone_path.as_deref(),
+        notices,
+    );
     if !exit.is_success() {
+        sweep_leftover_volumes(context.runner(), workspace_id, &leftover_projects, notices);
         refresh.ask(context.runner(), RefreshReason::Forced);
         return Ok(RemoveOutcome::DevpodRefused { exit });
     }
@@ -318,6 +395,19 @@ pub(crate) fn workspace_delete(
             Err(error)
         }
     };
+    let mut tried = sweep_mounted(context.runner(), workspace_id, mounted, notices);
+    // The leftovers swept above were made for compose projects of their own, an
+    // older uid of this workspace that may be in no copy. Their compose volumes
+    // are read now that the containers are gone, and go the same way.
+    tried.extend(sweep_leftover_volumes(
+        context.runner(),
+        workspace_id,
+        &leftover_projects,
+        notices,
+    ));
+    let named = named.and_then(|names| {
+        NonEmpty::of(names.iter().filter(|name| !tried.contains(*name)).cloned())
+    });
     let volumes = sweep_volumes(context.runner(), named);
     match &volumes {
         VolumeSweep::Refused(refusal) => notices.say(LifecycleNotice::VolumesNotRemoved {
@@ -336,6 +426,138 @@ pub(crate) fn workspace_delete(
     }
     refresh.ask(context.runner(), RefreshReason::Forced);
     Ok(RemoveOutcome::Deleted { clone, volumes })
+}
+
+/// This workspace's clone, when it is one devlaunch made, for the leftover
+/// sweep to match container labels against.
+///
+/// Only a clone in the shape devlaunch makes, `<clone root>/<owner>/<repo>/<id>`:
+/// a recorded path anywhere else is somebody's directory, or a repository's
+/// directory holding other workspaces' clones, and a compose project there is
+/// not a leftover of this workspace.
+fn managed_clone(
+    clones: &WorkspaceCloneManager<'_>,
+    storage: &MetadataStorage,
+    workspace_id: &str,
+) -> Option<PathBuf> {
+    let recorded = storage.get_worktree_by_workspace_id(workspace_id)?;
+    // The removal below says whatever naming the clone has to say; this read is
+    // silent so it is not said twice.
+    let mut unsaid = Vec::new();
+    let path = clones.resolve_clone_path(recorded, &mut unsaid)?;
+    crate::domain::xdg::is_clone_of(clones.repos_dir(), &path, workspace_id).then_some(path)
+}
+
+/// Remove the containers a deleted workspace left behind, and say so. Returns the
+/// compose projects of the containers it removed, whose volumes are then the
+/// delete's to sweep.
+fn sweep_leftovers(
+    runner: &dyn Runner,
+    devpod_home: Option<&DevpodHome>,
+    workspace_id: &str,
+    clone: Option<&Path>,
+    notices: &mut dyn Notices<LifecycleNotice>,
+) -> BTreeSet<String> {
+    match orphan_containers::sweep(runner, devpod_home, workspace_id, clone) {
+        OrphanSweep::Removed { names, projects } => {
+            notices.say(LifecycleNotice::LeftoverContainersRemoved {
+                workspace_id: workspace_id.to_owned(),
+                names,
+            });
+            return projects;
+        }
+        OrphanSweep::NotListed { reason } => {
+            notices.say(LifecycleNotice::LeftoverContainersNotListed {
+                workspace_id: workspace_id.to_owned(),
+                reason,
+            })
+        }
+        OrphanSweep::NotRemoved {
+            names,
+            reason,
+            projects,
+        } => {
+            notices.say(LifecycleNotice::LeftoverContainersNotRemoved {
+                workspace_id: workspace_id.to_owned(),
+                names,
+                reason,
+            });
+            return projects;
+        }
+        OrphanSweep::Nothing | OrphanSweep::NoDocker => {}
+    }
+    BTreeSet::new()
+}
+
+/// Remove the compose volumes of the leftover projects [`sweep_leftovers`]
+/// removed the containers of, read now that those containers are gone.
+fn sweep_leftover_volumes(
+    runner: &dyn Runner,
+    workspace_id: &str,
+    projects: &BTreeSet<String>,
+    notices: &mut dyn Notices<LifecycleNotice>,
+) -> BTreeSet<String> {
+    sweep_mounted(
+        runner,
+        workspace_id,
+        workspace_volumes::record_projects(runner, workspace_id, projects),
+        notices,
+    )
+}
+
+/// Remove the volumes only this workspace's containers used, and say what
+/// became of them. See [`workspace_volumes`] for which volumes count.
+///
+/// Every outcome is a notice and none fails the delete: the workspace is gone
+/// whatever docker says about its volumes. Returns every volume it tried, so the
+/// template sweep after it leaves those alone.
+fn sweep_mounted(
+    runner: &dyn Runner,
+    workspace_id: &str,
+    mounted: Recording,
+    notices: &mut dyn Notices<LifecycleNotice>,
+) -> BTreeSet<String> {
+    let mounted = match mounted {
+        Recording::Read(mounted) => mounted,
+        Recording::Nothing => return BTreeSet::new(),
+        Recording::Unread { reason } => {
+            notices.say(LifecycleNotice::WorkspaceVolumesNotRead {
+                workspace_id: workspace_id.to_owned(),
+                reason,
+            });
+            return BTreeSet::new();
+        }
+    };
+    let tried: BTreeSet<String> = workspace_volumes::owned(&mounted).into_iter().collect();
+    let mut removed = Vec::new();
+    for swept in workspace_volumes::sweep(runner, &mounted) {
+        match swept {
+            Swept::Removed(name) => removed.push(name),
+            Swept::NotRemoved { name, reason } => {
+                notices.say(LifecycleNotice::WorkspaceVolumeNotRemoved {
+                    workspace_id: workspace_id.to_owned(),
+                    name,
+                    reason,
+                });
+            }
+            // Something left uses it, so it is not this workspace's alone. It
+            // stays, and the line says so: a silent keep reads as nothing to
+            // remove, and the disk is not given back.
+            Swept::InUse(name) => notices.say(LifecycleNotice::WorkspaceVolumeInUse {
+                workspace_id: workspace_id.to_owned(),
+                name,
+            }),
+            // One already gone has nothing to say.
+            Swept::Gone(_) => {}
+        }
+    }
+    if let Some(names) = NonEmpty::of(removed) {
+        notices.say(LifecycleNotice::WorkspaceVolumesRemoved {
+            workspace_id: workspace_id.to_owned(),
+            names,
+        });
+    }
+    tried
 }
 
 /// Remove the volumes `named`, and say what became of them.
@@ -379,9 +601,8 @@ pub(super) fn sweep_volumes(runner: &dyn Runner, named: Option<NonEmpty<String>>
 /// disagree — a workspace opened before a rename, say. Neither *value* is guessed:
 /// a substitution that is not in the record names no volume. The two name
 /// **templates** are still this repository's own devcontainer and the
-/// `docker-in-docker` feature's, so a `mounts` entry naming some third volume is
-/// not swept — devlaunch#325's scope, and the follow-up that would end it is
-/// reading the mount sources out of the recorded merged config instead.
+/// `docker-in-docker` feature's; any other volume the workspace's containers
+/// mount is `workspace_volumes`'s to remove.
 ///
 /// [`sole_workspace_result`] is what finds the file, rather than a contexts walk of
 /// its own: an id under two contexts must answer nothing, and `devpod delete`
@@ -451,14 +672,19 @@ pub(super) const WEDGED_DELETE: Duration = Duration::from_secs(60);
 /// so a delete that hits this returns when the holder dies and not before. By the
 /// time a `Result` could carry the fact, the fact is hours stale.
 ///
-/// Reported once per call however many times devpod says it. The line repeats
-/// every five seconds for as long as the holder lives, and advice repeated on that
-/// timer buries itself.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// [`OnTheLock`](Self::OnTheLock) is reported once per call however many times
+/// devpod says it. The line repeats every five seconds for as long as the holder
+/// lives, and a notice repeated on that timer buries itself.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DeleteStalled {
     /// Something else holds this workspace's lock, and devpod is waiting on it
     /// with no deadline.
     OnTheLock,
+    /// What this delete's own sweep of that lock came to, which is the launch's
+    /// [`kill::release_the_lock`] verbatim. Said straight after
+    /// [`OnTheLock`](Self::OnTheLock), and again only when a later sweep of the
+    /// same wait signalled something.
+    Swept(kill::Released),
 }
 
 /// How hard devpod is pushed to let go of the workspace.

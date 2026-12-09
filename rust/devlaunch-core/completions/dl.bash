@@ -9,9 +9,9 @@
 # internal completion state and doesn't reliably prevent word splitting in all
 # bash versions. Direct parsing gives us full control over word boundaries.
 #
-# The same function serves `aid`, whose first argument is a dl workspace spec
+# The same function serves `dla`, whose first argument is a dl workspace spec
 # too. Only the flag list and what follows the spec differ, so the two places
-# that care branch on $cmd rather than the script being copied for aid.
+# that care branch on $cmd rather than the script being copied for dla.
 _dl_completion() {
     local cur prev opts
     COMPREPLY=()
@@ -48,26 +48,30 @@ _dl_completion() {
         fi
     fi
 
-    # The command being completed: dl or aid.
+    # The command being completed: dl or dla.
     local cmd=""
     if (( ${#words[@]} > 0 )); then
         cmd="${words[0]##*/}"
     fi
 
-    # Global command options (only valid as first arg).
+    # The options offered where a workspace spec goes.
     #
     # Every user-facing flag dl's argument grammar declares, and a test diffs the
-    # two: `dl/tests/completion_tables.rs`. Four are deliberately absent —
-    # --json, --size, --yes and --force modify a line that already named a
-    # command, so none of them is ever the first word — and that test names them
-    # with the reason. Anything added below has to be added there too.
+    # two: `dl/tests/completion_tables.rs`. Five are deliberately absent —
+    # --json, --size, --yes, --force and --force-worktrees each need something
+    # already on the line, so none is ever the first word, and that test names
+    # them with the reason. Anything added below has to be added there too.
+    #
+    # "Where the spec goes" is not "the second word": a modifying flag can come
+    # first, so these are offered after one too (`dl --rm --<tab>`). Which word
+    # that is, is the scan further down.
     #
     # The retired spellings (--stop, --autorm) are absent by rule rather than by
     # hand: the grammar marks them `hide = true`, and the test drops every hidden
     # flag, so a spelling this build only still answers for is never offered.
-    local global_opts="--ls --install --refresh --prune --reconcile --purge --herdr-shell --rm --devcontainer --claude-profile --claude-profiles --help -h --version"
-    if [[ "$cmd" == aid ]]; then
-        global_opts="--claude --codex --gemini --devcontainer --claude-profile --help -h --version"
+    local global_opts="--ls --install --refresh --refresh-stale --prune --reconcile --purge --herdr-shell --herdr-setup --herdr-env --herdr-workspace --rm --devcontainer --claude-profile --claude-profiles --help -h --version"
+    if [[ "$cmd" == dla ]]; then
+        global_opts="--claude --codex --gemini --model --effort --devcontainer --claude-profile --help -h --version"
     fi
 
     # Workspace subcommands
@@ -78,7 +82,58 @@ _dl_completion() {
     local ws_cmds="up stop kill rm rme code restart recreate reset dotfiles --rm --"
 
     # Options that take a value; a variant name, a profile name or a path follows.
-    local value_opts="--devcontainer --claude-profile"
+    local value_opts="--devcontainer --claude-profile --herdr-workspace"
+
+    # dla's own value-taking flags, from `AGENT_VALUE_OPTIONS`. Nothing completes
+    # their values: the models and efforts are each agent's to list, they change
+    # with every agent release, and dla holds no copy of them on purpose. Empty
+    # for dl, which has neither flag.
+    local dla_value_opts=""
+    if [[ "$cmd" == dla ]]; then
+        dla_value_opts="--model --effort"
+    fi
+
+    # The flags a workspace spec may still follow: they modify a launch instead
+    # of being one. Every other flag ends the line, and that direction is the
+    # load-bearing half -- listing the flags that *end* it instead put ten flags
+    # in the wrong arm at once, because the ones nobody thinks to list are all on
+    # that side: the command group's hidden members (--repos, --update-cache,
+    # --completion-data), the five that modify a command already on the line
+    # (--json, --size, --yes, --force, --force-worktrees), and the two retired
+    # spellings. `dl --json my-workspace` is a clap error and `dl --repos
+    # my-workspace` answers "--repos takes no workspace", so completing a name
+    # after either is completing onto a refusal.
+    #
+    # Derived rather than judged, from three tables that are each already pinned:
+    # the grammar's flags, minus clap's `what` group, minus the hidden ones,
+    # minus `NOT_OFFERED_FIRST`. `dl/tests/completion_tables.rs` does that
+    # subtraction and diffs the answer against this line.
+    #
+    # "Ends the line" means no *workspace* follows, which is not quite the same
+    # as no word: `dl --install [<rc-file>]` takes an optional path. Nothing
+    # completes that path, here or before this scan existed, and offering it
+    # would mean a second exception rather than a wider `spec_follows` -- the
+    # thing that follows is not a spec, and the branch below that handles `./`
+    # is inside the spec position.
+    local spec_follows="--rm --devcontainer --claude-profile"
+    if [[ "$cmd" == dla ]]; then
+        # dla's own, from `parse_dla_args`: it reads an agent flag, a remote
+        # control flag or a dl value option and keeps looking for the spec. The
+        # three it answers itself (--help, -h, --version) are absent because they
+        # end the line, and so is an unknown flag -- dla cannot tell whether one
+        # takes a value, so on `dla --unknown-taking-a-value foo owner/repo` it
+        # calls `foo` the spec, and completing a slot dla itself cannot place is
+        # worse than completing nothing.
+        spec_follows="--claude --codex --gemini --remote-control --remote --no-remote-control --no-remote --model --effort --devcontainer --claude-profile"
+    fi
+
+    if [[ "${prev}" == "--herdr-workspace" ]]; then
+        return 0
+    fi
+    if [[ "${prev}" == "--herdr-env" ]]; then
+        COMPREPLY=( $(compgen -W "set unset profile show clear" -- "${cur}") )
+        return 0
+    fi
 
     # After --claude-profile, offer the profile directories that exist. Read off the
     # disk rather than out of the completion cache, deliberately: profiles are
@@ -88,7 +143,7 @@ _dl_completion() {
     #
     # A mistyped name is a hard refusal at launch rather than a fallback to the default
     # login, which is what makes completing these worth the readdir.
-    if [[ "${prev}" == "--claude-profile" ]]; then
+    if [[ "${prev}" == "--claude-profile" || ( "${prev}" == "profile" && " ${COMP_WORDS[*]} " == *" --herdr-env "* ) ]]; then
         # The same three sources `domain::xdg::claude_profiles_root` reads, in the same
         # order: devlaunch's own scratch override, then claude-as's own variable, then
         # its default directory. `default` is offered because it is a name the resolver
@@ -126,6 +181,10 @@ _dl_completion() {
         return 0
     fi
 
+    if [[ -n "${dla_value_opts}" && " ${dla_value_opts} " == *" ${prev} "* ]]; then
+        return 0
+    fi
+
     # After --devcontainer, offer the repo's variant directories (and paths).
     if [[ " ${value_opts} " == *" ${prev} "* ]]; then
         local variants=""
@@ -157,11 +216,66 @@ _dl_completion() {
         source "$cache_file"
     fi
 
-    # First argument: global flags, workspaces, repos, owners, or paths
-    if [[ ${word_count} -eq 2 ]]; then
-        # Global flags
+    # Which positional slot the word being completed sits in: the spec is the
+    # first, a verb the second.
+    #
+    # Read off the words before it rather than counted from the command, because
+    # a flag can precede the spec in both grammars and counting cannot see that.
+    # `dla --codex owner/repo` is the line that reported this: the spec was
+    # offered at word two alone, so every agent-flag line completed nothing, and
+    # so did `dl --devcontainer robot owner/repo`. dl's rule is clap's -- options
+    # sit anywhere among the positional words -- and dla's is `parse_dla_args`,
+    # which reads the leading flags and calls the first word that is not one the
+    # spec.
+    #
+    # The words strictly before `cur` are indices 1 through word_count-2, which
+    # holds whether or not the line ends in a space: the trailing-space branch
+    # above incremented word_count without appending to `words`.
+    local position=0 ends_here=0 modified=0 scan=1 scanned
+    while (( scan <= word_count - 2 )); do
+        scanned="${words[scan]}"
+        if [[ "$scanned" == "--" ]]; then
+            # Everything past it is the command run inside the workspace, which
+            # is the user's shell to complete and not ours.
+            return 0
+        fi
+        if [[ "$scanned" == -* ]]; then
+            if [[ " ${spec_follows} " == *" ${scanned} "* ]]; then
+                modified=1
+            else
+                ends_here=1
+            fi
+            if [[ " ${value_opts} ${dla_value_opts} " == *" ${scanned} "* ]]; then
+                # Its value is not a positional word, so step over the pair.
+                (( scan += 2 ))
+            else
+                (( scan++ ))
+            fi
+            continue
+        fi
+        (( position++ ))
+        (( scan++ ))
+    done
+
+    # A line carrying a flag no spec follows takes neither a workspace nor a
+    # verb. This is what used to be a guard on the first word starting with
+    # `--`, which could not tell `dl --ls` from `dl --rm`.
+    if (( ends_here )); then
+        return 0
+    fi
+
+    # The spec's position: flags, workspaces, repos, owners, or paths.
+    if (( position == 0 )); then
+        # Flags. Once one modifier is on the line the line is a launch, so the
+        # only flags that can still precede the spec are the other modifiers:
+        # `dl --rm --ls` is refused, and `dla --codex --help` is not dla's help
+        # (that is `argv[0]`) but an unknown option handed to dl.
         if [[ ${cur} == -* ]]; then
-            COMPREPLY=( $(compgen -W "${global_opts}" -- ${cur}) )
+            if (( modified )); then
+                COMPREPLY=( $(compgen -W "${spec_follows}" -- ${cur}) )
+            else
+                COMPREPLY=( $(compgen -W "${global_opts}" -- ${cur}) )
+            fi
             return 0
         fi
 
@@ -247,19 +361,9 @@ _dl_completion() {
         return 0
     fi
 
-    # Second argument (after workspace): subcommands. Everything after an aid
-    # workspace is the prompt, so there is nothing to offer there.
-    if [[ ${word_count} -eq 3 && "$cmd" != aid ]]; then
-        # Don't complete after global flags
-        # Extract the first argument (word after "dl") from the words array
-        local first=""
-        if (( ${#words[@]} > 1 )); then
-            first="${words[1]}"
-        fi
-        if [[ "$first" == --* ]]; then
-            return 0
-        fi
-
+    # The verb's position, after the spec. Everything after a dla workspace is
+    # the prompt, so there is nothing to offer there.
+    if (( position == 1 )) && [[ "$cmd" != dla ]]; then
         COMPREPLY=( $(compgen -W "${ws_cmds}" -- ${cur}) )
         return 0
     fi
@@ -270,5 +374,5 @@ _dl_completion() {
 
 # Use -o default for better completion behavior
 complete -o default -F _dl_completion dl
-complete -o default -F _dl_completion aid
+complete -o default -F _dl_completion dla
 # end dl completion

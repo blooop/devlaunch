@@ -51,34 +51,66 @@ addressed by, what `dl --ls` prints and what the container's hostname is set to:
 everything that has to be unique, or has to be typed back, or has to fit in a DNS
 label.
 
-The other two are renderings of that same id, cut to what their surface is for:
+The other two are read rather than typed back, and each is cut to what its surface
+is for:
 
 | Where | Reads | Why that shape |
 |-------|-------|----------------|
-| `dl --ls`, the hostname, devpod | `devlaunch-main-3j1t` | Addressed and typed back, so it must be unique and it must be one word |
-| The [terminal tab](workspace-tools.md#naming-the-terminal-after-the-workspace) | `devlaunch@main` | A handful of characters read at a glance beside a dozen others, so the suffix goes and the branch stays the id's slug |
-| The [selector](cli.md#the-selector) | `blooop \| devlaunch \| main` | One row at a time with the width of a terminal, so the owner comes back and the branch is spelled in full, out of the clone's `HEAD` |
+| `dl --ls`, the hostname, devpod | `devlaunch-feat-abc-123-ktsk` | Addressed and typed back, so it must be unique and it must be a DNS label |
+| The [terminal tab](workspace-tools.md#naming-the-terminal-after-the-workspace) | `devlaunch@feat/ABC_123` | A handful of characters read at a glance beside a dozen others, so the suffix goes and the branch is spelled the way you typed it |
+| The [selector](cli.md#the-selector) | `blooop \| devlaunch \| feat/ABC_123` | One row at a time with the width of a terminal, so the owner comes back and the branch is spelled in full, out of the clone's `HEAD` |
 
-They are renderings and not separate derivations, which is what keeps them
-matchable: the tab is the id with the suffix off and one dash spelled `@`, so the
-first two rows are recognisably the same workspace. This table is where the tab's
-spelling is decided, and no other page states it as the answer to a command; where
-one appears elsewhere it is inside an example of the mechanism, like the escape
-sequence and the profile line in
+This table is where the tab's spelling is decided, and no other page states it as
+the answer to a command; where one appears elsewhere it is inside an example of the
+mechanism, like the escape sequence and the profile line in
 [workspace-tools.md](workspace-tools.md#naming-the-terminal-after-the-workspace).
-`a_label_is_the_id_with_the_suffix_off_and_an_at_where_the_dash_was` in
-`rust/devlaunch-core/src/domain/workspace_id.rs` pins the tab's cell against what
+`a_label_is_the_branch_as_typed_beside_the_id_slug_of_the_repo` in
+`rust/devlaunch-core/src/domain/workspace_id.rs` pins the tab's cells against what
 `WorkspaceId::label` returns.
 
-Which dash the `@` replaces is not readable off the id, since a repo slug holds
-dashes of its own, so the tab's name travels with the launch that resolved it rather
-than being recovered later. A workspace you name by its bare id on the command line
-is therefore titled by that id. The selector is not: it read the triple to draw the
-row, and hands it on with the pick.
+**What the tab shares with the id is its structure, not its alphabet.** One
+derivation decides which branch segments survive and what budget they are cut to, so
+a middle segment the id dropped is missing from the tab too and neither is truncated
+to a budget of its own. Where that cut falls is not shared, because the two halves
+are not counting the same characters. Inside a surviving segment they part company: the id has to
+be a DNS label, and a tab is neither a DNS label nor a devpod name, so the tab keeps
+the case, the `_` and the `.` that the id has to flatten. A branch is what tells two
+workspaces apart at a glance, and `feat/ABC_123` and `feat-abc-123` are different
+branches that the id, which must spell both `feat-abc-123`, cannot separate.
 
-The tab is the one that gives something up. It does not name the owner, since an id
-never carried one, so a fork and its upstream read alike; and it spells the branch as
-the id's slug, so `feature/auth` reads as `feature-auth`. Both are recoverable in the
+The price is that the two no longer match character for character. Putting
+`devlaunch@feat/ABC_123` beside `devlaunch-feat-abc-123-ktsk` takes knowing that the
+id lowercases and dashes: slug the tab's branch half and the id's readable half
+comes back, so long as the branch was short enough to escape the cut. That trade is made on the half of the pair nothing addresses a workspace
+by.
+
+**The repo half is still slugged, and that is deliberate.** Owner and repo are
+matched case-insensitively, so `NVIDIA/cuda-samples` and `nvidia/cuda-samples` are
+one workspace with two spellings, and "as typed" would name neither of them: the
+same container would take a different tab name depending on how the launch happened
+to be typed. Branch names are case-sensitive, because git refs are, so a workspace
+has exactly one branch spelling and "as typed" is a property of the workspace there.
+
+Neither the dash the `@` replaces nor the dashes that stood for slashes are readable
+off the id, since a repo slug holds dashes of its own and so does a branch name, so
+the tab's name travels with the launch that resolved it rather than being parsed back
+out of the id later. A workspace you name by its bare id on the command line is
+looked up instead: `metadata.json` holds the triple beside the id derived from it, so
+`dl devlaunch-main-3j1t` reads `devlaunch@main` too. The selector needs neither, since
+it read the triple to draw the row and hands it on with the pick.
+
+**The record is the authority on what the workspace is**, because it is the file dl
+wrote when it made the workspace rather than a guess about which one this is. So a
+workspace made under an older id scheme is named from its record's triple whatever
+that triple would derive today: the tab reads `devlaunch@main` while the `dl --ls` row
+beside it reads `devlaunch-main-legacy`. The tab says what the workspace is, the row
+says what it is called, and a tab is not addressed by anything, so two of them may
+read alike. What a lookup cannot answer it declines, and the id is the answer then: a
+workspace dl holds no record of, one devpod made or one whose cache was cleared, keeps
+its id on the tab.
+
+The tab still gives one thing up. It does not name the owner, since an id never
+carried one, so a fork and its upstream read alike. That is recoverable in the
 selector, which is where a name is read carefully rather than glanced at.
 
 At 47 characters the id leaves 17 of the 64-byte hostname limit for tools that stack

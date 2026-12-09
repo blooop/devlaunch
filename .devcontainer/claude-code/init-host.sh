@@ -6,9 +6,10 @@
 
 # The claude-code feature mounts the developer's Claude configuration as the
 # directory itself, plus a read-only mount over each subdirectory holding
-# *executable instructions* -- agents/, commands/, hooks/, skills/ and
-# wf-skills/. Every one of those sources has to exist before the container is
-# created, and the cost of a missing one is not a warning: the create is refused
+# *executable instructions*, plus Codex's ~/.agents/skills. The mount list and
+# these directory prerequisites are checked together by
+# test/unit/test_claude_code_feature_mounts.py. Every source has to exist before
+# the container is created. A missing one means the create is refused
 # outright with `bind mount source path does not exist`, measured on devpod
 # 0.26.1 -- and nothing is written to the host when it happens, which is why
 # creating them here is the whole fix.
@@ -27,7 +28,7 @@
 #       so a token refresh fails
 #
 # A mount of a *directory* survives the same rename with its flags intact, which
-# is why the read-only list is exactly the five instruction directories and why
+# is why the read-only list is the instruction directories and why
 # CLAUDE.md and settings.json are no longer mounted at all: under a writable
 # parent their read-only mounts were enforceable only until the developer next
 # edited them, which is worse than not claiming the protection.
@@ -120,15 +121,26 @@ heal_stale_file_mount() {
     rm -f "$saved"
 }
 
+# The agent socket is named by $SSH_AUTH_SOCK and not as a path under ~/.ssh,
+# because that is the mount's source now: the consuming manifest binds
+# ${localEnv:SSH_AUTH_SOCK}, since ~/.ssh/agent.sock is where almost no agent
+# actually listens (gpg-agent answers under $XDG_RUNTIME_DIR, ssh-agent(1) on a
+# /tmp/ssh-XXXX path). The fallback keeps the old path in the list rather than
+# dropping it, so a container created before that change still has its stale
+# socket mount healed. Run *inside* a container this repo built, $SSH_AUTH_SOCK
+# is /home/vscode/.ssh/agent.sock, which is exactly the mount that can be stale
+# there -- so the variable is the right name to heal at both ends, which the
+# hardcoded path was only ever by coincidence.
 for mounted_file in "$HOME/.claude/CLAUDE.md" "$HOME/.claude/settings.json" \
     "$HOME/.claude/.credentials.json" "$HOME/.claude/.claude.json" \
-    "$HOME/.ssh/known_hosts" "$HOME/.ssh/agent.sock"; do
+    "$HOME/.ssh/known_hosts" "$HOME/.ssh/agent.sock" \
+    "${SSH_AUTH_SOCK:-$HOME/.ssh/agent.sock}"; do
     heal_stale_file_mount "$mounted_file"
 done
 #
 # Every line is guarded on absence, and that is load-bearing rather than tidy.
 # Run from *inside* a container this repo built -- which is the point of giving
-# it a Docker daemon -- the five instruction directories are the read-only
+# it a Docker daemon -- the instruction directories are the read-only
 # mounts, and a write to one fails with EROFS. A non-zero initializeCommand
 # aborts `devpod up` outright. `mkdir -p` on a directory that already exists
 # writes nothing and is safe there.
@@ -141,7 +153,26 @@ done
 # source, and on a host that has never run Claude it is indistinguishable from
 # a logged-out session.
 mkdir -p "$HOME/.claude" "$HOME/.claude/agents" "$HOME/.claude/commands" \
-    "$HOME/.claude/hooks" "$HOME/.claude/skills" "$HOME/.claude/wf-skills"
+    "$HOME/.claude/hooks" "$HOME/.claude/skills" "$HOME/.claude/wf-skills" \
+    "$HOME/.claude/shared-skills" "$HOME/.agents/skills"
+
+# The consuming manifest mounts the developer's `gh` configuration, and a host
+# that has never run `gh auth login` has no such directory -- which on a fresh
+# machine is every host, since nothing creates it at install time. Docker
+# creates nothing for a bind source, so the create is refused outright with
+# `bind mount source path does not exist` and the workspace does not start.
+#
+# This is the same failure as `known_hosts` below and was missed for the same
+# reason the guard over it was: the test that reads the mount list filtered it
+# to `~/.ssh/`, so a mounted host path anywhere else was never asked about.
+# `test_initialize_command_creates_every_host_path_this_manifest_mounts` is that
+# guard widened to the whole list, which is what makes this line hold.
+#
+# A directory and not a file, so `mkdir -p` is the whole of it: an empty
+# `~/.config/gh` is a `gh` with no login, which is exactly what a host that has
+# never authenticated has, and `dl` forwards the host's token as `GH_TOKEN`
+# independently of this mount anyway.
+mkdir -p "$HOME/.config/gh"
 
 # known_hosts is mounted as a *file*, and Docker creates nothing for a file
 # source: if it is missing the container does not start degraded, it does not
@@ -161,4 +192,105 @@ mkdir -p "$HOME/.claude" "$HOME/.claude/agents" "$HOME/.claude/commands" \
 #   fatal run agent command failed: exit status 1
 #   devcontainer up: exit status 1
 mkdir -m 700 -p "$HOME/.ssh"
+
+# The agent socket mount, and the one host path here that nothing can simply
+# create: an agent is a running process, not a file. What the mount needs is
+# narrower than an agent, though, and conflating the two is what broke a fresh
+# machine twice over. The consuming manifest bound `${localEnv:SSH_AUTH_SOCK}`
+# directly, so a host with no agent exported -- a fresh desktop before any
+# dotfiles have run, which is every host once -- expanded it to nothing and
+# docker refused the whole run with `field Source must not be empty`. Before
+# that it bound `$HOME/.ssh/agent.sock` and called it an assumption, and a
+# gpg-agent host had no such file. Both designs made "no agent" mean "no
+# container", and this is what stops the create from ever being refused over
+# the agent socket again: the manifest binds this one stable path, and this
+# hook keeps it pointing at whatever agent the host has, or at a placeholder
+# when it has none.
+#
+# Three arms, and the order is the safety of it:
+#
+#   1. A real socket here -- not a symlink -- was put here by something that is
+#      not this hook: a local agent bound to this path (`ssh-agent -a`, which is
+#      what a dotfiles `_ssh_agent_setup` does), or, run *inside* a container
+#      this repo built, the mount itself. Never touched. Unlinking a live
+#      agent's socket orphans the agent; writing over the mount is EROFS or
+#      worse. A socket that has gone dead is left too: it is not ours to judge,
+#      and a container bound to a dead socket starts, which is the promise.
+#   2. $SSH_AUTH_SOCK names a socket somewhere else that an agent actually
+#      answers on -- gpg-agent under $XDG_RUNTIME_DIR, ssh-agent(1) under /tmp,
+#      a forwarded `ssh -A` -- so the path becomes a symlink to it. Docker
+#      resolves a bind source on the host at create, so the container binds the
+#      agent itself. Replaces a placeholder or an earlier symlink to a different
+#      agent and nothing else, by arm 1; a link already pointing at this agent is
+#      left as it is.
+#
+#      **Answers, not merely exists**, which `-S` alone does not establish and
+#      which matters because dl now hands this hook a socket deliberately nothing
+#      listens on. `dl` sets $SSH_AUTH_SOCK to a placeholder for the whole
+#      `devpod up` when the host has no agent, so that a devcontainer.json binding
+#      `${localEnv:SSH_AUTH_SOCK}` -- which this repo's does not, and which is the
+#      ordinary way elsewhere -- gets a source docker can bind instead of an empty
+#      string. This hook is a child of that `devpod up` and inherits it. Taken on
+#      `-S` alone, arm 2 fires on that placeholder and relinks the path: a
+#      *different* placeholder, to the same effect, at the cost of unlinking and
+#      recreating the bind source every container built from this repo is mounted
+#      from -- which is the stale-mount failure this file spends sixty lines
+#      above avoiding (devlaunch#326) -- and of leaving a symlink into devlaunch's
+#      cache inside the developer's real ~/.ssh, which `dl --purge` then dangles.
+#      A liveness probe is the distinction that was always meant: arm 2 is "point
+#      at the host's real agent", and a socket no agent answers on is not one.
+#   3. Nothing answers anywhere. An empty regular file, so the source exists
+#      and the container starts. Inside it, SSH_AUTH_SOCK names a file no agent
+#      listens on, ssh finds no agent, and the workspace has no SSH key -- the
+#      same workspace `dl` opens today when the host has no agent, minus the
+#      refusal. dl says so on the terminal; GitHub over HTTPS still has the
+#      forwarded token. `rm -f` first, because `-e` is false for a dangling
+#      symlink and a redirect through one would create the *target*.
+#
+# What this does not do is start an agent. That is the session's job, or the
+# dotfiles', and a container launcher's pre-create hook is the wrong owner for
+# a daemon that outlives it and holds the user's keys: nothing would stop it
+# but a reboot, and `ps` would show it with no one remembering why. The hook
+# guarantees the mount; the agent is whoever's it was.
+#
+# Fixed at create, as the direct binding was too: an agent that appears after
+# the container exists is not seen until `recreate`. Following it live would
+# take a directory mount with the socket bound inside it, which is a design of
+# its own and not this line.
+#
+# `test_the_agent_socket_is_bound_from_the_path_the_host_hook_maintains` diffs
+# the manifest's source against this path, and
+# `test_the_host_hook_gives_the_agent_socket_mount_a_source_on_every_host`
+# holds the three arms.
+# Whether an agent answers on $1. `ssh-add -l` exits 0 with keys and 1 with none
+# -- both are an agent -- and 2 when it could not contact one at all, which is
+# the answer being asked for. Timed out because this runs before every create and
+# a wedged agent must not hold a launch open.
+#
+# No ssh-add on the host is treated as "an agent", which is the conservative
+# default rather than the tidy one: it keeps the behaviour every host with a real
+# agent has today, and the only case it gets wrong is dl's placeholder, where the
+# cost is the untidy relink above and not a workspace. A machine driving devpod
+# over ssh without openssh-client installed is not a configuration this repo has
+# to serve well, only one it must not break.
+agent_answers() {
+    command -v ssh-add >/dev/null 2>&1 || return 0
+    SSH_AUTH_SOCK="$1" timeout 2 ssh-add -l >/dev/null 2>&1
+    [ "$?" -ne 2 ]
+}
+
+agent_sock="$HOME/.ssh/agent.sock"
+if [ -S "$agent_sock" ] && [ ! -L "$agent_sock" ]; then
+    :
+elif [ -n "${SSH_AUTH_SOCK:-}" ] && [ -S "$SSH_AUTH_SOCK" ] &&
+    [ "$SSH_AUTH_SOCK" != "$agent_sock" ] && agent_answers "$SSH_AUTH_SOCK"; then
+    if [ "$(readlink "$agent_sock" 2>/dev/null)" != "$SSH_AUTH_SOCK" ]; then
+        rm -f "$agent_sock"
+        ln -s "$SSH_AUTH_SOCK" "$agent_sock"
+    fi
+elif [ ! -e "$agent_sock" ]; then
+    rm -f "$agent_sock"
+    : > "$agent_sock"
+fi
+
 [ -e "$HOME/.ssh/known_hosts" ] || touch "$HOME/.ssh/known_hosts"

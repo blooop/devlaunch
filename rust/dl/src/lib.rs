@@ -2,11 +2,11 @@
 //!
 //! The binary is [`main.rs`](../main.rs) and holds three things — the signal
 //! dispositions, the process's argv, and `exit()`. Everything else is here, because
-//! `aid` is a second entry point into the *same* command line rather than a second
+//! `dla` is a second entry point into the *same* command line rather than a second
 //! launcher: Python's `aid.py` rewrites its argv and calls `dl.main(dl_args)`
-//! in-process, and [`run`] is that function. An `aid` that spawned `dl` instead
+//! in-process, and [`run`] is that function. A `dla` that spawned `dl` instead
 //! would be a second process, a second `devpod` resolution and a second timing
-//! summary; an `aid` with launch logic of its own is the drift the Python module was
+//! summary; a `dla` with launch logic of its own is the drift the Python module was
 //! written to end.
 //!
 //! Four modules, and the boundary between them is the invariant (#251's invariant 1:
@@ -25,13 +25,19 @@
 
 mod cli;
 mod commands;
+pub mod events;
 mod hangup;
+mod herdr_editor;
+mod herdr_environment;
 mod launch;
 mod pane_shell;
+mod prompt_editor;
 mod render;
 mod select;
 mod session;
 mod target;
+
+use std::path::Path;
 
 use devlaunch_core::clients::ssh;
 use devlaunch_core::flows::completion_cache;
@@ -39,21 +45,32 @@ use devlaunch_core::flows::lifecycle::{Refresh, RefreshReason};
 use devlaunch_core::runner::ProcessRunner;
 use devlaunch_core::timing;
 
+/// Re-exported for `dla`, which may name nothing but `dl`.
+///
+/// `build_agent_command` returns the agent's argv, and an empty one is not a
+/// degenerate answer but a wrong one: `build_dl_args` would emit `[<spec>, "--"]`,
+/// a separator with nothing after it, which dl reads as a plain interactive attach.
+/// An agent was asked for and a shell would arrive. The type is what refuses it.
+pub use devlaunch_core::domain::workspace_state::NonEmpty;
 /// `shlex.quote`, for the entry point that builds a `dl` command line out of its
-/// own: `aid` reaches it through here rather than through `devlaunch-core`, so the
+/// own: `dla` reaches it through here rather than through `devlaunch-core`, so the
 /// only thing it can see of devlaunch is `dl`'s command line and the quoting that
 /// composes one.
 pub use devlaunch_core::shell;
 
 /// Python's `repr()`, for the entry point that quotes an untrusted name the way
-/// Python did: `aid` names a bad `DEVLAUNCH_AID_AGENT` value with `{name!r}`, and
+/// Python did: `dla` names a bad `DEVLAUNCH_AID_AGENT` value with `{name!r}`, and
 /// reaches the one renderer through here rather than carrying a second copy, so a
 /// name holding a quote or a control byte is spelled the same as everywhere else
 /// `dl` quotes what a tool or an environment said.
 pub use render::python_repr;
 
+/// The one-row chooser `dla`'s model and effort pickers are drawn with. See
+/// [`select::choose`].
+pub use select::{Choice, choose};
+
 /// `os.environ.get`, for the entry point that has environment variables of its
-/// own: `aid` reads `DEVLAUNCH_AID_AGENT` through here rather than through
+/// own: `dla` reads `DEVLAUNCH_AID_AGENT` through here rather than through
 /// `std::env::var(..).ok()`, which reports a value that is not valid UTF-8 as
 /// *unset* — so an undecodable agent name silently started the default agent
 /// instead of being refused by name. The reading is core's, reached the same way
@@ -68,7 +85,7 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 /// What both binaries append to [`VERSION`] to say which build this is.
 ///
 /// Empty for everything that ships. `-dev` for a build of somebody's working
-/// tree, which is what `./dev.sh` installs as `dl-next`/`aid-next` beside the
+/// tree, which is what `./dev.sh` installs as `dl-next`/`dla-next` beside the
 /// released pair (#268): two names on one PATH are only worth having if the
 /// builds behind them are told apart by their output too, and a compiled binary
 /// has no editable-install metadata to describe the way Python's did
@@ -200,9 +217,9 @@ const DRAINED: [(libc::c_int, InheritedIgnore); 3] = [
 /// it left the session — neither reaches this code, and neither needs to.
 ///
 /// It lives in the library both entry points share rather than in either `main`
-/// because `dl` and `aid` must install the *same* disposition: `aid` runs [`run`]
-/// in-process, so a signal during an `aid` launch stages and orphans exactly what a
-/// `dl` launch does. Two copies in two `main`s drifted once — aid's stayed a bare
+/// because `dl` and `dla` must install the *same* disposition: `dla` runs [`run`]
+/// in-process, so a signal during a `dla` launch stages and orphans exactly what a
+/// `dl` launch does. Two copies in two `main`s drifted once — dla's stayed a bare
 /// `_exit` that left the token file on disk and the `up` child running — which is
 /// the drift a single definition ends.
 /// Whether SIGHUP was already `SIG_IGN` when this process started.
@@ -266,10 +283,10 @@ pub fn install_signal_handlers() {
 /// a piped stdout gives them no echo to type against. `DEVLAUNCH_NO_TTY` is the
 /// same escape hatch it is for the ssh transport — set to anything but a falsey
 /// value it means "behave as if there were no terminal", so one variable turns
-/// off everything dl and aid only do on one.
+/// off everything dl and dla only do on one.
 ///
-/// Exported for `aid`, whose interactive prompt is gated on it: aid's one
-/// dependency is `dl`, so the isatty call lives here rather than giving aid a
+/// Exported for `dla`, whose interactive prompt is gated on it: dla's one
+/// dependency is `dl`, so the isatty call lives here rather than giving dla a
 /// libc of its own.
 pub fn interactive_terminal() -> bool {
     // SAFETY: `isatty` reads a property of the descriptor and touches nothing.
@@ -283,31 +300,39 @@ pub fn interactive_terminal() -> bool {
 
 /// Name the terminal and the herdr tab for `spec`, before anything is launched.
 ///
-/// Exported for `aid`, and for one call in it. With no prompt on the line aid opens
+/// Exported for `dla`, and for one call in it. With no prompt on the line dla opens
 /// the prompt editor and boots the workspace behind it, so the launch that would
 /// name the pane has not happened yet and does not for as long as the typing takes.
-/// Measured on live herdr 0.8.2: `aid blooop/rocker@nb1` left its tab reading the
+/// Measured on live herdr 0.8.2: `dla blooop/rocker@nb1` left its tab reading the
 /// label it already had for the whole editor window, 40 seconds in, and renamed it
 /// to `rocker@nb1` within 6 seconds of the prompt being submitted. `dl` on the same
-/// build, and `aid` with a prompt on the line, both named it within 6 seconds.
+/// build, and `dla` with a prompt on the line, both named it within 6 seconds.
 ///
-/// **The name is what the spec says, not what it resolves to,** and the difference
-/// is deliberate. The launch's title is a fact about the spec that resolved, which
-/// costs a record lookup and, for an `owner/repo` with no ref, a `git ls-remote` to
-/// learn the default branch. An editor may not wait behind either, so this reads
-/// the triple syntactically:
+/// **The name is read off the spec rather than resolved from it, with one
+/// exception,** and the difference is deliberate. The launch's title is a fact
+/// about the spec that resolved, which for an `owner/repo` with no ref costs a
+/// `git ls-remote` to learn the default branch, and an editor may not wait behind
+/// one. The exception is a bare workspace id, because it says nothing about itself
+/// at all: the triple is in `metadata.json` or it is nowhere. That row is looked
+/// up, through the very function the launch's own id arm calls
+/// ([`recorded_label_in`](devlaunch_core::flows::launch::recorded_label_in)), which
+/// costs a file read and no lock:
 ///
-/// | spec | named | the launch later says |
+/// | spec | named while you type | the launch then says |
 /// |---|---|---|
-/// | `owner/repo@ref` | `repo@ref` | the same, unless a record holds a legacy id |
+/// | `owner/repo@ref` | `repo@ref` | the same |
 /// | `owner/repo` | `repo` | `repo@<default branch>` |
-/// | an existing workspace name | itself | the same |
+/// | an existing workspace name | `repo@ref` when a record holds the triple, else itself | the same |
 /// | anything else `plan` cannot classify | itself | the launch refuses it |
 /// | a path, or a source URL | nothing | the leaf devpod resolves |
 ///
-/// So two of the four rows are corrected by the launch a moment later, and that is
-/// the trade: a tab that reads `rocker` while you type and `rocker@main` afterwards
-/// beats one that reads `7`. Both names go through
+/// So one of the four rows that name anything is still corrected by the launch a
+/// moment later, and that is the trade: a tab that reads `rocker` while you type
+/// and `rocker@main` afterwards beats one that reads `7`. It is the only row left:
+/// a triple with a ref on it needs no resolving at either end, and the bare-id row
+/// is looked up through the very function the launch's own id arm calls, so the one
+/// row that still costs a `git ls-remote` to settle is the whole of what the launch
+/// corrects. Both names go through
 /// [`names_for`](devlaunch_core::flows::launch::names_for), so the tab and the pane
 /// are never given different answers at either point.
 ///
@@ -317,10 +342,10 @@ pub fn name_before_launch(spec: &str) {
     use devlaunch_core::flows::launch::{Host, LaunchNotice, names_for};
     use devlaunch_core::notices::Notices as _;
 
-    let Some(named) = early_name(spec) else {
+    let Ok(cache) = session::cache_dir() else {
         return;
     };
-    let Ok(cache) = session::cache_dir() else {
+    let Some(named) = early_name(spec, &cache) else {
         return;
     };
     let (title, herdr_tab) = names_for(&Host::from_process(cache), &named);
@@ -329,16 +354,111 @@ pub fn name_before_launch(spec: &str) {
     saying.say(LaunchNotice::HerdrTab(herdr_tab));
 }
 
+/// The spec a workspace word stands for, once a GitHub pull request reference in
+/// it has been looked up, or the exit code to end on.
+///
+/// `Ok(word)` for everything that is not a pull request reference, which is
+/// everything but the three spellings
+/// [`domain::pull_request`](devlaunch_core::domain::pull_request) recognises: the
+/// classification is pure, so an ordinary word costs no round trip on the way
+/// past. A reference that resolved is reported on stderr and comes back as
+/// `owner/repo@branch`; one that could not is reported the same way and comes back
+/// as the code to exit with.
+///
+/// **Public for `dla`, and for that one reason.** `dl` does this itself, inside
+/// `dispatch`, at the one point a typed target exists before anything reads it.
+/// dla cannot use that: it holds the spec in three places dl never sees — the
+/// banner, the early tab name, and the background boot's own argv — and the boot
+/// and the launch after it are two separate `dl::run` calls, so leaving the
+/// reference in place would look it up twice and could resolve the two to
+/// different branches. dla calls this once, in front of all three, and dl's own
+/// rewrite then sees an ordinary spec and does nothing.
+pub fn pull_request_spec(word: &str) -> Result<String, i32> {
+    commands::resolve_pull_request(&ProcessRunner, word.to_owned()).map_err(commands::Ending::code)
+}
+
+/// The workspace id `spec` names, the way `dl <spec> kill` works it out.
+///
+/// **Public for `dla`, which names Claude Code's Remote Control session with it.**
+/// The session used to be named after the spec as typed, and `blooop/bencher@fix`
+/// is a name no other agent can message: Claude Code's `SendMessage` reads a `/` in
+/// its `to` as `team/member` and refuses the address before it looks for a peer
+/// ("to must be a bare teammate name"). The id has no `/`, is unique, and is the
+/// name `dl --ls`, devpod and the container's hostname already use, so the session
+/// takes a name that exists rather than a fourth rendering of the triple.
+///
+/// Resolved through [`target::resolve`] under [`target::Vetting::Unnecessary`]
+/// rather than derived from the spec, because an `owner/repo` with no ref has no id
+/// until its default branch is known, and a workspace made under an older id
+/// scheme is called what its record says. That is the resolution `kill` uses: a
+/// bare id costs no round trip, a triple costs one bounded `devpod status`, and a
+/// devpod that does not answer in time leaves the derived id. Nothing is cloned
+/// or created, and the notices it would say are dropped, because the launch that
+/// follows says them.
+///
+/// `None` is a spec no workspace id can be found for: one `plan` refuses, or dl's
+/// records could not be opened. The launch refuses the first itself.
+pub fn workspace_id_of(spec: &str) -> Option<String> {
+    target::workspace_id_of(&ProcessRunner, spec)
+}
+
+/// The id of one workspace the user picks from dl's own picker, or the exit code
+/// to end on.
+///
+/// **Public for `dla resume`, which needs the id before it can build its line.**
+/// `dl -- <command>` with no workspace already opens this picker, and a plain
+/// `dla resume` could have ridden on that. It does not, because the agent line
+/// names Claude Code's Remote Control session after the workspace id
+/// ([`workspace_id_of`]), and inside dl's picker the line is already built. So dla
+/// asks for the pick first and builds a line for a named workspace, which is the
+/// path every other dla launch takes.
+///
+/// A bare `dla`, and a line of flags with no workspace, take the same pick for the
+/// same reason: the agent, model and effort pickers, the banner and the background
+/// boot all come between the pick and the launch.
+///
+/// A pick that never came (Esc, an empty list, no terminal) is `Err(1)`, with the
+/// reason on stderr where there is one.
+pub fn pick_workspace() -> Result<String, i32> {
+    commands::pick_one(&ProcessRunner).map_err(commands::Ending::code)
+}
+
 /// What `spec` states it is called, without resolving anything.
 ///
 /// Split out from [`name_before_launch`] because it is the whole of the decision
 /// and the rest of that function is two writes: a test can state a spec and read
 /// the name, where the writes need a terminal and a herdr. `None` is "say nothing",
 /// and the table in [`name_before_launch`] is the contract.
-fn early_name(spec: &str) -> Option<String> {
+///
+/// `cache_dir` is devlaunch's cache, which the one row that is not purely
+/// syntactic reads: an existing workspace name is looked up in the records rather
+/// than rendered, so the name in front of the launch is the name the launch will
+/// give. Passed in rather than resolved here for
+/// [`Host::from_process`](devlaunch_core::flows::launch::Host::from_process)'s
+/// reason -- the caller has already resolved it, and a second answer could
+/// disagree with the first.
+fn early_name(spec: &str, cache_dir: &Path) -> Option<String> {
     use devlaunch_core::domain::spec::{SpecIdentity, identity};
     use devlaunch_core::domain::workspace_id::WorkspaceId;
-    use devlaunch_core::flows::launch::{Plan, plan};
+    use devlaunch_core::flows::launch::{Plan, plan, recorded_label_in};
+
+    // A pull request reference names nothing here. Only the lookup in
+    // `flows::pull_request` knows which branch it is, so the honest early answer
+    // is silence, where `Plan::Existing` below would otherwise label the tab
+    // `owner/repo@#579`.
+    //
+    // dla, the only caller in this tree, resolves the reference before it names
+    // anything (`dl::pull_request_spec`), so it never reaches this guard. It
+    // stays because this function is public and cannot assume its caller did:
+    // the whole point of naming early is to name before a launch, and a caller
+    // that has not looked the reference up yet is exactly the caller that would
+    // be here.
+    if !matches!(
+        devlaunch_core::domain::pull_request::classify(spec),
+        devlaunch_core::domain::pull_request::Classified::NotOne
+    ) {
+        return None;
+    }
 
     // Through `plan`, which is the parse boundary rather than a second reading of
     // one: it refuses an owner or repo that is not a safe git name, which is what
@@ -368,11 +488,19 @@ fn early_name(spec: &str) -> Option<String> {
         },
         // `plan`'s fallback, which is wider than "a workspace name": anything not a
         // triple, a path or a git source lands here, a mistyped triple included.
-        // Passed through unvalidated because `Plan::Existing { name }` is exactly
-        // what the launch titles the workspace, so this is the only answer that
-        // agrees with it. The cost is a label in front of a launch that then finds
-        // no such workspace -- see the test.
-        Plan::Existing { name } => Some(name),
+        //
+        // The one row that is not read off the spec text, and it cannot be: an id
+        // carries no triple, so the answer is in the records or it is nowhere. The
+        // launch reached by the same id looks it up the same way and derives the
+        // same label from the same record (`recorded_label_in` is the function it
+        // shares), which is what makes this row agree with the launch instead of
+        // being corrected by it a `devpod up` later (blooop/devlaunch#632).
+        //
+        // The id itself when no record answers, which is what this arm always
+        // said, and still the only honest answer for a name that is not a
+        // workspace at all -- a mistyped triple lands here too. The cost is a label
+        // in front of a launch that then finds no such workspace -- see the test.
+        Plan::Existing { name } => Some(recorded_label_in(cache_dir, &name).unwrap_or(name)),
         // A path, a URL, a host path or an scp-style remote. devpod names a path
         // after the directory it resolves, which is the filesystem's answer and not
         // this module's, and a source after an id derived from the source. Neither
@@ -381,85 +509,59 @@ fn early_name(spec: &str) -> Option<String> {
     }
 }
 
-/// Read one submission from a cooked-mode terminal: the line the user ends with
-/// Enter, plus whatever input was already buffered at that moment — a multi-line
-/// paste — joined as the newlines it arrived with. Empty on a bare Enter or an
-/// immediate Ctrl-D.
+/// Send SIGINT to one process, as a terminal Ctrl-C would.
 ///
-/// The read is byte-by-byte from descriptor 0 rather than through
-/// `std::io::stdin()`, and that is load-bearing twice over. First, `Stdin`'s
-/// buffer would swallow the rest of a paste where nothing can see it — a
-/// zero-timeout `poll` on the descriptor answers for the kernel's queue, not for
-/// bytes a `BufRead` already took. Second, whatever this function does not
-/// consume stays in the terminal's queue for the *next* process to inherit — the
-/// agent session `aid` goes on to attach — so pasted lines that were not drained
-/// here would land inside the agent as keystrokes.
-///
-/// Cooked mode is also why this is safe to call and abandon: no raw mode is
-/// entered, so a Ctrl-C mid-read leaves the terminal exactly as it found it.
-pub fn read_terminal_submission() -> String {
-    let mut bytes: Vec<u8> = Vec::new();
-    // The line itself: up to Enter, or EOF (Ctrl-D on an empty line reads 0).
-    let mut ended_with_newline = false;
-    loop {
-        match read_stdin_byte() {
-            None => break,
-            Some(b'\n') => {
-                ended_with_newline = true;
-                break;
-            }
-            Some(byte) => bytes.push(byte),
-        }
-    }
-    // The paste tail: the newline-terminated lines the terminal already holds.
-    // Only what is *already* queued — the zero timeout is what keeps a person
-    // who typed one line from being waited on for a second — and in cooked mode
-    // that is only *completed* lines: a final fragment a paste left unterminated
-    // is not yet readable, stays queued, and reaches the agent's session as
-    // typed-ahead input. The Enter that ended the first line was consumed above,
-    // so it is put back before the tail or the first two lines would be glued
-    // into one word.
-    if ended_with_newline && stdin_readable_now() {
-        bytes.push(b'\n');
-        while stdin_readable_now() {
-            match read_stdin_byte() {
-                None => break,
-                Some(byte) => bytes.push(byte),
-            }
-        }
-    }
-    String::from_utf8_lossy(&bytes).trim_end().to_owned()
-}
-
-/// One byte from descriptor 0, or `None` on EOF or an unreadable stdin.
-fn read_stdin_byte() -> Option<u8> {
-    let mut byte: u8 = 0;
-    loop {
-        // SAFETY: reading one byte into a stack buffer of that size.
-        let read = unsafe { libc::read(0, std::ptr::from_mut(&mut byte).cast(), 1) };
-        match read {
-            1 => return Some(byte),
-            0 => return None,
-            // A signal that did not kill the process (SIGWINCH, a stopped and
-            // resumed job) interrupts the read without ending the input.
-            _ if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted => {}
-            _ => return None,
-        }
-    }
-}
-
-/// Whether descriptor 0 has bytes to read right now, without waiting for any.
-fn stdin_readable_now() -> bool {
-    let mut asked = libc::pollfd {
-        fd: 0,
-        events: libc::POLLIN,
-        revents: 0,
+/// Exported for `dla`. A cancel in its picker is a key, not a signal, so its
+/// background boot never sees it. SIGINT is what makes that boot run the handler
+/// [`install_signal_handlers`] installs: kill its `devpod up` group and unlink its
+/// staged token file. `Child::kill` sends SIGKILL, which does neither.
+pub fn interrupt(pid: u32) {
+    let Ok(pid) = libc::pid_t::try_from(pid) else {
+        return;
     };
-    // SAFETY: polling one descriptor with a zero timeout; the struct outlives the
-    // call.
-    let ready = unsafe { libc::poll(&mut asked, 1, 0) };
-    ready > 0 && (asked.revents & libc::POLLIN) != 0
+    // SAFETY: `kill` on one pid this process spawned; the result is ignored
+    // because a child that already ended is the outcome being asked for.
+    unsafe {
+        libc::kill(pid, libc::SIGINT);
+    }
 }
+
+/// Have the child `command` spawns take a SIGINT when this process dies.
+///
+/// For `dla`'s background boot, which is `dla --boot-up` and runs a whole launch:
+/// a `dla` that is SIGKILLed, or that dies any other way that runs no handler,
+/// used to leave the boot running with nobody to cancel it, and the boot's
+/// `devpod up` behind it. SIGINT because it is what `cancel` already sends, so the
+/// boot's own handler kills its `devpod up` group and unlinks its staged token, as
+/// a cancelled boot does. A SIGKILL here would skip that handler and leave the
+/// token file on disk. See
+/// [`devlaunch_runner::interrupt::ends_with_this_process`], and its note on
+/// threads: `dla` spawns the boot from `main`.
+pub fn interrupted_with_this_process(command: &mut std::process::Command) {
+    devlaunch_runner::interrupt::ends_with_this_process(command, libc::SIGINT);
+}
+
+pub use render::ClaudeProfileOffer;
+
+/// The Claude logins this host can launch with, for `dla`'s account picker: the
+/// heading of the `dl --claude-profiles` table, and one row per login that can
+/// launch. See [`render::claude_profile_offers`].
+pub fn claude_profile_offers() -> (String, Vec<ClaudeProfileOffer>) {
+    render::claude_profile_offers(&devlaunch_core::flows::claude_profiles::from_process())
+}
+
+/// The name that means "the login this host uses anyway", which passes no flag.
+pub const DEFAULT_CLAUDE_PROFILE: &str = devlaunch_core::flows::claude_profiles::DEFAULT_PROFILE;
+
+/// devlaunch's cache directory, or `None` with no home directory to find it by.
+///
+/// Exported for `dla`, which keeps its recent model and effort choices there, so
+/// `XDG_CACHE_HOME` scopes them with everything else devlaunch stores.
+pub fn cache_dir() -> Option<std::path::PathBuf> {
+    devlaunch_core::domain::xdg::devlaunch_cache().ok()
+}
+
+pub use prompt_editor::{Submission, read_prompt};
 
 /// Run one `dl` command line — the words after the program name — and say how it
 /// ended.
@@ -469,16 +571,39 @@ fn stdin_readable_now() -> bool {
 /// copy of it. The timing summary begins and ends inside this call, as Python's
 /// `main()` does, so a second command in the same process gets a summary of its own.
 pub fn run(argv: &[String]) -> i32 {
+    run_with(argv, None)
+}
+
+/// [`run`], for a caller that also knows how the agent it asked for is started
+/// again after herdr restarts.
+///
+/// `dla` is that caller: it wrote the agent's line, so it is what can say which
+/// session the line opens. A typed value beside the command line rather than words
+/// in it, because a `dl` that read a resume line back out of a command tail would be
+/// guessing at another program's flags.
+pub fn run_resumable(argv: &[String], resume: AgentResume) -> i32 {
+    run_with(argv, Some(resume))
+}
+
+fn run_with(argv: &[String], resume: Option<AgentResume>) -> i32 {
     // Timing is per-command: begin() here so a second run in the same process
     // starts a fresh summary, and the report is written however the command ended.
-    timing::begin();
-    let ending = one_command(argv);
+    // The event log rides the same clock: its hook writes the `launch` line when
+    // the workspace is ready, and `events::end` writes what the command ended.
+    timing::begin(events::hook());
+    events::begin();
+    let ending = one_command(argv, resume);
     report_timing();
+    events::end(ending);
     ending
 }
 
+/// How the agent `dla` starts is started again after herdr restarts, re-exported
+/// for [`run_resumable`]'s one caller.
+pub use devlaunch_core::clients::AgentResume;
+
 /// The command itself, between the timing summary's two ends.
-fn one_command(argv: &[String]) -> i32 {
+fn one_command(argv: &[String], resume: Option<AgentResume>) -> i32 {
     // Before the command runs and before anything is parsed into: `dl --help` must
     // not pay for a refresh it has no use for, and the predicate is a pure
     // function of argv for exactly that reason. Asked here rather than after the
@@ -506,7 +631,7 @@ fn one_command(argv: &[String]) -> i32 {
             match command_line(argv) {
                 Err(ending) => ending,
                 Ok(command) => {
-                    commands::dispatch(&ProcessRunner, &cache, &mut refresh, command).code()
+                    commands::dispatch(&ProcessRunner, &cache, &mut refresh, command, resume).code()
                 }
             }
         }
@@ -523,7 +648,7 @@ fn one_command(argv: &[String]) -> i32 {
 /// The command this argv asks for, or the exit code the refusal already printed.
 fn command_line(argv: &[String]) -> Result<cli::Command, i32> {
     // The program name clap wants at argv[0] is written here rather than taken from
-    // the process: for `aid` the process is `aid`, and the usage line a refused `dl`
+    // the process: for `dla` the process is `dla`, and the usage line a refused `dl`
     // command line prints has to name the grammar it was refused by.
     let words = std::iter::once("dl".to_owned()).chain(argv.iter().cloned());
     let parsed = match <cli::Cli as clap::Parser>::try_parse_from(words) {
@@ -582,6 +707,11 @@ fn grammar_refusal(refused: &cli::GrammarError) -> String {
              'dl <workspace> rm' to delete one now."
                 .to_owned()
         }
+        cli::GrammarError::TabTakesNoWorkspace => format!(
+            "{} takes no workspace: it removes the workspace this herdr tab is named after. \
+             Use 'dl <workspace> rm' to name one.",
+            cli::REMOVE_THIS_TAB
+        ),
         cli::GrammarError::TargetNotAllowed { command } => {
             format!("{command} takes no workspace: it is not a workspace command.")
         }
@@ -619,6 +749,9 @@ fn grammar_refusal(refused: &cli::GrammarError) -> String {
              stops at work that is nowhere else, which is what makes it safe to leave on a \
              line you recall. Use 'dl <workspace> rm --force' to delete one despite it."
                 .to_owned()
+        }
+        cli::GrammarError::HerdrEnvUsage => {
+            "use --herdr-env set KEY=VALUE, unset KEY, profile NAME, show, or clear".to_owned()
         }
         cli::GrammarError::Devcontainer {
             raw,
@@ -740,7 +873,23 @@ mod drained_signals {
 
 #[cfg(test)]
 mod early_name_tests {
+    use std::path::Path;
+
     use super::early_name;
+
+    /// A cache directory with nothing recorded in it.
+    ///
+    /// Every row of the table but one is read off the spec text and opens no file,
+    /// and passing this is what says so: `MetadataStorage::look` on a path that is
+    /// not there creates nothing, reports nothing and answers with an empty store,
+    /// so a case that passes it is asserting the syntactic answer and only that.
+    /// The row that does read the records is `recorded_label_in`'s, and
+    /// `devlaunch-core` owns the test of what it derives; what reaches a real
+    /// record through this function is watched on a pty in
+    /// `dla/tests/interactive.rs`.
+    fn no_records() -> &'static Path {
+        Path::new("/nonexistent/devlaunch-cache")
+    }
 
     #[test]
     fn a_triple_is_named_the_way_the_launch_will_name_it() {
@@ -748,14 +897,29 @@ mod early_name_tests {
         // name the launch then changes is a tab that flickers. `repo@ref`, which is
         // `WorkspaceId::label`, which is what `Placement::title` carries.
         assert_eq!(
-            early_name("blooop/rocker@nb1").as_deref(),
+            early_name("blooop/rocker@nb1", no_records()).as_deref(),
             Some("rocker@nb1")
         );
         assert_eq!(
-            early_name("blooop/devlaunch@main").as_deref(),
+            early_name("blooop/devlaunch@main", no_records()).as_deref(),
             Some("devlaunch@main")
         );
-        // Measured on live herdr 0.8.2: `aid blooop/rocker@nb1` named the tab
+        // A branch with a slash keeps it here too, since this is the same
+        // `WorkspaceId::label` the launch calls. A name derived some other way would
+        // show up as the tab changing from `devlaunch@feature-auth` to
+        // `devlaunch@feature/auth` a few seconds in.
+        assert_eq!(
+            early_name("blooop/devlaunch@feature/auth", no_records()).as_deref(),
+            Some("devlaunch@feature/auth")
+        );
+        assert_eq!(
+            early_name(
+                "https://github.com/blooop/devlaunch/tree/feature/auth",
+                no_records()
+            ),
+            early_name("blooop/devlaunch@feature/auth", no_records())
+        );
+        // Measured on live herdr 0.8.2: `dla blooop/rocker@nb1` named the tab
         // `rocker@nb1` during the editor and the launch afterwards named it
         // `rocker@nb1` again, so nothing moved.
     }
@@ -766,14 +930,19 @@ mod early_name_tests {
         // default branch, which needs a record or a `git ls-remote`, and the editor
         // opens in front of both. Measured: the tab read `rocker` for the whole
         // editor window and `rocker@main` within 6s of the prompt being submitted.
-        assert_eq!(early_name("blooop/rocker").as_deref(), Some("rocker"));
+        assert_eq!(
+            early_name("blooop/rocker", no_records()).as_deref(),
+            Some("rocker")
+        );
     }
 
     #[test]
-    fn an_existing_workspace_name_is_its_own_name() {
-        // What the launch's bare-name arm does, so these agree by construction.
+    fn an_existing_workspace_name_no_record_answers_for_is_its_own_name() {
+        // What the launch's bare-name arm does when the records have nothing to say
+        // either (`Launch::recognised_title` ends `.unwrap_or_else(|| id)`), so the
+        // two agree here as well as on the row where a record does answer.
         assert_eq!(
-            early_name("rocker-nb1-pjke").as_deref(),
+            early_name("rocker-nb1-pjke", no_records()).as_deref(),
             Some("rocker-nb1-pjke")
         );
     }
@@ -791,7 +960,7 @@ mod early_name_tests {
             "github.com/blooop/rocker",
             "https://github.com/blooop/rocker.git",
         ] {
-            assert_eq!(early_name(spec), None, "{spec}");
+            assert_eq!(early_name(spec, no_records()), None, "{spec}");
         }
     }
 
@@ -814,7 +983,11 @@ mod early_name_tests {
             "blooop/rocker@",
             "blooop/rocker@my branch",
         ] {
-            assert_eq!(early_name(spec).as_deref(), Some(spec), "{spec}");
+            assert_eq!(
+                early_name(spec, no_records()).as_deref(),
+                Some(spec),
+                "{spec}"
+            );
         }
     }
 
@@ -832,7 +1005,22 @@ mod early_name_tests {
             "blooop/-weird",
             "blooop/rocker@../../etc",
         ] {
-            assert_eq!(early_name(spec), None, "{spec}");
+            assert_eq!(early_name(spec, no_records()), None, "{spec}");
+        }
+    }
+
+    #[test]
+    fn a_pull_request_reference_is_not_named_before_it_is_looked_up() {
+        // Only `flows::pull_request` knows which branch these are, and it runs
+        // inside the launch. `blooop/devlaunch@#579` would otherwise reach
+        // `Plan::Existing` and label the tab with the reference itself.
+        for spec in [
+            "blooop/devlaunch@#579",
+            "blooop/devlaunch@https://github.com/blooop/devlaunch/pull/579",
+            "https://github.com/blooop/devlaunch/pull/579",
+            "github.com/blooop/devlaunch/pull/579",
+        ] {
+            assert_eq!(early_name(spec, no_records()), None, "{spec}");
         }
     }
 
@@ -843,15 +1031,19 @@ mod early_name_tests {
         // the underscores, so the early name and the launch's disagreed in more than
         // the branch suffix this row is meant to be missing.
         assert_eq!(
-            early_name("blooop/Rocker.git").as_deref(),
+            early_name("blooop/Rocker.git", no_records()).as_deref(),
             Some("rocker-git")
         );
-        assert_eq!(early_name("blooop/my_repo").as_deref(), Some("my-repo"));
+        assert_eq!(
+            early_name("blooop/my_repo", no_records()).as_deref(),
+            Some("my-repo")
+        );
         // And capped, which nothing downstream does: `sanitize_title` filters
         // control characters and trims, and has no opinion about length, so an
         // uncapped repo reached the escape and the tab label at whatever width the
         // spec was typed at.
-        let long = early_name(&format!("blooop/{}", "z".repeat(200))).expect("a name");
+        let long =
+            early_name(&format!("blooop/{}", "z".repeat(200)), no_records()).expect("a name");
         assert!(long.len() <= 47, "uncapped at {} chars", long.len());
     }
 
@@ -861,6 +1053,6 @@ mod early_name_tests {
         // or ref. A spec it rejects must not be named from here either: the launch
         // will refuse it, and a tab named after something that never launched is
         // worse than a tab left alone.
-        assert_eq!(early_name("blooop/rocker@../../etc"), None);
+        assert_eq!(early_name("blooop/rocker@../../etc", no_records()), None);
     }
 }

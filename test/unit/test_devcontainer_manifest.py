@@ -19,6 +19,7 @@ again, months later, with no commit to blame. These are the tests for a
 regression that cannot announce itself.
 """
 
+import contextlib
 import json
 import os
 import re
@@ -46,6 +47,45 @@ SHIPPING_PROVISIONER = REPO_ROOT / "rust" / "devlaunch-core" / "src" / "flows" /
 PIXI_GLOBAL_INSTALL = "pixi global install "
 
 DOCKERFILE = REPO_ROOT / ".devcontainer" / "Dockerfile"
+CONTEXT_DIR = REPO_ROOT / ".devcontainer"
+CONTEXT_DOCKERIGNORE = CONTEXT_DIR / ".dockerignore"
+
+# Every file under the build context, split by whether the *image* can see it.
+#
+# devpod hashes the context as well as the config, and with includeFiles empty --
+# which is what a Dockerfile with no COPY leaves it -- it hashes the whole
+# directory (pkg/util/hash.DirectoryHash). So anything in here that the build
+# cannot read is a file whose edits throw the published prebuild away and buy
+# nothing, and `.dockerignore` is what keeps it out of the hash.
+#
+# Split by hand rather than derived, because "can the image see this" is not a
+# property of the path: `install.sh` and `devcontainer-feature.json` are the
+# local feature devpod bakes in, while `init-host.sh` sits beside them and runs
+# on the host. The two sets together have to account for every file present, so
+# a file added here is a test failure until somebody says which side it is on.
+CONTEXT_BUILD_INPUTS = frozenset(
+    {
+        "Dockerfile",
+        "claude-code/install.sh",
+        "claude-code/devcontainer-feature.json",
+    }
+)
+CONTEXT_NON_BUILD_INPUTS = frozenset(
+    {
+        # Prose, here because the Features spec wants it beside its feature.
+        "claude-code/README.md",
+        "claude-code/TROUBLESHOOTING.md",
+        # `initializeCommand`, which runs on the host before the container
+        # exists. devpod clears DevContainerActions out of the config half of
+        # the hash for exactly that reason, then hashed the script back in as
+        # context.
+        "claude-code/init-host.sh",
+        # devpod read this file to get here; it does not read it out of the
+        # context, and the config half of the hash already carries every build
+        # input it declares.
+        "devcontainer.json",
+    }
+)
 LOCKFILE = REPO_ROOT / "pixi.lock"
 #: Lock-file format version -> the lowest pixi release that can read it.
 #:
@@ -74,11 +114,27 @@ def parse_mount(spec: str) -> dict:
     Valueless words like `readonly` become keys mapped to the empty string, so
     the question to ask of one is `"readonly" in mount` and never
     `mount.get("readonly")` -- the latter is falsy for a flag that is present.
+
+    That question is only honest for the two spellings this refuses, and both
+    were silent. `readonly=false` is a key with a value, so `"readonly" in
+    mount` is True and a writable mount is counted as protected -- a documented
+    protection with nothing behind it, which is what these tests exist to
+    catch. Docker's own synonym `ro` parses to a different key, so a genuinely
+    read-only mount is counted as writable. Refused here rather than handled,
+    because a mount list has no reason to reach for either.
     """
     fields = {}
     for part in spec.split(","):
         key, _, value = part.partition("=")
         fields[key.strip()] = value.strip()
+    assert fields.get("readonly", "") == "", (
+        f"`readonly={fields['readonly']}` in {spec!r} is read as protected by "
+        f'`"readonly" in mount` whatever it says; write the bare flag or drop it'
+    )
+    assert "ro" not in fields, (
+        f"`ro` in {spec!r} is docker's synonym for `readonly` and is read as writable "
+        f'by `"readonly" in mount`; spell it `readonly`'
+    )
     return fields
 
 
@@ -95,6 +151,27 @@ def ssh_file_mounts(mounts: list, agent_socket: str) -> list:
         if mount.get("source", "").startswith(SSH_SOURCE_PREFIX)
         and mount.get("target") != agent_socket
     ]
+
+
+def host_path_mounts(mounts: list, agent_socket: str) -> list:
+    """Every mount whose source is a path under the developer's home.
+
+    The whole list and not one directory's worth of it, which is the repair for
+    a guard that read `~/.ssh/` alone: `~/.config/gh` was mounted for a year
+    with nothing creating it, and the first host that had never run
+    `gh auth login` -- a fresh machine, so every host eventually -- could not
+    start a container at all.
+
+    The agent socket is *included*, unlike in `ssh_file_mounts`, and the
+    difference is the point of its third design: nothing can create an agent,
+    but the hook can always give the mount a source -- a symlink to the agent
+    the host has, or a placeholder when it has none -- and this is the test
+    that holds it to that on a host with neither. `agent_socket` is accepted so
+    the two helpers read alike at their call sites and so a reader who expects
+    the exclusion finds where it went rather than wondering.
+    """
+    del agent_socket
+    return [mount for mount in mounts if mount.get("source", "").startswith(f"{LOCAL_HOME}/")]
 
 
 def run_initialize_command(devcontainer: dict, home: Path) -> subprocess.CompletedProcess:
@@ -172,6 +249,56 @@ def mounts_fixture(devcontainer) -> list:
     return [parse_mount(spec) for spec in devcontainer["mounts"]]
 
 
+@pytest.mark.parametrize("flag", ["readonly=false", "readonly=true", "ro"])
+def test_a_readonly_spelling_the_membership_test_misreads_is_refused(flag):
+    """The two ways `"readonly" in mount` lies, and the one that only looks safe.
+
+    Every protection assertion in this suite is that membership test, so a
+    spelling it misreads is a security claim that passes while being false in
+    whichever direction the spelling chose. `readonly=true` is refused with
+    them: it happens to read correctly, and keeping it out is what stops the
+    question of whether the value is consulted from arising at all.
+    """
+    with pytest.raises(AssertionError):
+        parse_mount(f"source=/a,target=/b,type=bind,{flag}")
+
+
+def dockerignore_patterns() -> list:
+    """The `.dockerignore` lines devpod's pattern matcher will actually see.
+
+    Comments and blank lines are dropped, which is what `ignorefile.ReadAll`
+    does before the patterns reach `patternmatcher`. Measured on devpod 0.26.1:
+    with this file's three patterns the debug line reports `excludeCount=4`, the
+    fourth being devpod's own feature-staging folder, which it appends itself.
+    """
+    lines = CONTEXT_DOCKERIGNORE.read_text().splitlines()
+    return [line.strip() for line in lines if line.strip() and not line.startswith("#")]
+
+
+def excluded_from_the_context_hash(rel_path: str) -> bool:
+    """Whether `.dockerignore` keeps `rel_path` out of the context hash.
+
+    A deliberately small matcher, covering only the two pattern forms this
+    repository's `.dockerignore` uses: `**/*.ext`, which docker matches at any
+    depth including the top level, and an exact context-relative path. Any other
+    form raises rather than returning False, so this cannot quietly report "not
+    excluded" about a pattern it does not understand -- which is the one way a
+    guard like this fails without saying so.
+    """
+    for pattern in dockerignore_patterns():
+        if pattern.startswith("**/*."):
+            if rel_path.endswith(pattern[len("**/*") :]):
+                return True
+        elif "*" in pattern or "?" in pattern or "[" in pattern:
+            raise AssertionError(
+                f"{CONTEXT_DOCKERIGNORE.name} pattern {pattern!r} is a glob form this "
+                "test cannot evaluate; teach it the form or express the exclusion as a path"
+            )
+        elif rel_path == pattern or rel_path.startswith(pattern + "/"):
+            return True
+    return False
+
+
 def test_devcontainer_manifest_is_this_repos_and_parses(devcontainer):
     """Comments stripped, this file is JSON, and it is the manifest we mean.
 
@@ -185,6 +312,15 @@ def test_devcontainer_manifest_is_this_repos_and_parses(devcontainer):
 def test_devcontainer_enables_docker_in_docker(devcontainer):
     """The daemon is enabled, not commented out for a later day."""
     assert DIND_FEATURE in devcontainer["features"]
+
+
+def test_docker_in_docker_installs_docker_ce_rather_than_moby(devcontainer):
+    """The feature's moby default has no packages for Ubuntu 26.04 (resolute).
+
+    With it, the feature refuses the whole build: "The 'moby' option is not
+    supported on ubuntu 'resolute'". Docker CE publishes resolute packages.
+    """
+    assert devcontainer["features"][DIND_FEATURE].get("moby") is False
 
 
 def test_devcontainer_does_not_share_the_host_network_namespace():
@@ -245,24 +381,30 @@ def test_the_ssh_files_the_container_reads_are_mounted_read_only(devcontainer, m
         assert "readonly" in mount, f"{mount['source']} is mounted writable"
 
 
-def test_initialize_command_creates_the_ssh_files_this_manifest_mounts(
+def test_initialize_command_creates_every_host_path_this_manifest_mounts(
     devcontainer, mounts, tmp_path
 ):
-    """Every mounted ssh file exists before the container is asked to start.
+    """Every mounted host path exists before the container is asked to start.
 
-    Docker creates nothing for a *file* bind source: a missing one aborts the
-    start outright with `bind source path does not exist`, so a `known_hosts`
+    Docker creates nothing for a bind source: a missing one aborts the start
+    outright with `bind mount source path does not exist`, so a `known_hosts`
     the host happens not to have is not a degraded container but no container.
     The `initializeCommand` runs on the host first and is where that is fixed.
 
-    Stated as a rule over the mount list rather than as one filename, so adding
-    a fourth ssh file cannot quietly reintroduce the abort.
+    Stated over the *whole* mount list, which is the point and is what this test
+    did not used to do. It read `~/.ssh/` only, so it proved nothing about
+    `~/.config/gh` -- mounted just below the files it was checking, created by
+    nobody, and fatal on any host that had never run `gh auth login`. A fresh
+    machine could not open this repo's own devcontainer, and the guard written
+    to prevent exactly that passed.
     """
     agent_socket = devcontainer["containerEnv"]["SSH_AUTH_SOCK"]
     result = run_initialize_command(devcontainer, tmp_path)
     assert result.returncode == 0, result.stderr
 
-    for mount in ssh_file_mounts(mounts, agent_socket):
+    checked = host_path_mounts(mounts, agent_socket)
+    assert checked, "no host paths are mounted, so this asserts nothing"
+    for mount in checked:
         source = mount["source"]
         created = tmp_path / source[len(f"{LOCAL_HOME}/") :]
         assert created.exists(), f"{source} is mounted but the initializeCommand does not create it"
@@ -681,3 +823,490 @@ def test_the_devcontainer_installs_the_committed_lock_rather_than_solving_its_ow
             "create is free to discard the committed lock, solve its own environment over the "
             "network, and rewrite pixi.lock while it does it"
         )
+
+
+SEEDED_NAMES = (".credentials.json", ".claude.json")
+
+
+def _seeding_lines(installer, name):
+    """Lines of `installer` that would put `name` on disk.
+
+    A comment naming the file is the one exemption. Nothing else is: any other
+    mention counts, including one that only assigns the path to a variable.
+
+    Keying on a list of write verbs was the first attempt and it is the reason
+    this is a function with tests of its own. `>`, `tee` and `cp` miss `touch`
+    -- which is what `.devcontainer/claude-code/README.md` prescribes for this
+    exact file, so it is the likeliest way the stub returns -- they miss
+    `install -m 600 /dev/null`, and they miss any spelling that names the path
+    on one line and redirects into the variable on the next.
+    """
+    return [
+        line
+        for line in installer.splitlines()
+        if name in line and not line.lstrip().startswith("#")
+    ]
+
+
+@pytest.mark.parametrize(
+    "write",
+    [
+        'touch "$TARGET_HOME/.claude/.credentials.json"',
+        'install -m 600 /dev/null "$TARGET_HOME/.claude/.credentials.json"',
+        # Names the path here and redirects into `$cred` on the next line, so
+        # neither line carries both the filename and a redirection.
+        'cred="$TARGET_HOME/.claude/.credentials.json"',
+        ': > "$TARGET_HOME/.claude/.credentials.json"',
+        'echo "{}" > "$TARGET_HOME/.claude/.credentials.json"',
+    ],
+)
+def test_the_seeding_guard_catches_a_write_that_is_not_a_redirection(write):
+    """The guard has to hold against the spellings, not against one idiom.
+
+    Every line here re-seeds the credentials file and every one of them passed
+    the guard as first written, which claimed to hold "over the whole installer
+    ... so it cannot come back under another name" while matching only `>`,
+    `tee` and `cp`.
+    """
+    installer = f'    mkdir -p "$TARGET_HOME/.claude"\n    {write}\n'
+    assert _seeding_lines(installer, ".credentials.json") == [f"    {write}"]
+
+
+def test_the_seeding_guard_reads_a_comment_as_a_comment():
+    """The exemption the guard does grant, since the fix is 22 lines of comment
+    explaining why the file is not seeded, and every one of them names it."""
+    assert _seeding_lines("    # writes .credentials.json\n", ".credentials.json") == []
+
+
+def test_the_feature_seeds_no_empty_credential():
+    """The feature must not write a `.credentials.json` into the container.
+
+    An empty ``{}`` there is not a harmless placeholder, it is a logged-out
+    session that wins: ``dl`` forwards a profile's login as
+    ``CLAUDE_CODE_OAUTH_TOKEN``, Claude Code reads the credentials file first,
+    and the agent then asks the operator to log in while a valid token sits in
+    its environment.
+
+    It stayed hidden for as long as the feature mounted the host's real
+    credentials file *over* the stub, so the bug was invisible in exactly the
+    configuration that could not use a forwarded token anyway.
+
+    ``.claude.json`` is held to the same rule because it was seeded by the same
+    block for the same retired reason.
+
+    The installer names both files only in comments today, so the guard forbids
+    every other mention rather than guessing at write syntax. A future line that
+    genuinely needs to name one is meant to be a conversation, not a match the
+    filter happens to let through.
+    """
+    installer = FEATURE_INSTALLER.read_text()
+    for name in SEEDED_NAMES:
+        seeding = _seeding_lines(installer, name)
+        assert not seeding, f"{name} is named outside a comment in install.sh: {seeding}"
+
+
+def test_the_installer_may_not_create_the_file_that_marks_claude_onboarded(devcontainer):
+    """`.claude.json` is forbidden for a second reason, and it is devlaunch's own.
+
+    The provisioner seeds ``{"hasCompletedOnboarding":true}`` into
+    ``$CLAUDE_CONFIG_DIR/.claude.json`` and exits early if that file is already
+    there. This feature points ``CLAUDE_CONFIG_DIR`` at the very directory the
+    installer sets up, so the ``{}`` stub was satisfying that guard: every
+    container built from this feature skipped the onboarding seed, which is the
+    opposite of what seeding it was for.
+
+    Two files hold that one fact, so this diffs them rather than restating it:
+    the name the provisioner exits on has to be a name the installer is
+    forbidden to write.
+    """
+    guarded = re.findall(r'\[ -e \\"\$dir/([^\\]+)\\" \]', SHIPPING_PROVISIONER.read_text())
+    assert guarded, (
+        f"{SHIPPING_PROVISIONER.name} no longer guards the onboarding seed on an "
+        "existing file; this test diffs that name against the installer and has "
+        "nothing left to diff"
+    )
+    config_dir = devcontainer["containerEnv"]["CLAUDE_CONFIG_DIR"]
+    assert config_dir.endswith("/.claude"), (
+        f"CLAUDE_CONFIG_DIR is {config_dir}, which is no longer the directory "
+        "install.sh populates, so the two no longer collide and this test is moot"
+    )
+    for name in guarded:
+        assert name in SEEDED_NAMES, (
+            f"the provisioner skips the onboarding seed when {name} exists, but "
+            f"install.sh is only forbidden to create {SEEDED_NAMES}, so the feature "
+            f"is free to suppress it again"
+        )
+
+
+def test_the_agent_socket_is_bound_from_the_path_the_host_hook_maintains(devcontainer, mounts):
+    """The agent socket mount reads a path `init-host.sh` keeps valid, not the host's variable.
+
+    Third design, and the test that pinned the second one is what this replaces.
+    That test held the source to ``${localEnv:SSH_AUTH_SOCK}`` on the argument
+    that ``init-host.sh`` "cannot paper over it the way it does for
+    ``known_hosts``: there is no touching a socket into being an agent". True of
+    an agent, and beside the point for a mount: docker needs the *source to
+    exist*, and whether an agent answers there is a separate question. Bound
+    from the variable, a host with none exported -- a fresh desktop before any
+    dotfiles run, the first machine every new user has -- expanded it to
+    nothing, and docker refused the whole create with ``field Source must not
+    be empty``. The first design, this same path as a bare assumption, refused
+    a gpg-agent host with ``bind mount source path does not exist``. Both made
+    "no agent" mean "no container".
+
+    So the source is the stable path again, and the hook is what makes it true:
+    a symlink to ``$SSH_AUTH_SOCK`` when that is a live socket, a placeholder
+    when nothing is. ``test_the_host_hook_gives_the_agent_socket_mount_a_source_on_every_host``
+    holds the hook to that; this holds the manifest to binding the path the
+    hook maintains and nothing else.
+    """
+    agent_socket = devcontainer["containerEnv"]["SSH_AUTH_SOCK"]
+    sources = {mount.get("source") for mount in mounts if mount.get("target") == agent_socket}
+    assert sources == {f"{LOCAL_HOME}/.ssh/agent.sock"}, (
+        f"the agent socket must be bound from {LOCAL_HOME}/.ssh/agent.sock, the path "
+        f"init-host.sh maintains; found {sources}"
+    )
+
+
+def test_the_host_hook_heals_the_socket_it_is_mounted_from(devcontainer, mounts):
+    """The heal list names the path the manifest actually binds.
+
+    Two hand-maintained copies of one fact: the mount source here, and the loop
+    in ``init-host.sh`` that detaches a stale one. They disagreed the moment the
+    mount moved, and a heal aimed at a path nothing mounts is a heal that never
+    fires -- silently, since a stale mount only bites a *nested* create.
+    """
+    hook = (REPO_ROOT / ".devcontainer" / "claude-code" / "init-host.sh").read_text()
+    agent_socket = devcontainer["containerEnv"]["SSH_AUTH_SOCK"]
+    source = next(mount["source"] for mount in mounts if mount.get("target") == agent_socket)
+    # "${localEnv:HOME}/x" in the manifest is "$HOME/x" in the shell.
+    shell_path = source.replace(LOCAL_HOME, "$HOME")
+    assert f'"{shell_path}"' in hook, (
+        f"init-host.sh does not heal a stale mount at {shell_path}, which is what "
+        "the manifest binds the agent socket from"
+    )
+
+
+def _live_unix_socket(path: Path):
+    """A real bound socket at `path`, held open for the caller's `with` block.
+
+    Bound and listening, and *not* an ssh-agent: nothing speaks the agent protocol
+    on it. That distinction is load-bearing below, because the hook now asks
+    whether an agent answers rather than whether a socket exists.
+    """
+    import socket
+
+    sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    sock.bind(str(path))
+    return sock
+
+
+@contextlib.contextmanager
+def _real_ssh_agent(path: Path):
+    """An actual `ssh-agent` listening at `path`, killed on the way out.
+
+    A plain bound socket will not do for the arm that follows a live agent:
+    `ssh-add -l` exits 2 against one (it connects and gets no agent protocol) and
+    1 against a real agent holding no keys, and 2 is exactly what the hook reads
+    as "not an agent".
+    """
+    agent = shutil.which("ssh-agent")
+    if agent is None:
+        pytest.skip("ssh-agent is not installed, so the live-agent arm cannot be staged")
+    started = subprocess.run([agent, "-a", str(path)], capture_output=True, text=True, check=False)
+    assert started.returncode == 0, started.stderr
+    try:
+        yield
+    finally:
+        subprocess.run(
+            [agent, "-k"],
+            env=dict(os.environ, SSH_AUTH_SOCK=str(path)),
+            capture_output=True,
+            check=False,
+        )
+
+
+def test_the_host_hook_gives_the_agent_socket_mount_a_source_on_every_host(
+    devcontainer, mounts, tmp_path
+):
+    """The three hosts the hook meets, and the source each one ends up with.
+
+    Run against a scratch HOME so the developer's real ``~/.ssh`` is not the
+    fixture, with ``SSH_AUTH_SOCK`` set explicitly for each case rather than
+    inherited: what the test runner's own session exports is the one thing this
+    must not depend on, since a host with no agent is the case under test.
+
+    1. No agent anywhere: a placeholder regular file, so the create is not
+       refused. This is the fresh-machine case and the reason the test exists.
+    2. ``SSH_AUTH_SOCK`` names a live socket elsewhere (gpg-agent, ssh-agent(1),
+       ``ssh -A``): the path becomes a symlink to it, replacing the placeholder,
+       so docker binds the agent itself.
+    3. A real socket already at the path that is not a symlink -- an agent bound
+       there by ``ssh-agent -a``, or the mount seen from inside a container --
+       is never touched, even when the variable names a different agent.
+       Unlinking it would orphan the agent; writing over the mount is EROFS.
+    """
+    agent_socket = devcontainer["containerEnv"]["SSH_AUTH_SOCK"]
+    source = next(mount["source"] for mount in mounts if mount.get("target") == agent_socket)
+    maintained = tmp_path / source[len(f"{LOCAL_HOME}/") :]
+    env = dict(os.environ, HOME=str(tmp_path))
+    env.pop("SSH_AUTH_SOCK", None)
+
+    def run_hook(**extra):
+        result = subprocess.run(
+            ["sh", "-c", devcontainer["initializeCommand"]],
+            cwd=REPO_ROOT,
+            env=dict(env, **extra),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert result.returncode == 0, result.stderr
+
+    # 1. No agent.
+    run_hook()
+    assert maintained.is_file() and not maintained.is_symlink(), (
+        f"with no agent, {source} should be a placeholder file; got "
+        f"{'a symlink' if maintained.is_symlink() else 'nothing' if not maintained.exists() else maintained.stat().st_mode}"
+    )
+
+    # 1b. A socket that exists and answers nothing. This is dl's own placeholder,
+    # which it exports as SSH_AUTH_SOCK for the whole `devpod up` so that a
+    # manifest binding ${localEnv:SSH_AUTH_SOCK} gets a bindable source -- and this
+    # hook is that `devpod up`'s child, so it inherits it. Followed, it would
+    # unlink and recreate the bind source every container of this repo is mounted
+    # from, for no gain: a different placeholder to the same effect.
+    hollow = tmp_path / "no-agent.sock"
+    with _live_unix_socket(hollow):
+        run_hook(SSH_AUTH_SOCK=str(hollow))
+        assert not maintained.is_symlink(), (
+            "the hook followed a socket no agent answers on, relinking the bind "
+            "source to a placeholder for nothing"
+        )
+        assert maintained.is_file()
+
+    # 2. A real agent elsewhere.
+    elsewhere = tmp_path / "S.gpg-agent.ssh"
+    with _real_ssh_agent(elsewhere):
+        run_hook(SSH_AUTH_SOCK=str(elsewhere))
+        assert maintained.is_symlink(), f"{source} should now be a symlink to the agent"
+        assert maintained.resolve() == elsewhere.resolve()
+        assert maintained.is_socket(), "and resolve to a socket docker can bind"
+
+        # 2b. Idempotent: a second run with the same agent leaves the link as it is.
+        before = maintained.lstat().st_mtime_ns
+        run_hook(SSH_AUTH_SOCK=str(elsewhere))
+        assert maintained.lstat().st_mtime_ns == before, "the symlink was rewritten needlessly"
+
+    # 3. A real socket bound at the path is never touched, whatever the variable says.
+    maintained.unlink()
+    with _live_unix_socket(maintained), _live_unix_socket(tmp_path / "other.sock"):
+        inode = maintained.lstat().st_ino
+        run_hook(SSH_AUTH_SOCK=str(tmp_path / "other.sock"))
+        assert not maintained.is_symlink(), "a bound socket at the path was replaced by a symlink"
+        assert maintained.lstat().st_ino == inode, "a bound socket at the path was recreated"
+        # And with no variable at all, the same.
+        run_hook()
+        assert maintained.lstat().st_ino == inode
+
+
+def test_the_no_agent_line_in_the_docs_is_the_line_dl_prints():
+    """The docs page quotes `NoSshAgent`; this diffs the quote against the source.
+
+    CLAUDE.md allows a second hand-maintained copy of a fact only where a test
+    named beside it diffs it against the first. ``docs/workspace-tools.md``
+    reproduces the terminal line verbatim so a reader recognises what they saw,
+    and ``render.rs`` is where the words live. Without this, rewording the notice
+    leaves the page publishing output ``dl`` no longer prints, with every other
+    guard green.
+
+    Compared on the words rather than byte for byte: the doc wraps the line to fit
+    the page and the source wraps it to fit the column, and neither wrapping is the
+    fact.
+    """
+    docs = (REPO_ROOT / "docs" / "workspace-tools.md").read_text()
+    render = (REPO_ROOT / "rust" / "dl" / "src" / "render.rs").read_text()
+
+    quoted = re.search(r"```\n(ssh-agent: none on this host.*?)\n```", docs, re.S)
+    assert quoted, "docs/workspace-tools.md no longer quotes the no-agent line"
+    words = " ".join(quoted.group(1).split())
+
+    # The source spells it as a `\`-continued literal: join the pieces the way the
+    # compiler does before comparing.
+    source = " ".join(render.replace("\\\n", "").split())
+    assert words in source, (
+        "the no-agent line in docs/workspace-tools.md is not the line render.rs "
+        f"prints any more:\n  docs: {words}"
+    )
+
+
+def test_the_dotfiles_line_in_the_docs_is_the_line_dl_prints():
+    """The same diff as above, for `DotfilesNotConfigured`.
+
+    This one had already drifted. The notice used to name `devpod context
+    set-options DOTFILES_URL=<repo>`, which devpod parses as a stray argument and
+    ignores, so the one line whose job is to say where the setting comes from
+    handed over a command that left it unset. Fixing `render.rs` left the docs page
+    still publishing the broken form in two places: the quoted notice, and the
+    `bash` block above it that a reader is likelier to copy from.
+
+    So both are pinned here. The quote is diffed against `render.rs` the way the
+    no-agent line is, and the runnable example is held to the same `-o` the notice
+    tells people to type. A page that says one thing in prose and another in the
+    block you paste is worse than either alone.
+    """
+    docs = (REPO_ROOT / "docs" / "workspace-tools.md").read_text()
+    render = (REPO_ROOT / "rust" / "dl" / "src" / "render.rs").read_text()
+
+    quoted = re.search(r"^(dotfiles: none set in devpod context options.*)$", docs, re.M)
+    assert quoted, "docs/workspace-tools.md no longer quotes the dotfiles notice"
+    words = " ".join(quoted.group(1).split())
+
+    source = " ".join(render.replace("\\\n", "").split())
+    assert words in source, (
+        "the dotfiles line in docs/workspace-tools.md is not the line render.rs "
+        f"prints any more:\n  docs: {words}"
+    )
+
+    # `set-options` takes its KEY=VALUE through `-o`/`--option` and through nothing
+    # else (devpod v0.26.1); the bare form exits 0 having written no option.
+    commands = re.findall(r"^devpod context set-options .*$", docs, re.M)
+    assert commands, "docs/workspace-tools.md no longer shows how to set the option"
+    for command in commands:
+        assert re.match(r"^devpod context set-options (-o|--option) \S+=", command), (
+            f"docs/workspace-tools.md tells the reader to run {command!r}, which devpod "
+            "parses as a stray argument and ignores"
+        )
+
+
+def test_the_dockerfile_copies_nothing_out_of_the_build_context():
+    """The premise every exclusion below rests on.
+
+    `.dockerignore` is safe here only because the build never reads the context:
+    no `COPY`, no `ADD`, so the tar devpod assembles is opened by nothing. Add
+    one and the excluded files stop being invisible to the image and start being
+    *missing* from it -- a build that fails, or worse, a stale prebuild that
+    matches a context it no longer describes.
+
+    So this is the test to read first when `.dockerignore` looks wrong: it is the
+    claim, and the exclusions are downstream of it.
+    """
+    instructions = [
+        line.split(maxsplit=1)[0].upper()
+        for line in DOCKERFILE.read_text().splitlines()
+        if line.strip() and not line.lstrip().startswith("#")
+    ]
+    assert not {"COPY", "ADD"} & set(instructions), (
+        f"{DOCKERFILE.name} now reads the build context, which .dockerignore is filtering; "
+        "either the copied paths have to be un-excluded or the exclusions have to go"
+    )
+
+
+def test_every_file_in_the_build_context_is_classified_as_a_build_input_or_not():
+    """A file added under `.devcontainer/` has to be put on one side or the other.
+
+    Left unclassified it defaults to the expensive answer -- hashed, so its edits
+    move the prebuild tag -- and defaults to it silently, because nothing about a
+    launch changes except that it takes minutes again. Failing here is the cheap
+    version of that conversation.
+
+    `.dockerignore` itself is neither: it is what draws the line, and it is
+    hashed, correctly, since changing what the hash can see should move the tag.
+    """
+    present = {
+        str(path.relative_to(CONTEXT_DIR))
+        for path in CONTEXT_DIR.rglob("*")
+        if path.is_file() and path.name != ".dockerignore"
+    }
+    classified = CONTEXT_BUILD_INPUTS | CONTEXT_NON_BUILD_INPUTS
+    assert present == classified, (
+        f"the build context holds {sorted(present - classified)} that no test has "
+        f"classified, and expects {sorted(classified - present)} that are not there; "
+        "add each to CONTEXT_BUILD_INPUTS or CONTEXT_NON_BUILD_INPUTS"
+    )
+
+
+def test_the_prebuild_tag_cannot_move_for_a_file_the_image_never_sees():
+    """The fix for a prebuild that stopped being pulled.
+
+    Measured on devpod 0.26.1, amd64, at 4db3427: appending a comment line to
+    `claude-code/README.md` and another to `claude-code/init-host.sh` moved the
+    tag from `devpod-5bf7be3e3e7e1b3f4fbb01a9b3ab88e7`, which CI had published
+    and every launch pulled, to `devpod-90e9641b9d3661f681e640eeedb3a410`, which
+    nothing had ever published. Neither file can reach the image. The cost was a
+    full local build per launch, on every branch carrying the edit, and the only
+    symptom was that opening a container was slow again.
+    """
+    for rel_path in sorted(CONTEXT_NON_BUILD_INPUTS):
+        assert excluded_from_the_context_hash(rel_path), (
+            f"{rel_path} cannot reach the image but is still hashed into the prebuild "
+            f"tag; {CONTEXT_DOCKERIGNORE.name} has to exclude it or editing it throws "
+            "the published prebuild away"
+        )
+
+
+def test_the_prebuild_tag_still_moves_for_every_file_the_image_is_built_from():
+    """The other half, and the one that makes the exclusions worth having.
+
+    An exclusion too wide is worse than none: the tag stops moving when the image
+    would genuinely differ, so a launch pulls an image built from a Dockerfile or
+    a feature installer that is no longer the one on the branch. That failure is
+    quieter than a slow build and much harder to attribute -- the container comes
+    up, it is simply not the container the branch asks for.
+    """
+    for rel_path in sorted(CONTEXT_BUILD_INPUTS):
+        assert not excluded_from_the_context_hash(rel_path), (
+            f"{rel_path} is built into the image but {CONTEXT_DOCKERIGNORE.name} keeps it "
+            "out of the prebuild tag, so a launch can pull an image that predates it"
+        )
+
+
+def test_the_excluded_manifest_leaves_its_build_inputs_in_the_hash(devcontainer):
+    """Excluding `devcontainer.json` is only safe while devpod hashes what it declares.
+
+    `normalizeConfigForHash` keeps `name`, `features`, `overrideFeatureInstallOrder`,
+    `image`, `dockerfile`, `context` and the whole of `build`, and clears the rest --
+    `mounts`, `containerEnv`, `postCreateCommand`, `customizations` -- because devpod
+    applies those when it creates the container rather than when it builds the image.
+    So the config half of the hash already carries every build input this file has,
+    and hashing its raw bytes on top added only the comments, which this manifest is
+    mostly made of.
+
+    What this test holds is the boundary: every key in here is either one devpod
+    hashes or one it deliberately applies at create time. A key that is neither
+    would be a build input the tag could not see, which is the stale-image failure
+    the test above describes, reached from the other direction.
+    """
+    assert "devcontainer.json" in dockerignore_patterns(), (
+        "this test is about the manifest being excluded from the context hash, and it "
+        "is not excluded; either restore the exclusion or drop this test"
+    )
+    hashed = {
+        "name",
+        "features",
+        "overrideFeatureInstallOrder",
+        "image",
+        "dockerfile",
+        "context",
+        "build",
+    }
+    applied_at_create = {
+        "mounts",
+        "containerEnv",
+        "postCreateCommand",
+        "customizations",
+        "initializeCommand",
+        "runArgs",
+        "workspaceFolder",
+        "workspaceMount",
+        "remoteUser",
+        "remoteEnv",
+        "privileged",
+        "init",
+    }
+    unaccounted = set(devcontainer) - hashed - applied_at_create
+    assert not unaccounted, (
+        f"{DEVCONTAINER_JSON.name} declares {sorted(unaccounted)}, which this test cannot "
+        "say devpod hashes or applies at create time; if any of them affects the image, the "
+        "manifest can no longer be excluded from the context hash"
+    )

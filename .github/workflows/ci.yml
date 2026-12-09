@@ -50,7 +50,7 @@ jobs:
   # reproducible against its lockfile, making that a thing to notice at lockfile
   # review rather than a hole in the gate.
   #
-  # `pixi run ci` compiles `rust/target/release/{dl,aid}` on the way in, because
+  # `pixi run ci` compiles `rust/target/release/{dl,dla}` on the way in, because
   # the harness spawns them (see the `build-release` task). That is a cargo build
   # this job pays for and the `e2e` job pays for again, and it is deliberately not
   # cached here: `Swatinem/rust-cache` keys on `rustc -vV`, and these two jobs have
@@ -70,7 +70,7 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v7
-      - uses: prefix-dev/setup-pixi@v0.10.2
+      - uses: prefix-dev/setup-pixi@v0.11.3
         with:
           cache: true
           frozen: true
@@ -93,12 +93,37 @@ jobs:
         run: |
           set -euo pipefail
           git fetch --depth=1 origin "$BASE_SHA"
+          # The tags are the guard's oracle for the one edit it permits: a
+          # released section moving back to what that version actually shipped.
+          # Shallow, because only the CHANGELOG.md at each tag is ever read.
+          # Missing tags are not an error here -- the guard refuses on a tag it
+          # cannot reach, so a fetch that comes up short fails closed.
+          git fetch --depth=1 --tags origin || true
           # `git show` writes nothing and exits non-zero if the path is absent at
           # that commit, and `set -e` turns that into a failure rather than an
           # empty file that would compare equal to anything.
           git show "$BASE_SHA:CHANGELOG.md" > "$RUNNER_TEMP/base-CHANGELOG.md"
           python3 scripts/changelog_frozen.py \
             "$RUNNER_TEMP/base-CHANGELOG.md" CHANGELOG.md
+      # blooop/devlaunch#591. Two branches bumped to 0.36.0 independently and git
+      # merged it silently, because the same number on both sides is the identical
+      # edit and there is nothing to conflict on. The second merge then published
+      # nothing. This is the last point where the two versions still differ: by the
+      # time the merge is on `main` its version equals its first parent's, so
+      # `publish.yml` has nothing to notice.
+      #
+      # Same `BASE_SHA` the step above fetched, which is the base as of the pull
+      # request rather than the moving tip of `main` -- for #591 that was the commit
+      # before the rival release landed, where the version was still 0.35.0.
+      - name: A version that is already published is not one to bump to
+        if: github.event_name == 'pull_request'
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          set -euo pipefail
+          git show "$BASE_SHA:rust/Cargo.toml" > "$RUNNER_TEMP/base-Cargo.toml"
+          python3 scripts/version_untaken.py \
+            "$RUNNER_TEMP/base-Cargo.toml" rust/Cargo.toml
       # Flagged `python` since #294, so it is reported as what it is — the
       # harness, the doc guards and `scripts/` — rather than as "the project's
       # coverage". The shipped crates are the `rust` flag, uploaded by the
@@ -145,7 +170,7 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v7
-      - uses: prefix-dev/setup-pixi@v0.10.2
+      - uses: prefix-dev/setup-pixi@v0.11.3
         with:
           cache: true
           frozen: true
@@ -210,26 +235,26 @@ jobs:
       - name: Test devlaunch-test-support
         working-directory: rust
         run: timeout 300 cargo test --locked -p devlaunch-test-support -- --test-threads=1 --nocapture
-      - name: Test aid (bins + rewrite)
+      - name: Test dla (bins + rewrite)
         working-directory: rust
-        run: timeout 300 cargo test --locked -p aid --bins --test rewrite -- --test-threads=1 --nocapture
+        run: timeout 300 cargo test --locked -p dla --bins --test rewrite -- --test-threads=1 --nocapture
       # Spawns and kills a real process tree (a blocking `devpod up`), so it gets
       # the same log-pipe fence as `dl`'s interrupt/lock_wait: output to a file,
       # cat after — an orphaned test child can hold the file, never this step's
       # log pipe, which is what the runner waits on before ending the step.
-      - name: Test aid interrupt
+      - name: Test dla interrupt
         working-directory: rust
         run: |
-          timeout -k 10 300 cargo test --locked -p aid --test interrupt -- --test-threads=1 --nocapture > aid_interrupt.log 2>&1; ec=$?
-          cat aid_interrupt.log; exit $ec
-      # Drives aid through a real pty (the editor only exists on a terminal), and
+          timeout -k 10 300 cargo test --locked -p dla --test interrupt -- --test-threads=1 --nocapture > dla_interrupt.log 2>&1; ec=$?
+          cat dla_interrupt.log; exit $ec
+      # Drives dla through a real pty (the editor only exists on a terminal), and
       # one of its cases is the interrupt suite's blocking `up` interrupted at the
       # editor — so it gets the same log-pipe fence, for the same reason.
-      - name: Test aid interactive
+      - name: Test dla interactive
         working-directory: rust
         run: |
-          timeout -k 10 300 cargo test --locked -p aid --test interactive -- --test-threads=1 --nocapture > aid_interactive.log 2>&1; ec=$?
-          cat aid_interactive.log; exit $ec
+          timeout -k 10 300 cargo test --locked -p dla --test interactive -- --test-threads=1 --nocapture > dla_interactive.log 2>&1; ec=$?
+          cat dla_interactive.log; exit $ec
       - name: Test dl (lib + unit)
         working-directory: rust
         run: timeout 300 cargo test --locked -p dl --lib --bins -- --test-threads=1 --nocapture
@@ -272,6 +297,22 @@ jobs:
         run: |
           timeout -k 10 300 cargo test --locked -p dl --test interrupt -- --test-threads=1 --nocapture > interrupt.log 2>&1; ec=$?
           cat interrupt.log; exit $ec
+      # `herdr_editor` is the third suite that spawns real process trees: its
+      # fakes `sleep 30` and its waiters detach, so it gets the same log-file
+      # fence as the two above. `|| ec=$?` rather than `; ec=$?` because the
+      # `run:` block is `bash -e` and a bare `;` exits at the failing line, so
+      # the `cat` never runs and a timeout reports with an empty log -- see the
+      # backstop's comment below. `herdr_environment` spawns nothing and takes
+      # the plain form.
+      - name: Test dl herdr_editor
+        working-directory: rust
+        run: |
+          ec=0
+          timeout -k 10 300 cargo test --locked -p dl --test herdr_editor -- --test-threads=1 --nocapture > herdr_editor.log 2>&1 || ec=$?
+          cat herdr_editor.log; exit $ec
+      - name: Test dl herdr_environment
+        working-directory: rust
+        run: timeout 300 cargo test --locked -p dl --test herdr_environment -- --test-threads=1 --nocapture
       # And then the whole thing, because everything above is a list somebody
       # maintains by hand and a list is a thing a suite falls off.
       #
@@ -396,7 +437,7 @@ jobs:
             "-p devlaunch-runner" \
             "-p devlaunch-core" \
             "-p devlaunch-test-support" \
-            "-p aid --bins --test rewrite" \
+            "-p dla --bins --test rewrite" \
             "-p dl --lib --bins" \
             "-p dl --test read_side" \
             "-p dl --test grammar" \
@@ -432,7 +473,7 @@ jobs:
         working-directory: rust
         run: |
           set -eu
-          for crate in devlaunch-core dl aid; do
+          for crate in devlaunch-core dl dla; do
             grep -q "^SF:rust/${crate}/src/" lcov.info || {
               echo "::error::lcov.info records no repo-relative file under rust/${crate}/src/"
               exit 1
@@ -489,7 +530,7 @@ jobs:
   #
   # Nightly because cargo-public-api's rustdoc-JSON backend needs it; the crates
   # themselves still build on the stable pin everywhere else. The pinned
-  # version, the `-ss` rationale, the split filter and the list of files to
+  # version, the pinned nightly, the `-ss` rationale, the split filter and the list of files to
   # check all live in the regeneration script, which is also what this job runs
   # — so what CI checks cannot drift from what a developer regenerates, and a
   # fourth snapshot needs no workflow edit to be covered.
@@ -499,7 +540,12 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@nightly
+      - name: The nightly the script pins
+        id: nightly
+        run: echo "toolchain=$(scripts/public-api-snapshots.sh --print-nightly)" >>"$GITHUB_OUTPUT"
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ steps.nightly.outputs.toolchain }}
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: rust
@@ -598,8 +644,8 @@ jobs:
           python3 -m venv /tmp/wheel-check
           /tmp/wheel-check/bin/pip install --quiet "$wheel"
           test "$(/tmp/wheel-check/bin/dl --version)" = "dl $version"
-          test "$(/tmp/wheel-check/bin/aid --version)" = "aid $version"
-      - uses: prefix-dev/setup-pixi@v0.10.2
+          test "$(/tmp/wheel-check/bin/dla --version)" = "dla $version"
+      - uses: prefix-dev/setup-pixi@v0.11.3
         with:
           run-install: false
       - name: The conda recipe parses and names the same version

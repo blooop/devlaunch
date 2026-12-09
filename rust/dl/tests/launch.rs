@@ -520,13 +520,13 @@ fn a_command_travels_as_one_quoted_bash_lc_payload() {
     run.exited(0);
     assert_eq!(
         run.stderr_lines()[1],
-        format!("SSH command: devpod ssh {MAIN} --command bash -lc 'echo hi'")
+        format!("SSH command: devpod ssh {MAIN} --log-output json --command bash -lc 'echo hi'")
     );
     assert_eq!(
         world.calls().exact(&world.root),
         [
             format!("devpod status {MAIN} --output json"),
-            format!("devpod ssh {MAIN} --command bash -lc 'echo hi'"),
+            format!("devpod ssh {MAIN} --log-output json --command bash -lc 'echo hi'"),
         ]
     );
 }
@@ -538,13 +538,20 @@ fn a_quoted_prompt_reaches_the_agent_intact() {
     // always single-quotes and escapes each `'` as `'"'"'`, where the `shlex` crate
     // would switch to double quotes for the same word. Both are the same word to a
     // POSIX shell and only one of them is the same bytes.
+    //
+    // What this asserted until the quoting fix was the opposite of its own name: the
+    // read `bash -lc 'claude it'"'"'s here'`, which is `claude it's here` to the
+    // remote shell -- two arguments, and the prompt was never intact at all. The
+    // apostrophe made it look right, because escaping it is the visible half of
+    // quoting and keeping the word whole is the half that was missing.
     let world = World::with(&["--warm"]);
     let run = world.dl(&[MAIN, "--", "claude", "it's here"]);
     run.exited(0);
     assert_eq!(
         world.calls().exact(&world.root).last(),
         Some(&format!(
-            "devpod ssh {MAIN} --command bash -lc 'claude it'\"'\"'s here'"
+            "devpod ssh {MAIN} --log-output json --command bash -lc \
+             'claude '\"'\"'it'\"'\"'\"'\"'\"'\"'\"'\"'s here'\"'\"''"
         ))
     );
 }
@@ -562,8 +569,8 @@ fn the_zellij_opt_in_puts_a_session_beside_the_command() {
     assert_eq!(
         run.stderr_lines()[1],
         format!(
-            "SSH command: devpod ssh {MAIN} --command bash -lc 'zellij attach -b devlaunch \
-             >/dev/null 2>&1 || true; claude fix it'"
+            "SSH command: devpod ssh {MAIN} --log-output json --command bash -lc 'zellij attach -b devlaunch \
+             >/dev/null 2>&1 || true; claude '\"'\"'fix it'\"'\"''"
         )
     );
 }
@@ -627,7 +634,7 @@ fn a_warm_triple_launch_writes_nothing_to_the_cache() {
         world.calls().exact(&world.root),
         [
             format!("devpod status {MAIN} --output json"),
-            format!("devpod ssh {MAIN} --command bash -lc 'echo hi'"),
+            format!("devpod ssh {MAIN} --log-output json --command bash -lc 'echo hi'"),
         ]
     );
 }
@@ -702,7 +709,7 @@ fn the_dotfiles_opt_in_refreshes_in_front_of_an_interactive_shell() {
             // command in its own process group, so the git or pixi process actually
             // waiting dies with the shell that started it rather than holding the
             // session open.
-            format!("devpod ssh {MAIN} --command bash -lc 'timeout 60 bas…"),
+            format!("devpod ssh {MAIN} --log-output json --command bash -lc 'timeout 60 bas…"),
             format!("devpod ssh {MAIN}"),
         ]
     );
@@ -724,7 +731,7 @@ fn a_one_shot_command_is_not_worth_a_dotfiles_refresh() {
         world.calls().exact(&world.root),
         [
             format!("devpod status {MAIN} --output json"),
-            format!("devpod ssh {MAIN} --command bash -lc 'echo hi'"),
+            format!("devpod ssh {MAIN} --log-output json --command bash -lc 'echo hi'"),
         ]
     );
 }
@@ -763,6 +770,10 @@ const PIXI: &str = "--mount type=bind,source={ROOT}/cache/devlaunch/pixi,target=
                     devlaunch-pixi --workspace-env PIXI_CACHE_DIR=/var/tmp/devlaunch-pixi \
                     --dotfiles-script-env PIXI_CACHE_DIR=/var/tmp/devlaunch-pixi";
 
+/// The fallback image every create hands devpod when `config.toml` sets none
+/// (devlaunch#706): the image a repository with no devcontainer config opens on.
+const FALLBACK: &str = "--fallback-image ghcr.io/blooop/python_template/devcontainer:latest";
+
 /// The one `devpod up` line out of a call log, byte for byte.
 ///
 /// Byte-exact where the sequences around it are summarised, because this argv *is*
@@ -776,13 +787,56 @@ fn up_argv(world: &World) -> String {
     up.clone()
 }
 
+/// The `--fallback-image` a create hands devpod, if any.
+fn fallback_image_of(world: &World) -> Option<String> {
+    let up = up_argv(world);
+    let mut words = up.split(' ');
+    words.find(|word| *word == "--fallback-image")?;
+    words.next().map(str::to_owned)
+}
+
+#[test]
+fn a_create_hands_devpod_the_shared_image_for_a_repo_with_no_devcontainer() {
+    // devlaunch#706. With nothing configured, a repo with no devcontainer config
+    // opens on the owner's shared image rather than devpod's own `base:ubuntu`.
+    let world = World::with(&[]);
+
+    world.dl(&["blooop/devlaunch@cold"]).exited(0);
+
+    assert_eq!(
+        fallback_image_of(&world).as_deref(),
+        Some("ghcr.io/blooop/python_template/devcontainer:latest")
+    );
+}
+
+#[test]
+fn a_create_hands_devpod_the_configured_fallback_image() {
+    // `[worktree] fallback_image` in config.toml was parsed and read by nothing.
+    let world = World::with(&[]);
+    let config = world.path("config/devlaunch/config.toml");
+    std::fs::create_dir_all(config.parent().expect("a parent")).expect("the config dir");
+    std::fs::write(&config, "[worktree]\nfallback_image = \"ubuntu:22.04\"\n").expect("the config");
+
+    world.dl(&["blooop/devlaunch@cold"]).exited(0);
+
+    assert_eq!(fallback_image_of(&world).as_deref(), Some("ubuntu:22.04"));
+}
+
 #[test]
 fn a_cold_triple_prepares_a_clone_creates_the_workspace_and_attaches() {
     let world = World::with(&[]);
     let run = world.dl(&["blooop/devlaunch@cold"]);
     run.exited(0);
-    // devpod's own line, on stdout because the `up` inherits this process's streams.
-    assert_eq!(run.out, format!("Workspace {COLD} is ready\n"));
+    // devpod's own line, on **stderr**: the `up` is watched rather than inherited
+    // and its log is progress, not this run's payload. stdout belongs to whatever
+    // command the caller asked for, and a launch that was handed none writes
+    // nothing there at all.
+    assert_eq!(run.out, "");
+    assert!(
+        run.err.contains(&format!("Workspace {COLD} is ready")),
+        "devpod's line reaches the user, on stderr: {}",
+        run.err
+    );
     // The host's own work first, said as it happens: the one targeted fetch, what the
     // branch step found, and the clone about to be cut. Then what the `up` asked
     // devpod for, and then the setup stages, which report nothing because the fake
@@ -801,10 +855,19 @@ fn a_cold_triple_prepares_a_clone_creates_the_workspace_and_attaches() {
                 "Creating workspace clone at {{ROOT}}/cache/devlaunch/repos/blooop/devlaunch/{COLD}"
             ),
             "dotfiles: none set in devpod context options, so this up asked for none. 'devpod \
-             context set-options DOTFILES_URL=<repo>' is the only place dl reads it from.",
+             context set-options -o DOTFILES_URL=<repo>' is the only place dl reads it from.",
+            // `env_clear()` above is a host with no agent, and the up says so.
+            "ssh-agent: none on this host (SSH_AUTH_SOCK is unset), so this workspace has no \
+             SSH key to push with. GitHub still works over HTTPS with the forwarded gh token. \
+             Start an agent and export SSH_AUTH_SOCK to change that.",
+            // devpod's own, in the order it said it: the `up`'s log joins dl's
+            // notices on one stream rather than splitting across two.
+            &format!("Workspace {COLD} is ready"),
             &format!("{COLD}: the hostname setup stage did not report; it may not have run."),
+            &format!("{COLD}: the session-name setup stage did not report; it may not have run."),
             &format!("{COLD}: the title setup stage did not report; it may not have run."),
             &format!("{COLD}: the onboarding setup stage did not report; it may not have run."),
+            &format!("{COLD}: the trust setup stage did not report; it may not have run."),
             &format!("SSH command: devpod ssh {COLD}"),
         ]
     );
@@ -814,7 +877,9 @@ fn a_cold_triple_prepares_a_clone_creates_the_workspace_and_attaches() {
             // The derived id first: cold is what devpod *denying* it means.
             format!("devpod status {COLD} --output json"),
             "devpod context options --output json".to_owned(),
-            "devpod up {ROOT}/cache/devlaunch/r… --id devlaunch-cold-8iyb --ide none \
+            // The provider guard, which every `up` asks ahead of itself.
+            "devpod provider list --output json".to_owned(),
+            "devpod up {ROOT}/cache/devlaunch/r… --id devlaunch-cold-8iyb --fallback-image ghcr.io/blooop/python_te… --ide none \
              --init-env DEVLAUNCH_WORKSPACE_ID=d… --mount type=bind,source={ROOT}/… \
              --workspace-env PIXI_CACHE_DIR=/var/tmp/… --dotfiles-script-env \
              PIXI_CACHE_DIR=/var/tmp/…"
@@ -833,7 +898,7 @@ fn a_cold_triple_prepares_a_clone_creates_the_workspace_and_attaches() {
         up_argv(&world),
         format!(
             "devpod up {{ROOT}}/cache/devlaunch/repos/blooop/devlaunch/{COLD} --id {COLD} \
-             --ide none --init-env DEVLAUNCH_WORKSPACE_ID={COLD} {PIXI}"
+             {FALLBACK} --ide none --init-env DEVLAUNCH_WORKSPACE_ID={COLD} {PIXI}"
         )
     );
     // The clone and the record the preparation made are the cold path's own trace.
@@ -843,6 +908,79 @@ fn a_cold_triple_prepares_a_clone_creates_the_workspace_and_attaches() {
             .is_dir(),
         "the workspace clone was not created"
     );
+}
+
+/// Every docker call the launch made, each with the number of devpod calls
+/// logged before it.
+fn docker_calls(world: &World) -> Vec<(usize, String)> {
+    std::fs::read_to_string(world.path("docker-log"))
+        .unwrap_or_default()
+        .lines()
+        .map(|line| {
+            let (before, argv) = line.split_once(' ').expect("a count and an argv");
+            (before.parse().expect("a count"), argv.to_owned())
+        })
+        .collect()
+}
+
+/// A cold launch of a workspace devpod holds no record of, over containers an
+/// older one left under the same id: they go before the `devpod up`, which
+/// would otherwise trip over their fixed names, and the launch says so.
+#[test]
+fn a_cold_launch_removes_the_leftovers_of_a_forgotten_workspace_before_the_up() {
+    let world = World::with(&[]);
+    let root = world.root.display().to_string();
+    let clone = format!("{root}/cache/devlaunch/repos/blooop/devlaunch/{COLD}");
+    let agent = format!(
+        "{root}/devpod/agent/contexts/default/workspaces/{COLD}/.docker-compose/\
+         docker-compose.devcontainer.containerFeatures-0.yml"
+    );
+    std::fs::write(
+        world.path("docker-ps"),
+        format!(
+            "aaa\tdev_old\t{clone}/.devcontainer\t{clone}/.devcontainer/a.yml,{agent}\n\
+             ccc\tsomeone_else\t/srv/other\t/srv/other/compose.yml\n"
+        ),
+    )
+    .expect("a docker listing");
+
+    let run = world.dl(&["blooop/devlaunch@cold"]);
+
+    run.exited(0);
+    let calls = docker_calls(&world);
+    let removal = calls
+        .iter()
+        .find(|(_, argv)| argv.starts_with("rm "))
+        .unwrap_or_else(|| panic!("no removal in {calls:?}"));
+    assert_eq!(removal.1, "rm --force aaa");
+    let up = world
+        .raw_calls()
+        .iter()
+        .position(|argv| argv.first().is_some_and(|word| word == "up"))
+        .expect("a devpod up");
+    assert!(removal.0 <= up, "the removal ran after the up: {calls:?}");
+    assert!(
+        run.err
+            .contains(&format!("Removed containers {COLD} left behind: dev_old\n")),
+        "{}",
+        run.err
+    );
+}
+
+/// A workspace devpod holds a record of is devpod's to manage: the launch asks
+/// docker nothing, so an ordinary `up` costs no docker call at all.
+#[test]
+fn a_launch_of_a_workspace_devpod_holds_asks_docker_nothing() {
+    let world = World::with(&[]);
+    let record = world.path(&format!(
+        "devpod/contexts/default/workspaces/{COLD}/workspace.json"
+    ));
+    std::fs::create_dir_all(record.parent().expect("a record directory")).expect("a record dir");
+    std::fs::write(&record, "{}").expect("devpod's record");
+
+    world.dl(&["blooop/devlaunch@cold"]).exited(0);
+
+    assert_eq!(docker_calls(&world), []);
 }
 
 #[test]
@@ -873,7 +1011,12 @@ fn a_path_spec_is_named_lexically_symlinks_and_all() {
     let world = World::with(&["--symlinked-path"]);
     let run = world.dl(&["{ROOT}/foreign/link"]);
     run.exited(0);
-    assert_eq!(run.out, "Workspace link is ready\n");
+    assert_eq!(run.out, "");
+    assert!(
+        run.err.contains("Workspace link is ready"),
+        "devpod's line reaches the user, on stderr: {}",
+        run.err
+    );
     // Nothing is asked of devpod before the `up`: everything creatable goes through
     // `up`, which is idempotent for a workspace devpod already has.
     assert_eq!(
@@ -885,7 +1028,7 @@ fn a_path_spec_is_named_lexically_symlinks_and_all() {
     assert_eq!(
         up_argv(&world),
         format!(
-            "devpod up {{ROOT}}/foreign/link --id link --ide none --init-env \
+            "devpod up {{ROOT}}/foreign/link --id link {FALLBACK} --ide none --init-env \
              DEVLAUNCH_WORKSPACE_ID=link {PIXI}"
         )
     );
@@ -911,11 +1054,13 @@ fn up_on_a_running_workspace_says_so_and_still_provisions_the_tools() {
             // pass that tops its tools up runs, because that is when it was found.
             &format!("Workspace {MAIN} is already running.") as &str,
             &format!("{MAIN}: the hostname setup stage did not report; it may not have run."),
+            &format!("{MAIN}: the session-name setup stage did not report; it may not have run."),
             // The title stage runs for every arm now, where it used to run only for
             // a launch that resolved a triple: the name it installs is the workspace
-            // id, which every arm has. See `Launch::titled`.
+            // id, which every arm has. See `Placement::title`.
             &format!("{MAIN}: the title setup stage did not report; it may not have run."),
             &format!("{MAIN}: the onboarding setup stage did not report; it may not have run."),
+            &format!("{MAIN}: the trust setup stage did not report; it may not have run."),
         ]
     );
     assert_eq!(
@@ -969,7 +1114,14 @@ fn up_on_a_stopped_workspace_brings_it_up_and_hands_over_no_session() {
     let world = World::with(&["--stopped"]);
     let run = world.dl(&[MAIN, "up"]);
     run.exited(0);
-    assert_eq!(run.out, format!("Workspace {MAIN} is ready\n"));
+    // `up` hands over no session, so nothing at all is owed to stdout: devpod's
+    // readiness line is progress and goes out with the rest of its log.
+    assert_eq!(run.out, "");
+    assert!(
+        run.err.contains(&format!("Workspace {MAIN} is ready")),
+        "devpod's line reaches the user, on stderr: {}",
+        run.err
+    );
     let calls = world.calls().summarised(&world.root);
     assert_eq!(
         calls[..2],
@@ -1144,7 +1296,7 @@ fn dotfiles_refreshes_a_running_workspace_without_bringing_anything_up() {
             // Then the context options the refresh's fallback clone URL comes from,
             // and one session carrying the refresh.
             "devpod context options --output json".to_owned(),
-            format!("devpod ssh {MAIN} --command bash -lc 'if command -v …"),
+            format!("devpod ssh {MAIN} --log-output json --command bash -lc 'if command -v …"),
         ]
     );
     // Unbounded, unlike the refresh nobody asked for: this one is typed, in the
@@ -1177,7 +1329,7 @@ fn dotfiles_starts_a_stopped_workspace_first_and_says_so() {
     assert!(
         calls.iter().any(|call| {
             call.starts_with(&format!(
-                "devpod ssh {MAIN} --command bash -lc 'if command -v "
+                "devpod ssh {MAIN} --log-output json --command bash -lc 'if command -v "
             ))
         }),
         "the dotfiles refresh did not run: {calls:?}"
@@ -1259,7 +1411,7 @@ fn a_path_spec_dotfiles_asks_once_and_brings_nothing_up() {
         [
             format!("devpod status {MAIN} --output json"),
             "devpod context options --output json".to_owned(),
-            format!("devpod ssh {MAIN} --command bash -lc 'if command -v …"),
+            format!("devpod ssh {MAIN} --log-output json --command bash -lc 'if command -v …"),
         ]
     );
 }
@@ -1291,21 +1443,23 @@ fn a_path_spec_attach_asks_nothing_and_ups() {
         calls,
         [
             "devpod context options --output json".to_owned(),
-            "devpod up {ROOT}/cache/devlaunch/r… --id devlaunch-main-3j1t --ide none \
+            // The provider guard, which every `up` asks ahead of itself.
+            "devpod provider list --output json".to_owned(),
+            "devpod up {ROOT}/cache/devlaunch/r… --id devlaunch-main-3j1t --fallback-image ghcr.io/blooop/python_te… --ide none \
              --init-env DEVLAUNCH_WORKSPACE_ID=d… --mount type=bind,source={ROOT}/… \
              --workspace-env PIXI_CACHE_DIR=/var/tmp/… --dotfiles-script-env \
              PIXI_CACHE_DIR=/var/tmp/…"
                 .to_owned(),
             format!("devpod ssh {MAIN} --command bash -lc 'if sudo hostna…"),
             format!("devpod ssh {MAIN} --command bash -lc 'set -u…"),
-            format!("devpod ssh {MAIN} --command bash -lc true"),
+            format!("devpod ssh {MAIN} --log-output json --command bash -lc true"),
         ]
     );
     assert_eq!(
         up_argv(&world),
         format!(
             "devpod up {{ROOT}}/cache/devlaunch/repos/blooop/devlaunch/{MAIN} --id {MAIN} \
-             --ide none --init-env DEVLAUNCH_WORKSPACE_ID={MAIN} {PIXI}"
+             {FALLBACK} --ide none --init-env DEVLAUNCH_WORKSPACE_ID={MAIN} {PIXI}"
         ),
         "the attach's up carries the launch's identity"
     );
@@ -1327,14 +1481,16 @@ fn a_cold_triple_dotfiles_denies_the_same_id_twice() {
             format!("devpod status {COLD} --output json"),
             format!("devpod status {COLD} --output json"),
             "devpod context options --output json".to_owned(),
-            "devpod up {ROOT}/cache/devlaunch/r… --id devlaunch-cold-8iyb --ide none \
+            // The provider guard, which every `up` asks ahead of itself.
+            "devpod provider list --output json".to_owned(),
+            "devpod up {ROOT}/cache/devlaunch/r… --id devlaunch-cold-8iyb --fallback-image ghcr.io/blooop/python_te… --ide none \
              --init-env DEVLAUNCH_WORKSPACE_ID=d… --mount type=bind,source={ROOT}/… \
              --workspace-env PIXI_CACHE_DIR=/var/tmp/… --dotfiles-script-env \
              PIXI_CACHE_DIR=/var/tmp/…"
                 .to_owned(),
             format!("devpod ssh {COLD} --command bash -lc 'if sudo hostna…"),
             format!("devpod ssh {COLD} --command bash -lc 'set -u…"),
-            format!("devpod ssh {COLD} --command bash -lc 'if command -v …"),
+            format!("devpod ssh {COLD} --log-output json --command bash -lc 'if command -v …"),
         ]
     );
 }
@@ -1367,14 +1523,16 @@ fn a_path_spec_dotfiles_on_a_stopped_workspace_ups_it_by_id() {
         [
             format!("devpod status {MAIN} --output json"),
             "devpod context options --output json".to_owned(),
-            "devpod up {ROOT}/cache/devlaunch/r… --id devlaunch-main-3j1t --ide none \
+            // The provider guard, which every `up` asks ahead of itself.
+            "devpod provider list --output json".to_owned(),
+            "devpod up {ROOT}/cache/devlaunch/r… --id devlaunch-main-3j1t --fallback-image ghcr.io/blooop/python_te… --ide none \
              --init-env DEVLAUNCH_WORKSPACE_ID=d… --mount type=bind,source={ROOT}/… \
              --workspace-env PIXI_CACHE_DIR=/var/tmp/… --dotfiles-script-env \
              PIXI_CACHE_DIR=/var/tmp/…"
                 .to_owned(),
             format!("devpod ssh {MAIN} --command bash -lc 'if sudo hostna…"),
             format!("devpod ssh {MAIN} --command bash -lc 'set -u…"),
-            format!("devpod ssh {MAIN} --command bash -lc 'if command -v …"),
+            format!("devpod ssh {MAIN} --log-output json --command bash -lc 'if command -v …"),
         ]
     );
     // Byte-exact, because the summary above clips the two flags this row exists for.
@@ -1382,7 +1540,7 @@ fn a_path_spec_dotfiles_on_a_stopped_workspace_ups_it_by_id() {
         up_argv(&world),
         format!(
             "devpod up {{ROOT}}/cache/devlaunch/repos/blooop/devlaunch/{MAIN} --id {MAIN} \
-             --ide none --init-env DEVLAUNCH_WORKSPACE_ID={MAIN} {PIXI}"
+             {FALLBACK} --ide none --init-env DEVLAUNCH_WORKSPACE_ID={MAIN} {PIXI}"
         ),
         "the dotfiles up of a path-spec workspace carries the launch's identity"
     );
@@ -1640,7 +1798,11 @@ fn a_devpod_up_that_refuses_hands_its_own_status_back_and_adds_nothing() {
         run.stderr_lines(),
         [
             "dotfiles: none set in devpod context options, so this up asked for none. 'devpod \
-             context set-options DOTFILES_URL=<repo>' is the only place dl reads it from.",
+             context set-options -o DOTFILES_URL=<repo>' is the only place dl reads it from.",
+            // `env_clear()` above is a host with no agent, and the up says so.
+            "ssh-agent: none on this host (SSH_AUTH_SOCK is unset), so this workspace has no \
+             SSH key to push with. GitHub still works over HTTPS with the forwarded gh token. \
+             Start an agent and export SSH_AUTH_SOCK to change that.",
             "devpod: image pull failed",
         ]
     );
@@ -2033,7 +2195,7 @@ fn rm_on_exit_runs_the_command_first_and_removes_the_workspace_after_it() {
         world.calls().exact(&world.root),
         [
             format!("devpod status {MAIN} --output json"),
-            format!("devpod ssh {MAIN} --command bash -lc 'echo hi'"),
+            format!("devpod ssh {MAIN} --log-output json --command bash -lc 'echo hi'"),
             format!("devpod status {MAIN} --output json"),
             format!("devpod delete {MAIN}"),
         ]
@@ -2268,4 +2430,613 @@ fn rm_on_exit_refreshes_the_completions_after_the_removal_and_not_only_before_it
         lists >= 2,
         "only {lists} refresh child(ren) ran: the removal never rewrote the completions"
     );
+}
+
+#[test]
+fn new_herdr_container_panes_use_the_workspace_profile_before_the_siblings_profile() {
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+
+    let world = World::with(&["--warm"]);
+    let result = world.path(&format!(
+        "devpod/contexts/default/workspaces/{MAIN}/workspace_result.json"
+    ));
+    fs::create_dir_all(result.parent().unwrap()).unwrap();
+    fs::write(&result, "{}").unwrap();
+    fs::write(result.with_file_name("workspace.json"), "{}").unwrap();
+    let stamp = fs::metadata(&result)
+        .unwrap()
+        .modified()
+        .unwrap()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap();
+    let memo = world.path(&format!("cache/devlaunch/tool-verdicts/{MAIN}.claude"));
+    fs::create_dir_all(memo.parent().unwrap()).unwrap();
+    fs::write(memo, serde_json::json!({"claude": "ours", "result_mtime": {"secs": stamp.as_secs(), "nanos": stamp.subsec_nanos()}}).to_string()).unwrap();
+    let profile = world.path("home/.claude-profiles/work");
+    fs::create_dir_all(&profile).unwrap();
+    fs::write(
+        profile.join(".credentials.json"),
+        r#"{"claudeAiOauth":{"accessToken":"workspace-token"}}"#,
+    )
+    .unwrap();
+    let herdr = world.path("bin/herdr");
+    fs::write(&herdr, format!(r##"#!/bin/sh
+case "$1 $2" in
+'pane list') printf '%s\n' '{{"result":{{"panes":[{{"pane_id":"w1:p1","tab_id":"w1:t1","focused":true}}]}}}}' ;;
+'pane process-info') printf '%s\n' '{{"result":{{"process_info":{{"foreground_processes":[{{"argv":["dl","--claude-profile","missing-sibling-profile","{MAIN}"]}},{{"argv":["devpod","ssh","{MAIN}"]}}]}}}}}}' ;;
+*) printf '%s\n' '{{}}' ;;
+esac
+"##)).unwrap();
+    fs::set_permissions(&herdr, fs::Permissions::from_mode(0o755)).unwrap();
+    let devpod = world.path("bin/devpod");
+    let old = fs::read_to_string(&devpod).unwrap();
+    fs::write(&devpod, old.replacen("#!/bin/sh\n", "#!/bin/sh\nif [ \"$1\" = ssh ]; then printf '%s' \"${CLAUDE_CODE_OAUTH_TOKEN-unset}\" > \"$HOME/session-token\"; fi\n", 1)).unwrap();
+    let context = [
+        ("HERDR_ENV", "1"),
+        ("HERDR_BIN_PATH", herdr.to_str().unwrap()),
+        ("HERDR_WORKSPACE_ID", "w1"),
+        ("HERDR_SOCKET_PATH", "/tmp/devlaunch-test-herdr.sock"),
+        ("HERDR_TAB_ID", "w1:t1"),
+        ("CLAUDE_CODE_OAUTH_TOKEN", "inherited-token"),
+    ];
+    world
+        .dl_with(&["--herdr-env", "profile", "work"], &context)
+        .exited(0);
+    let run = world.dl_with(&["--herdr-shell"], &context);
+    run.exited(0);
+    assert!(
+        run.err.contains("already running, attaching"),
+        "{}",
+        run.err
+    );
+    assert_eq!(
+        fs::read_to_string(world.path("home/session-token")).unwrap(),
+        "workspace-token"
+    );
+    assert!(
+        world
+            .calls()
+            .exact(&world.root)
+            .iter()
+            .any(|call| call == &format!("devpod ssh {MAIN} --send-env CLAUDE_CODE_OAUTH_TOKEN"))
+    );
+}
+
+// ===========================================================================
+// the editor split beside an agent launch
+// ===========================================================================
+//
+// `herdr_editor::start` runs on the launch path, in front of the agent, and the
+// suite next door drives only the detached waiter it spawns. These three rows are
+// the launch side: what a wedged manager costs, what the switch buys when it is
+// on, and what it costs when it is not.
+
+/// A fake `herdr` on the world's PATH, appending every call to `bin/herdr-calls`.
+///
+/// `@SEEN@` and `@GATE@` in `body` are marker paths in the world, so a script can
+/// answer the second question differently from the first and can say when the
+/// waiter has finished.
+fn fake_herdr(world: &World, body: &str) -> String {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let path = world.path("bin/herdr");
+    let script = format!("#!/bin/sh\nprintf '%s\\n' \"$*\" >> @CALLS@\n{body}")
+        .replace(
+            "@CALLS@",
+            &world.path("bin/herdr-calls").display().to_string(),
+        )
+        .replace(
+            "@SEEN@",
+            &world.path("bin/herdr-seen").display().to_string(),
+        )
+        .replace("@GATE@", &split_done(world).display().to_string());
+    std::fs::write(&path, script).expect("the fake herdr is written");
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))
+        .expect("the fake herdr is executable");
+    path.display().to_string()
+}
+
+/// A herdr that answers, and whose agent is a new one from the second question on.
+///
+/// `start` reads the pane before the agent exists and hands that reading to the
+/// waiter as the baseline, so a fixture answering the same thing twice would leave
+/// the waiter waiting for thirty minutes rather than splitting.
+const ANSWERS: &str = r##"case "$*" in
+  "agent get w1:p1")
+    if [ -e @SEEN@ ]; then
+      printf '%s\n' '{"result":{"agent":{"agent":"claude","agent_status":"working","state_change_seq":42}}}'
+    else
+      : > @SEEN@
+      printf '%s\n' '{"result":{"agent":{"agent":"claude","agent_status":"done","state_change_seq":41}}}'
+    fi ;;
+  "pane layout --pane w1:p1") printf '%s\n' '{"result":{"layout":{"panes":[{"pane_id":"w1:p1"}]}}}' ;;
+  "pane split w1:p1 --direction right --no-focus") printf '%s\n' '{"result":{"pane":{"pane_id":"w1:p2"}}}' ;;
+  "pane run w1:p2 nvim") : > @GATE@; printf '%s\n' '{"result":{}}' ;;
+  *) exit 1 ;;
+esac
+"##;
+
+/// A herdr that takes the question and never answers it.
+const NEVER_ANSWERS: &str = "sleep 30\n";
+
+/// The marker the answering fixture drops once the editor has been started.
+fn split_done(world: &World) -> PathBuf {
+    world.path("bin/herdr-split-done")
+}
+
+/// The calls the fake herdr recorded, in order.
+fn herdr_calls(world: &World) -> Vec<String> {
+    std::fs::read_to_string(world.path("bin/herdr-calls"))
+        .unwrap_or_default()
+        .lines()
+        .map(str::to_owned)
+        .collect()
+}
+
+/// Hold the session call until `gate` exists.
+///
+/// The waiter's lease is the launching process itself, so a launch that exits
+/// first cancels the split it asked for: without this the row below would be
+/// asserting a race rather than the feature. Bounded, so a split that never
+/// happens fails on the calls rather than hanging.
+fn gate_the_session_on(world: &World, gate: &Path) {
+    let devpod = world.path("bin/devpod");
+    let script = std::fs::read_to_string(&devpod).expect("the fake devpod");
+    std::fs::write(
+        &devpod,
+        script.replacen(
+            "#!/bin/sh\n",
+            &format!(
+                "#!/bin/sh\nif [ \"$1\" = ssh ]; then n=0; while [ ! -e {} ] && [ $n -lt 1500 ]; \
+                 do n=$((n+1)); sleep 0.01; done; fi\n",
+                gate.display()
+            ),
+            1,
+        ),
+    )
+    .expect("the gated devpod is written");
+}
+
+#[test]
+fn a_herdr_that_never_answers_costs_the_split_and_not_the_launch() {
+    // The launch half of the fix in `f2a6b29`, which the suite next door covers
+    // only for the waiter. The first question is asked in front of the agent, over
+    // a unix socket, so a manager that accepts the connection and says nothing used
+    // to hold the whole launch open behind it. What it costs now is one second and
+    // the editor: the agent still runs, and the line says which of the two was
+    // given up.
+    let world = World::with(&["--warm"]);
+    let herdr = fake_herdr(&world, NEVER_ANSWERS);
+    let started = Instant::now();
+    let run = world.dl_with(
+        &[MAIN, "--", "claude", "go"],
+        &[
+            ("HERDR_ENV", "1"),
+            ("HERDR_PANE_ID", "w1:p1"),
+            ("HERDR_BIN_PATH", &herdr),
+            ("NVIM_SPLIT", "1"),
+            ("VISUAL", "nvim"),
+        ],
+    );
+    let took = started.elapsed();
+    run.exited(0);
+    assert!(
+        took < Duration::from_secs(15),
+        "the launch waited {took:?} on a herdr that never answers"
+    );
+    assert!(
+        run.stderr_lines()
+            .contains(&"dl: herdr did not answer within 1s, so this launch gets no editor split"),
+        "{:?}",
+        run.stderr_lines()
+    );
+    // The agent still got its session, and the one question that was asked is the
+    // whole of what the wedged manager was asked: nothing was spawned to go on
+    // waiting behind a baseline nobody could read.
+    assert_eq!(
+        world.calls().exact(&world.root),
+        [
+            format!("devpod status {MAIN} --output json"),
+            format!("devpod ssh {MAIN} --log-output json --command bash -lc 'claude go'"),
+        ]
+    );
+    assert_eq!(herdr_calls(&world), ["agent get w1:p1"]);
+}
+
+#[test]
+fn an_agent_launch_that_asked_for_a_split_gets_one_beside_it_and_keeps_the_focus() {
+    // The enabled path end to end, from the command line rather than from the
+    // waiter's re-entry: two questions about the pane -- the launch's baseline and
+    // the waiter's, which is how a finished agent is told from the new one -- then
+    // the split and the editor in it.
+    let world = World::with(&["--warm"]);
+    let herdr = fake_herdr(&world, ANSWERS);
+    gate_the_session_on(&world, &split_done(&world));
+    let run = world.dl_with(
+        &[MAIN, "--", "claude", "go"],
+        &[
+            ("HERDR_ENV", "1"),
+            ("HERDR_PANE_ID", "w1:p1"),
+            ("HERDR_BIN_PATH", &herdr),
+            ("NVIM_SPLIT", "1"),
+            ("VISUAL", "nvim"),
+        ],
+    );
+    run.exited(0);
+    // `--no-focus` is the half a person notices: the editor opens beside the agent
+    // and the keystrokes still go to the agent.
+    assert_eq!(
+        herdr_calls(&world),
+        [
+            "agent get w1:p1",
+            "agent get w1:p1",
+            "pane layout --pane w1:p1",
+            "pane split w1:p1 --direction right --no-focus",
+            "pane run w1:p2 nvim",
+        ]
+    );
+    assert_eq!(
+        world.calls().exact(&world.root).last(),
+        Some(&format!(
+            "devpod ssh {MAIN} --log-output json --command bash -lc 'claude go'"
+        ))
+    );
+}
+
+#[test]
+fn an_agent_launch_asks_herdr_nothing_until_the_split_is_switched_on() {
+    // The shipped default, pinned where the feature is reached from: no variable,
+    // no question. The switch is read before the pane is, so a launch that did not
+    // ask for a split costs one nothing -- and the fixture here is the answering
+    // one, so silence is the switch's doing and not a herdr that could not reply.
+    let world = World::with(&["--warm"]);
+    let herdr = fake_herdr(&world, ANSWERS);
+    let run = world.dl_with(
+        &[MAIN, "--", "claude", "go"],
+        &[
+            ("HERDR_ENV", "1"),
+            ("HERDR_PANE_ID", "w1:p1"),
+            ("VISUAL", "nvim"),
+            ("HERDR_BIN_PATH", &herdr),
+        ],
+    );
+    run.exited(0);
+    assert!(
+        !world.path("bin/herdr-calls").exists(),
+        "herdr was asked {:?}",
+        herdr_calls(&world)
+    );
+    assert!(!split_done(&world).exists());
+}
+
+// ===========================================================================
+// A devpod record devpod cannot load (devlaunch#705)
+// ===========================================================================
+
+/// The workspace whose record is damaged. Not one this world launches: devpod
+/// warns about every record it cannot load, whichever workspace it was asked about.
+const BROKEN: &str = "devlaunch-resume-6omv";
+
+/// devpod's warning about it, the way devpod 0.26.1 prints it in plain mode.
+const LOAD_WARNING: &str = "20:13:25 warn could not load workspace: \
+                            workspace=devlaunch-resume-6omv, error=unexpected end of JSON input \
+                            list.go:137";
+
+/// The same warning under `--log-output json`, measured against devpod 0.26.1.
+const LOAD_WARNING_JSON: &str = r#"{"time":"2026-10-25T20:13:25.948765652Z","message":"could not load workspace: workspace=devlaunch-resume-6omv, error=unexpected end of JSON input","level":"warning"}"#;
+
+/// What dl says instead, once per call.
+const DAMAGED_NOTICE: &str = "dl: devpod's record of workspace devlaunch-resume-6omv is empty, so \
+                              devpod cannot load it and warns about it on every call. 'devpod \
+                              delete' cannot remove it; clear it with: rm -r \
+                              {ROOT}/devpod/contexts/default/workspaces/devlaunch-resume-6omv";
+
+impl World {
+    /// The world `fixtures` builds, plus one empty `workspace.json` under the
+    /// devpod home, and a devpod that warns about it the way devpod does: on
+    /// stderr on every call, in json when asked for json, and on stdout as well
+    /// during an `up`, where devpod's `info` lines go.
+    fn with_a_damaged_record(fixtures: &[&str]) -> Self {
+        let world = Self::with(fixtures);
+        let record = world.path(&format!(
+            "devpod/contexts/default/workspaces/{BROKEN}/workspace.json"
+        ));
+        std::fs::create_dir_all(record.parent().expect("a record directory"))
+            .expect("a record directory");
+        std::fs::write(&record, "").expect("an empty record");
+
+        let devpod = world.path("bin/devpod");
+        let original = std::fs::read_to_string(&devpod).expect("the scenario's devpod");
+        let delegate = original
+            .lines()
+            .find(|line| line.starts_with("exec "))
+            .expect("the delegate exec line")
+            .to_owned();
+        let script = format!(
+            "#!/bin/sh\n\
+             case \" $* \" in\n\
+             \x20 *' --log-output json '*) echo '{LOAD_WARNING_JSON}' >&2 ;;\n\
+             \x20 *) echo '{LOAD_WARNING}' >&2 ;;\n\
+             esac\n\
+             if [ \"$1\" = \"up\" ]; then echo '{LOAD_WARNING}'; fi\n\
+             {delegate}\n"
+        );
+        std::fs::write(&devpod, script).expect("rewrite devpod");
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&devpod, std::fs::Permissions::from_mode(0o755))
+            .expect("keep devpod executable");
+        world
+    }
+}
+
+/// How many of `run`'s stderr lines are dl's notice, and how many are devpod's
+/// warning in any of its shapes.
+fn notices_and_warnings(run: &Run) -> (usize, Vec<&str>) {
+    let notices = run
+        .stderr_lines()
+        .iter()
+        .filter(|line| **line == DAMAGED_NOTICE)
+        .count();
+    let warnings = run
+        .stderr_lines()
+        .into_iter()
+        .filter(|line| line.contains("could not load workspace"))
+        .collect();
+    (notices, warnings)
+}
+
+#[test]
+fn a_warm_command_names_a_damaged_record_once_and_drops_devpods_warning() {
+    // devlaunch#705: a warm `dl <ws> -- cmd` printed devpod's warning on every
+    // call and never said which record it was or how to clear it.
+    let world = World::with_a_damaged_record(&["--warm"]);
+    let run = world.dl(&[MAIN, "--", "true"]);
+    run.exited(0);
+    assert_eq!(
+        notices_and_warnings(&run),
+        (1, vec![]),
+        "stderr: {}",
+        run.err
+    );
+}
+
+#[test]
+fn a_cold_launch_names_a_damaged_record_once_and_drops_devpods_warning_from_the_up() {
+    // The `up` is the call that repeated it most: devpod prints the warning on
+    // both of its streams while it builds, and dl echoes both to stderr.
+    let world = World::with_a_damaged_record(&[]);
+    let run = world.dl(&["blooop/devlaunch@cold", "--", "true"]);
+    run.exited(0);
+    assert!(
+        world
+            .calls()
+            .exact(&world.root)
+            .iter()
+            .any(|call| call.starts_with("devpod up ")),
+        "a cold launch runs an up"
+    );
+    assert_eq!(run.out, "");
+    // One of devpod's lines is left, and it is not the `up`'s: this world's
+    // container has no tools, so the launch installs them over a `devpod ssh`
+    // that inherits dl's stderr (`devpod::run`), a stream dl does not read and so
+    // cannot filter. Pinned so that closing that gap changes this line on purpose.
+    // A container that already has its tools makes no such trip.
+    assert_eq!(
+        notices_and_warnings(&run),
+        (1, vec![LOAD_WARNING]),
+        "stderr: {}",
+        run.err
+    );
+}
+
+#[test]
+fn a_removal_names_a_damaged_record_once_and_drops_devpods_warning_from_the_delete() {
+    // `dl <ws> rm` printed it too: its `devpod delete` is watched, like the `up`.
+    let world = World::with_a_damaged_record(&["--warm"]);
+    let run = world.dl(&[MAIN, "rm", "--force"]);
+    run.exited(0);
+    assert!(
+        world
+            .calls()
+            .exact(&world.root)
+            .iter()
+            .any(|call| call.starts_with("devpod delete ")),
+        "a removal runs a delete"
+    );
+    assert_eq!(
+        notices_and_warnings(&run),
+        (1, vec![]),
+        "stderr: {}",
+        run.err
+    );
+}
+
+// ===========================================================================
+// The event log: one JSON line per launch, under XDG_STATE_HOME
+// ===========================================================================
+
+/// The lines of the event log under `state`, the world's XDG state directory.
+fn events_under(state: &Path) -> Vec<serde_json::Value> {
+    let path = state.join("devlaunch/events.jsonl");
+    let Ok(text) = std::fs::read_to_string(&path) else {
+        return Vec::new();
+    };
+    text.lines()
+        .map(|line| serde_json::from_str(line).expect("each line is one JSON object"))
+        .collect()
+}
+
+/// The event log at the XDG default, `~/.local/state`, with `HOME` the world's.
+fn events(world: &World) -> Vec<serde_json::Value> {
+    events_under(&world.path("home/.local/state"))
+}
+
+#[test]
+fn a_warm_attach_logs_a_warm_launch_and_then_the_end_of_its_session() {
+    let world = World::with(&["--warm"]);
+    world.dl(&["blooop/devlaunch@main"]).exited(0);
+
+    let lines = events(&world);
+    let names: Vec<&str> = lines
+        .iter()
+        .map(|line| line["ev"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, ["launch", "session_end"]);
+    let launch = &lines[0];
+    assert_eq!(launch["ws"], MAIN);
+    assert_eq!(launch["repo"], "blooop/devlaunch");
+    assert_eq!(launch["branch"], "main");
+    assert_eq!(launch["cold"], false);
+    assert!(
+        launch["seconds"].as_f64().is_some_and(|s| s >= 0.0),
+        "{launch}"
+    );
+    assert!(launch["stages"].is_object(), "{launch}");
+    let ts = launch["ts"].as_str().expect("a timestamp");
+    assert!(
+        ts.ends_with('Z') && ts.len() == "2026-11-21T09:30:05.250Z".len(),
+        "{ts}"
+    );
+    assert_eq!(lines[1]["ws"], MAIN);
+    assert_eq!(lines[1]["exit"], 0);
+}
+
+#[test]
+fn a_cold_launch_is_logged_as_cold() {
+    let world = World::with(&[]);
+    world.dl(&["blooop/devlaunch@cold"]).exited(0);
+
+    let lines = events(&world);
+    let launch = lines
+        .iter()
+        .find(|line| line["ev"] == "launch")
+        .expect("a launch line");
+    assert_eq!(launch["ws"], COLD);
+    assert_eq!(launch["cold"], true);
+    assert!(
+        launch["stages"]
+            .as_object()
+            .is_some_and(|stages| !stages.is_empty()),
+        "a cold launch has stages: {launch}"
+    );
+}
+
+#[test]
+fn an_up_logs_one_launch_and_no_session() {
+    let world = World::with(&["--stopped"]);
+    world.dl(&[MAIN, "up"]).exited(0);
+
+    let lines = events(&world);
+    let names: Vec<&str> = lines
+        .iter()
+        .map(|line| line["ev"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, ["launch"]);
+    assert_eq!(lines[0]["verb"], "up");
+}
+
+#[test]
+fn a_code_or_dotfiles_logs_one_launch_and_no_session() {
+    for verb in ["code", "dotfiles"] {
+        let world = World::with(&["--stopped"]);
+        world.dl(&[MAIN, verb]).exited(0);
+
+        let lines = events(&world);
+        let names: Vec<&str> = lines
+            .iter()
+            .map(|line| line["ev"].as_str().unwrap())
+            .collect();
+        assert_eq!(names, ["launch"], "dl <ws> {verb}: {lines:?}");
+        assert_eq!(lines[0]["verb"], verb);
+    }
+}
+
+#[test]
+fn the_event_log_follows_xdg_state_home() {
+    let world = World::with(&["--warm"]);
+    let state = world.path("state");
+    world
+        .dl_with(&[MAIN], &[("XDG_STATE_HOME", &state.display().to_string())])
+        .exited(0);
+
+    assert_eq!(events_under(&state).len(), 2);
+    assert!(events(&world).is_empty(), "nothing under ~/.local/state");
+}
+
+#[test]
+fn devlaunch_events_off_writes_no_log() {
+    let world = World::with(&["--warm"]);
+    world
+        .dl_with(&[MAIN], &[("DEVLAUNCH_EVENTS", "0")])
+        .exited(0);
+
+    assert!(!world.path("home/.local/state/devlaunch").exists());
+}
+
+#[test]
+fn an_event_log_that_cannot_be_written_costs_the_launch_nothing() {
+    let plain = World::with(&["--warm"]);
+    let said = plain.dl(&[MAIN]);
+    said.exited(0);
+
+    let world = World::with(&["--warm"]);
+    let state = world.path("state-is-a-file");
+    std::fs::write(&state, "not a directory\n").expect("a regular file");
+    let run = world.dl_with(&[MAIN], &[("XDG_STATE_HOME", &state.display().to_string())]);
+
+    run.exited(0);
+    assert_eq!(run.stderr_lines(), said.stderr_lines());
+    assert_eq!(
+        std::fs::read_to_string(&state).expect("the file is still there"),
+        "not a directory\n"
+    );
+}
+
+#[test]
+fn a_relative_xdg_state_home_is_ignored_for_the_default() {
+    let world = World::with(&["--warm"]);
+    world
+        .dl_with(&[MAIN], &[("XDG_STATE_HOME", "rel/state")])
+        .exited(0);
+
+    let names: Vec<String> = events(&world)
+        .iter()
+        .map(|line| line["ev"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(names, ["launch", "session_end"]);
+}
+
+#[test]
+fn a_stopped_workspace_started_by_its_up_is_not_a_cold_launch() {
+    let world = World::with(&["--stopped"]);
+    world.dl(&[MAIN]).exited(0);
+
+    let lines = events(&world);
+    let launch = lines
+        .iter()
+        .find(|line| line["ev"] == "launch")
+        .expect("a launch line");
+    assert_eq!(launch["ws"], MAIN, "{launch}");
+    assert_eq!(launch["cold"], false, "{launch}");
+    assert!(
+        launch["stages"]
+            .as_object()
+            .is_some_and(|stages| stages.contains_key("devpod-up")),
+        "{launch}"
+    );
+}
+
+#[test]
+fn an_up_devpod_refuses_logs_no_launch() {
+    for args in [&[MAIN][..], &[MAIN, "up"][..]] {
+        let world = World::with(&["--stopped", "--fail-up"]);
+        world.dl(args).exited(7);
+
+        let lines = events(&world);
+        assert!(
+            lines.iter().all(|line| line["ev"] != "launch"),
+            "dl {args:?}: {lines:?}"
+        );
+    }
 }

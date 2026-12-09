@@ -10,15 +10,22 @@ use std::io;
 use std::path::Path;
 use std::process;
 
-use devlaunch_core::clients::devpod::{self, ListingUnreadable, NotAListing, NotRun, Workspace};
-use devlaunch_core::clients::devpod_home::RepointFailure;
-use devlaunch_core::clients::gh::{GhEvent, GhUnavailable};
+use devlaunch_core::clients::devpod::{
+    self, AddFailed, EnsureProviderFailed, ListingUnreadable, NotAListing, NotAProviderListing,
+    NotRun, ProviderListUnreadable, Workspace,
+};
+use devlaunch_core::clients::devpod_home::{Damage, DamagedRecord, RepointFailure};
+use devlaunch_core::clients::gh::{
+    GhEvent, GhUnavailable, PullRequestHead, PullRequestState, PullRequestUnavailable,
+};
 use devlaunch_core::clients::git::Failure as GitFailure;
 use devlaunch_core::clients::ssh::{NotRun as SshNotRun, UnsafeRequest};
+use devlaunch_core::clients::{herdr_resume_line, herdr_resume_lines};
 use devlaunch_core::domain::config;
 use devlaunch_core::domain::locks::LockError;
 use devlaunch_core::domain::metadata;
 use devlaunch_core::domain::model::SweepTrouble;
+use devlaunch_core::domain::pull_request::{Malformed as PullRequestMalformed, PullRequestRef};
 use devlaunch_core::domain::workspace_id::{NamePart, UnsafeName};
 use devlaunch_core::domain::workspace_state::NonEmpty;
 use devlaunch_core::domain::xdg;
@@ -30,24 +37,26 @@ use devlaunch_core::flows::claude_profiles;
 use devlaunch_core::flows::completion_cache::CompletionData;
 use devlaunch_core::flows::disk_usage::describe_usage;
 use devlaunch_core::flows::kill::{
-    ContainerRefusal, Containers, Ending, Holding, HostCannot, Marker, NoSignal, Standing, Sweep,
-    TableUnreadable,
+    Cleared, ContainerRefusal, Containers, Ending, Freed, Holding, HostCannot, HostProcess, LetGo,
+    Marker, NoSignal, Released, Standing, StillHeld, Sweep, TableUnreadable,
 };
 use devlaunch_core::flows::launch::{
-    BranchNotNamed, ClaudeProfileProblem, ColdRefused, LaunchAborted, LaunchNotice, LaunchRefusal,
-    NotPrepared, SessionRefused,
+    BranchNotNamed, ClaudeProfileProblem, ColdRefused, DerivedImageKept, LaunchAborted,
+    LaunchNotice, LaunchRefusal, NotPrepared, SessionRefused,
 };
 use devlaunch_core::flows::lifecycle::{
-    Insistence, KeptBecause, LifecycleNotice, NotAdopted, Promotion, PrunePlan, PruneReport,
-    PurgeOutcome, PurgePlan, PurgeStep, ReconcilePlan, RemovalGrounds, RemovalRefused,
-    SweepOccasion, Unlocatable, VolumeRefusal, VolumesKeptBecause,
+    Insistence, KeptBecause, LifecycleNotice, LockKeptBecause, NotAdopted, Promotion, PrunePlan,
+    PruneReport, PurgeOutcome, PurgePlan, PurgeStep, ReconcilePlan, RemoteCheck, RemovalGrounds,
+    RemovalRefused, SweepOccasion, Unlocatable, VolumeRefusal, VolumesKeptBecause,
 };
 use devlaunch_core::flows::listing::{
     self, CloneDisk, LastUsed, SizeCell, Sizes, SourceKind, SweptRepoNote, TableRow, WorkspaceTable,
 };
 use devlaunch_core::flows::migration::{Listing, MigrationReport};
 use devlaunch_core::flows::provision::{BundleFailed, FailureLevel, ProvisionEvent};
+use devlaunch_core::flows::pull_request::Refusal as PullRequestRefusal;
 use devlaunch_core::flows::records::{RecordsNotice, StartupError};
+use devlaunch_core::flows::refresh_stale::{AgentState, Planned, Skip, Tally, Verdict};
 use devlaunch_core::flows::repo_manager::{
     CacheNotice, Cleanup, CloneError, EnsureRepoError, NotRefreshed, Refusal, RefusalReason,
     RemoveTreeError, WrongRepoLock,
@@ -184,6 +193,41 @@ pub(crate) fn claude_profile_lines(rows: &[claude_profiles::ProfileSummary]) -> 
     lines
 }
 
+/// One Claude login a picker can offer: the name `--claude-profile` takes, and its
+/// row of the `dl --claude-profiles` table.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ClaudeProfileOffer {
+    pub name: String,
+    pub label: String,
+}
+
+/// The logins a launch can use, as picker rows, with the table heading above them.
+///
+/// The rows `dl --claude-profiles` draws, in its order and its columns, less the
+/// named profiles with no credential: a launch naming one of those refuses, so a
+/// picker that offered one would offer a refusal. The unnamed `default` login stays
+/// whatever its state, because choosing it passes no flag at all. The shared-account
+/// notes are left off, since a picker has no place for a footnote.
+pub fn claude_profile_offers(
+    rows: &[claude_profiles::ProfileSummary],
+) -> (String, Vec<ClaudeProfileOffer>) {
+    let mut lines = claude_profile_lines(rows).into_iter();
+    let heading = lines.next().unwrap_or_default();
+    let offers = rows
+        .iter()
+        .zip(lines)
+        .filter(|(row, _)| {
+            row.name == claude_profiles::DEFAULT_PROFILE
+                || row.state == claude_profiles::ProfileState::Authed
+        })
+        .map(|(row, label)| ClaudeProfileOffer {
+            name: row.name.clone(),
+            label,
+        })
+        .collect();
+    (heading, offers)
+}
+
 /// The sentence for a listing with no rows at all.
 ///
 /// A real state rather than a defensive branch: no home directory and no
@@ -258,6 +302,116 @@ fn shared_account_notes(rows: &[claude_profiles::ProfileSummary]) -> Vec<String>
         ));
     }
     lines
+}
+
+/// The lines `dl --ls` writes under its table for the workspaces whose container
+/// runs an older image than its reference now names (devlaunch#673).
+///
+/// One line per workspace, in the table's order, and each names the verb that
+/// moves it: a pull moves the reference and nothing else, so a person who reads
+/// the line has to be told that the container did not follow.
+pub(crate) fn stale_image_notes<'a>(
+    stale: impl IntoIterator<Item = (&'a str, &'a str)>,
+) -> Vec<String> {
+    stale
+        .into_iter()
+        .map(|(id, reference)| {
+            format!(
+                "{id} runs an older image than {reference} now names. Run `dl {id} recreate` to move it."
+            )
+        })
+        .collect()
+}
+
+/// What `dl --refresh-stale` says when no workspace is stale.
+pub(crate) const REFRESH_STALE_NOTHING: &str =
+    "No workspace runs an older image than its reference names.";
+
+/// The one line `dl --refresh-stale` says about one stale workspace, before it
+/// acts: that it will recreate it, or that it leaves it alone and why.
+pub(crate) fn refresh_stale_line(planned: &Planned) -> String {
+    let Planned {
+        workspace_id: id,
+        reference,
+        verdict,
+    } = planned;
+    match verdict {
+        Verdict::Refresh => {
+            format!("Refreshing {id}: it runs an older image than {reference} now names.")
+        }
+        Verdict::Skip(Skip::Stopped) => format!(
+            "Skipping {id}: it is stopped, and a refresh starts nothing. \
+             `dl {id} recreate` starts it on the new image."
+        ),
+        Verdict::Skip(skip) => format!(
+            "Skipping {id}: {}. Run `dl {id} recreate` once it is done.",
+            skip_reason(skip)
+        ),
+    }
+}
+
+/// The line `dl --refresh-stale` says when a workspace its plan would refresh
+/// is judged again just before its recreate, and is now to be left alone.
+pub(crate) fn refresh_stale_rejudged_line(id: &str, skip: &Skip) -> String {
+    format!(
+        "Skipping {id} after all, judged again before its recreate: {}. \
+         Run `dl {id} recreate` once it is done.",
+        skip_reason(skip)
+    )
+}
+
+/// Why `dl --refresh-stale` leaves a stale workspace alone, as a clause.
+fn skip_reason(skip: &Skip) -> String {
+    match skip {
+        Skip::LaunchUnderWay => "another dl is launching it".to_owned(),
+        Skip::Stopped => "it is stopped".to_owned(),
+        Skip::LockUnreadable { why } => format!("could not ask its launch lock ({why})"),
+        Skip::ProcessesUnread { why } => {
+            format!("could not read the processes in its container ({why})")
+        }
+        Skip::Building { program, pid } => format!("a build runs in it ({program}, pid {pid})"),
+        Skip::AgentRunsACommand { program, pid } => {
+            format!("an agent runs a command in it ({program}, pid {pid})")
+        }
+        Skip::SessionsUnseen => "an agent runs in it, and this dl is not in a herdr pane, so it \
+                                 cannot see the sessions to start them again"
+            .to_owned(),
+        Skip::HerdrUnanswered => "herdr did not say which panes it has".to_owned(),
+        Skip::Unresumable { pane_id } => {
+            format!("the agent in pane {pane_id} has no saved line to start it again")
+        }
+        Skip::AgentBusy { pane_id, state } => match state {
+            AgentState::Working => format!("the agent in pane {pane_id} is working"),
+            AgentState::Blocked => {
+                format!("the agent in pane {pane_id} waits on a permission prompt")
+            }
+            AgentState::Unknown => {
+                format!("herdr does not know what the agent in pane {pane_id} is doing")
+            }
+            AgentState::Unanswered => {
+                format!("herdr did not say what the agent in pane {pane_id} is doing")
+            }
+        },
+        Skip::SessionsOutsidePanes { running, held } => format!(
+            "{running} agent sessions run in it and herdr's panes hold {held}, so the others \
+             would end with nothing to start them again"
+        ),
+    }
+}
+
+/// The last line of `dl --refresh-stale`.
+pub(crate) fn refresh_stale_summary(tally: Tally) -> String {
+    let Tally {
+        refreshed,
+        skipped,
+        failed,
+    } = tally;
+    let noun = if refreshed == 1 {
+        "workspace"
+    } else {
+        "workspaces"
+    };
+    format!("Refreshed {refreshed} stale {noun}, skipped {skipped}, and {failed} failed.")
 }
 
 /// The lines `dl --ls` writes under its table for the repositories whose last
@@ -455,6 +609,73 @@ pub(crate) const DEVPOD_MISSING: &str = concat!(
     "(pixi/conda installs of devlaunch include it; pip installs do not)."
 );
 
+/// Why the provider guard stood down, in one line.
+///
+/// A warning and never an error, whatever devpod did: the `up` that follows runs
+/// regardless and speaks for itself. The truncations are `listing_refusal`'s, for
+/// the same reason -- a subprocess's stderr is not this process's promise about
+/// how long a line is.
+pub(crate) fn provider_guard_refusal(failure: &EnsureProviderFailed) -> String {
+    let (doing, detail) = match failure {
+        EnsureProviderFailed::ListUnreadable(unreadable) => (
+            "read devpod's provider list",
+            provider_list_detail(unreadable),
+        ),
+        EnsureProviderFailed::AddFailed(AddFailed::NotRun(not_run)) => (
+            "register a devpod provider",
+            not_run_detail("provider add", *not_run),
+        ),
+        EnsureProviderFailed::AddFailed(AddFailed::Refused { exit, stderr }) => (
+            "register a devpod provider",
+            format!(
+                "`devpod provider add docker` exited {}: {}",
+                exit_status(*exit),
+                python_repr(&clipped(stderr.trim(), 200))
+            ),
+        ),
+    };
+    format!(
+        "Could not {doing} ({detail}), so dl left devpod's providers alone. A devpod with \
+         no provider refuses every launch: `devpod provider add docker` registers one."
+    )
+}
+
+/// What went wrong with `devpod provider list`, without the sentence around it.
+fn provider_list_detail(unreadable: &ProviderListUnreadable) -> String {
+    match unreadable {
+        ProviderListUnreadable::NotRun(not_run) => not_run_detail("provider list", *not_run),
+        ProviderListUnreadable::Failed { exit, stderr } => format!(
+            "`devpod provider list` exited {}: {}",
+            exit_status(*exit),
+            python_repr(&clipped(stderr.trim(), 200))
+        ),
+        ProviderListUnreadable::Unreadable(NotAProviderListing::NotJson { output, .. }) => {
+            format!(
+                "devpod's provider listing is not JSON: {}",
+                python_repr(&clipped(output, 120))
+            )
+        }
+        ProviderListUnreadable::Unreadable(NotAProviderListing::NotKeyedByName { kind }) => {
+            format!(
+                "expected devpod to list providers by name, got {}",
+                json_type_name(*kind)
+            )
+        }
+    }
+}
+
+/// The half of a provider-guard line that describes a devpod that never ran.
+fn not_run_detail(call: &str, not_run: NotRun) -> String {
+    match not_run {
+        NotRun::NotInstalled => "devpod is not installed".to_owned(),
+        NotRun::TimedOut => format!("`devpod {call}` did not answer in time"),
+        NotRun::Blocked(failure) => format!(
+            "`devpod {call}` could not be run ({})",
+            os_error_phrase(&failure)
+        ),
+    }
+}
+
 /// Why the workspace list could not be read, in one line.
 ///
 /// The `error: ` prefix and the truncations are Python's: 200 characters of a
@@ -523,21 +744,25 @@ pub(crate) fn devpod_not_run(call: &str, refused: &NotRun) -> String {
 ///
 /// Printed while the command is still running, which is the only time it is worth
 /// anything: this is the one failure with no downstream to report it, because
-/// devpod's acquire returns when the holder dies and not before. Somebody watching
-/// the five-second line repeat has two choices, wait or intervene, and until now
-/// dl said nothing about either.
+/// devpod's acquire returns when the holder dies and not before.
 ///
-/// **It names another terminal**, because this one is busy holding the command the
-/// advice is about, and Ctrl-C is the alternative it saves people from finding on
-/// their own. `word` is the verb that was typed, so a `--rm` firing at the end of a
-/// session offers the same `kill` the `rm` verb does rather than a word that is not
-/// on the line.
-pub(crate) fn delete_blocked(workspace_id: &str, word: &str) -> String {
-    format!(
-        "dl: devpod is waiting for another process to let go of {workspace_id}, and it will wait \
-         for as long as that takes. In another terminal, 'dl {workspace_id} kill' clears whatever \
-         is holding it and deletes it. (This {word} is still waiting.)"
-    )
+/// **The launch's own sentence**, because the delete now does what the launch does
+/// about it (devlaunch#602): it sweeps the lock, and [`delete_swept`] says how that
+/// went. The line used to tell the reader to run `'dl <ws> kill'` in another
+/// terminal, which is advice to do by hand what dl is about to do unasked, and
+/// `kill` was the only way out of an `rm` behind an orphaned `devpod up`.
+pub(crate) fn delete_blocked(workspace_id: &str) -> String {
+    launch_notice(&LaunchNotice::UpBlockedOnTheLock {
+        workspace_id: workspace_id.to_owned(),
+    })
+    .unwrap_or_default()
+}
+
+/// How a blocked delete's own sweep of devpod's lock ended: the launch's report,
+/// [`swept_the_lock`], ending with where *this delete* stands. `word` is the verb
+/// that was typed, so a `--rm` at the end of a session is not called an `rm`.
+pub(crate) fn delete_swept(workspace_id: &str, word: &str, released: &Released) -> String {
+    swept_the_lock(workspace_id, released, Waiter::Delete(word))
 }
 
 /// The delete that was still running when its deadline ran out.
@@ -965,9 +1190,10 @@ pub(crate) fn metadata_error(error: &metadata::MetadataError) -> String {
 
 /// Why a lock could not be taken, naming the lock it is about.
 ///
-/// The three steps stay apart because they are fixed in three different places: a
-/// parent directory that cannot be made, a lock file that cannot be opened, and an
-/// `flock` that failed for a reason other than somebody else holding it.
+/// The steps stay apart because they are fixed in different places: a parent
+/// directory that cannot be made, a lock file that cannot be opened, an `flock`
+/// that failed for a reason other than somebody else holding it, and a file that
+/// kept being replaced under the run trying to take it.
 pub(crate) fn lock_refusal(error: &LockError, lock: &str) -> String {
     match error {
         LockError::CreateParent { path, failure } => format!(
@@ -984,6 +1210,13 @@ pub(crate) fn lock_refusal(error: &LockError, lock: &str) -> String {
             "could not take {lock} {} ({})",
             path.display(),
             failure.message
+        ),
+        // Nothing failed, so there is no OS message to quote and no step to name.
+        // What went wrong is that something else keeps unlinking the file, which
+        // is why the line says so rather than blaming a syscall.
+        LockError::Superseded { path, attempts } => format!(
+            "gave up taking {lock} {}: something replaced it {attempts} times",
+            path.display()
         ),
     }
 }
@@ -1015,6 +1248,42 @@ fn lifecycle_notice(notice: &LifecycleNotice) -> Option<String> {
             occasion,
             refusal,
         } => volumes_not_removed(workspace_id, *occasion, refusal),
+        LifecycleNotice::LeftoverContainersRemoved {
+            workspace_id,
+            names,
+        } => leftovers_removed(workspace_id, names),
+        LifecycleNotice::LeftoverContainersNotListed {
+            workspace_id,
+            reason,
+        } => leftovers_not_listed(workspace_id, reason),
+        LifecycleNotice::LeftoverContainersNotRemoved {
+            workspace_id,
+            names,
+            reason,
+        } => leftovers_not_removed(workspace_id, names, reason),
+        LifecycleNotice::WorkspaceVolumesRemoved {
+            workspace_id,
+            names,
+        } => format!(
+            "Removed Docker volumes only {workspace_id} used: {}",
+            joined(names, ", ")
+        ),
+        LifecycleNotice::WorkspaceVolumeNotRemoved {
+            workspace_id,
+            name,
+            reason,
+        } => format!(
+            "Could not remove Docker volume {name} of {workspace_id} ({reason}). Remove it \
+             with: docker volume rm {name}"
+        ),
+        LifecycleNotice::WorkspaceVolumeInUse { workspace_id, name } => format!(
+            "Kept Docker volume {name} of {workspace_id}: another container still uses it. \
+             Find it with: docker ps -a --filter volume={name}"
+        ),
+        LifecycleNotice::WorkspaceVolumesNotRead {
+            workspace_id,
+            reason,
+        } => format!("Could not read which Docker volumes {workspace_id} used: {reason}"),
         LifecycleNotice::RecordNotDropped { path, refusal } => {
             format!(
                 "Could not drop the record for {}: {}",
@@ -1033,9 +1302,45 @@ fn lifecycle_notice(notice: &LifecycleNotice) -> Option<String> {
              this build derives '{derived}'"
         ),
         LifecycleNotice::Removing { workspace_id } => removing(workspace_id),
+        LifecycleNotice::CheckingRemote { workspace_id } => {
+            format!("Checking whether {workspace_id}'s unpushed commits are on the remote...")
+        }
         LifecycleNotice::RemovingOverWork { refusal } => removing_over_work(refusal),
         LifecycleNotice::Cache(cache) => return cache_notice(cache),
     })
+}
+
+/// The line for containers a forgotten workspace left behind, removed. Shared by
+/// `rm` and the launch, which find the same leftovers at two different times.
+fn leftovers_removed(workspace_id: &str, names: &NonEmpty<String>) -> String {
+    format!(
+        "Removed containers {workspace_id} left behind: {}",
+        joined(names, ", ")
+    )
+}
+
+/// The line for a docker that would not list containers, so leftovers were not
+/// looked for.
+fn leftovers_not_listed(workspace_id: &str, reason: &str) -> String {
+    format!("Could not check for containers {workspace_id} left behind: {reason}")
+}
+
+/// The line for leftovers docker would not remove, with the command that does
+/// it by hand.
+fn leftovers_not_removed(workspace_id: &str, names: &NonEmpty<String>, reason: &str) -> String {
+    format!(
+        "Containers {workspace_id} left behind are still here ({reason}). Remove them with: \
+         docker rm -f {}",
+        joined(names, " ")
+    )
+}
+
+fn joined(names: &NonEmpty<String>, separator: &str) -> String {
+    names
+        .iter()
+        .map(String::as_str)
+        .collect::<Vec<_>>()
+        .join(separator)
 }
 
 /// One storage-flow notice, in the words the module that logged it used.
@@ -1310,24 +1615,34 @@ pub(crate) fn unsafe_name(refused: &UnsafeName) -> String {
 
 /// Why `dl <ws> rm` will not delete this workspace, and the way past it.
 ///
-/// `spec` is the target *as the user typed it*, because the sentence ends in a
-/// command they can run: a refusal that echoed the resolved id would print a line
-/// that works, but not the line they typed.
+/// `typed` is the command *as the user typed it*, after the `dl` and before any
+/// `--force`, because the sentence ends in a command they can run: a refusal that
+/// echoed the resolved id would print a line that works, but not the line they
+/// typed.
 ///
-/// `word` is the verb, for the same reason and one more. `rm` and `rme` refuse
+/// The verb is in it for the same reason and one more. `rm` and `rme` refuse
 /// identically, and the way past is `--force` on whichever was typed — so a line
 /// that always said `rm --force` would answer an `rme` by sending the reader back
 /// to the two-step `rme` exists to collapse: delete, wait, then close the tab by
-/// hand. Both words are offered the way past *they* asked for.
-pub(crate) fn removal_refusal(refused: &RemovalRefused, spec: &str, word: &str) -> String {
+/// hand. Both words are offered the way past *they* asked for. `rmt` takes no
+/// workspace, so its way past is `dl rmt --force` and not the id with the verb
+/// after it, which the grammar refuses.
+///
+/// Where the remote could not be asked (devlaunch#638), a sentence says so
+/// between the finding and the way past, because it changes what the finding
+/// means: the count is as of the clone's last fetch, and some of it may already be
+/// on the remote. A refusal the remote was asked about, or was never going to be,
+/// reads exactly as it did before there was a fetch.
+pub(crate) fn removal_refusal(refused: &RemovalRefused, typed: &str) -> String {
     let workspace_id = &refused.workspace_id;
-    match &refused.because {
-        RemovalGrounds::WouldLose(holds) => format!(
-            "{workspace_id} holds {holds}. Push or commit it, or run: dl {spec} {word} --force"
+    let (finding, way_past) = match &refused.because {
+        RemovalGrounds::WouldLose(holds) => (
+            format!("{workspace_id} holds {holds}."),
+            "Push or commit it",
         ),
-        RemovalGrounds::CouldNotTell(blank) => format!(
-            "{workspace_id}: {blank}. devlaunch will not delete a clone it cannot check. Look \
-             at it, or run: dl {spec} {word} --force"
+        RemovalGrounds::CouldNotTell(blank) => (
+            format!("{workspace_id}: {blank}. devlaunch will not delete a clone it cannot check."),
+            "Look at it",
         ),
         // Both at once -- a dirty tree beside a refused probe, or a nested
         // worktree's loss beside a lock. Saying one would be telling half the
@@ -1335,11 +1650,31 @@ pub(crate) fn removal_refusal(refused: &RemovalRefused, spec: &str, word: &str) 
         RemovalGrounds::BothAtOnce {
             would_lose: holds,
             could_not_tell: blank,
-        } => format!(
-            "{workspace_id} holds {holds}, and {blank}. devlaunch will not delete a clone it \
-             cannot check. Push or commit it, look at it, or run: dl {spec} {word} --force"
+        } => (
+            format!(
+                "{workspace_id} holds {holds}, and {blank}. devlaunch will not delete a clone \
+                 it cannot check."
+            ),
+            "Push or commit it, look at it",
         ),
-    }
+    };
+    let remote = match &refused.remote {
+        RemoteCheck::NotAsked | RemoteCheck::Fetched => String::new(),
+        // git's first line only. It is the one that names the cause: the rest of
+        // what a failed fetch prints is `Could not read from remote repository`
+        // and a paragraph of advice, the same for every cause, which in the middle
+        // of a one-line refusal is noise. Core carries all of it.
+        RemoteCheck::Unreachable { reason } => format!(
+            " devlaunch could not reach the remote to check ({}), so the unpushed count is as \
+             of the clone's last fetch.",
+            reason
+                .lines()
+                .map(str::trim)
+                .find(|line| !line.is_empty())
+                .unwrap_or("no reason given")
+        ),
+    };
+    format!("{finding}{remote} {way_past}, or run: dl {typed} --force")
 }
 
 /// `--rm`, at the moment the session has ended and the removal begins.
@@ -1493,9 +1828,11 @@ pub(crate) fn hanging_up(parent: i32) -> String {
 /// as the cause, because it is not the only one: `setsid` sets no `SIG_IGN` and does
 /// not reach this, but a wrapper script or a supervisor that disarmed the signal
 /// does, and a sentence naming the wrong tool is worse than one naming none.
-pub(crate) fn hangup_disarmed() -> String {
-    "rme: SIGHUP was already ignored when dl started, so the shell stays. The removal is done."
-        .to_owned()
+pub(crate) fn hangup_disarmed(word: &str) -> String {
+    format!(
+        "{word}: SIGHUP was already ignored when dl started, so the shell stays. The removal is \
+         done."
+    )
 }
 
 /// `rme` on a run whose parent has already gone: the removal happened, the hangup
@@ -1504,10 +1841,11 @@ pub(crate) fn hangup_disarmed() -> String {
 /// Says the removal is done, because this is the one `rme` line printed *instead*
 /// of the signal rather than beside it, and a sentence that only said what did not
 /// happen would read like a failed delete.
-pub(crate) fn nothing_to_hang_up() -> String {
-    "rme: dl's parent process has already gone, so there is no shell to hang up. The removal is \
-     done."
-        .to_owned()
+pub(crate) fn nothing_to_hang_up(word: &str) -> String {
+    format!(
+        "{word}: dl's parent process has already gone, so there is no shell to hang up. The \
+         removal is done."
+    )
 }
 
 /// `rme` whose signal was refused: a parent that exited in the meantime, or one
@@ -1516,8 +1854,8 @@ pub(crate) fn nothing_to_hang_up() -> String {
 /// The removal is named for [`nothing_to_hang_up`]'s reason, and the OS error is
 /// quoted because the two causes are told apart by nothing else — a terminal left
 /// standing looks the same either way.
-pub(crate) fn could_not_hang_up(parent: i32, why: &str) -> String {
-    format!("rme: could not hang up pid {parent} ({why}). The removal is done.")
+pub(crate) fn could_not_hang_up(word: &str, parent: i32, why: &str) -> String {
+    format!("{word}: could not hang up pid {parent} ({why}). The removal is done.")
 }
 
 /// Whether the delete that was refused had `kill`'s sweep standing in front of it.
@@ -1577,6 +1915,47 @@ pub(crate) fn id_collision(workspace_id: &str, spec: &str, held_by: &str) -> Str
          other's checkout and 'dl <ws> rm' on either would delete work the other still owns. \
          Rename one of the two branches and launch it again."
     )
+}
+
+// ---------------------------------------------------------------------------
+// dl rmt
+// ---------------------------------------------------------------------------
+
+pub(crate) fn rmt_outside_herdr() -> String {
+    "dl rmt removes the workspace a herdr tab is named after, and this shell is not in a \
+     herdr tab (HERDR_TAB_ID is not set). Use 'dl <workspace> rm' or 'dl rm'."
+        .to_owned()
+}
+
+pub(crate) fn rmt_tab_unanswered(tab_id: &str) -> String {
+    format!(
+        "herdr did not say what tab {tab_id} is called, so dl rmt has no workspace to remove. \
+         Use 'dl <workspace> rm' or 'dl rm'."
+    )
+}
+
+pub(crate) fn rmt_names_nothing(label: &str) -> String {
+    format!(
+        "This tab is named '{label}', and no workspace devpod lists has that name. Use 'dl \
+         <workspace> rm' or 'dl rm'."
+    )
+}
+
+/// The ids and not a picker: the person wanted to skip the picker, and any one of
+/// these is a line to type.
+pub(crate) fn rmt_names_several(label: &str, workspace_ids: &[String]) -> String {
+    format!(
+        "This tab is named '{label}', and {} workspaces have that name: {}. Use 'dl \
+         <workspace> rm' with one of them.",
+        workspace_ids.len(),
+        workspace_ids.join(", ")
+    )
+}
+
+/// Said before the guard decides, so the id this tab led to is on screen first and
+/// the line is true whether the removal goes ahead or is refused.
+pub(crate) fn rmt_removing(label: &str, workspace_id: &str) -> String {
+    format!("This tab is named '{label}', which is workspace {workspace_id}.")
 }
 
 pub(crate) fn unknown_workspace(target: &str) -> String {
@@ -1781,6 +2160,196 @@ pub(crate) fn kill_delete_withheld(workspace_id: &str) -> String {
     )
 }
 
+/// How a blocked launch's or delete's own sweep of devpod's lock ended
+/// (devlaunch#602).
+///
+/// One line, because a notice is one line, and the whole of the report `dl <ws>
+/// kill` spreads over several has to fit in it. What survives the compression is
+/// what [`killed`] argues for keeping: **the pid and the command line**, per
+/// process. Somebody reading this is looking at a launch that just killed
+/// something on their behalf, and "cleared 1 process" asks them to go and work
+/// out what it was, from a process that no longer exists.
+///
+/// **Every arm ends by saying where the [`Waiter`] now stands**, which is the one
+/// thing the reader cannot see for themselves: the terminal is still sitting in
+/// the same `devpod up` or `devpod delete`, and whether that is about to finish or about to wait
+/// forever is exactly what this is for.
+///
+/// The match is over [`Freed`] rather than over the two halves of [`Release`]
+/// separately, and that is the fix for a defect this function had: it tested
+/// "did anything let go" alone, so a sweep that cleared one orphan and failed to
+/// kill a second said the lock was free and dropped the survivor from the
+/// report. `Freed` answers both questions at once, and its arms are the four
+/// sentences.
+fn swept_the_lock(workspace_id: &str, released: &Released, waiter: Waiter<'_>) -> String {
+    let (noun, call) = match waiter {
+        Waiter::Launch => ("launch", "devpod up"),
+        Waiter::Delete(word) => (word, "devpod delete"),
+    };
+    let release = match released {
+        // The sweep never ran. The reason is `kill`'s own, shared through
+        // `cannot_sweep` so the two verbs cannot describe one broken host
+        // differently; the frame round it is the waiter's, because it has not
+        // failed and is about to go on waiting in its own devpod call.
+        Released::Unavailable(cannot) => {
+            return format!(
+                "dl: {}, so nothing was cleared and this {noun} is still waiting.",
+                cannot_sweep(cannot)
+            );
+        }
+        Released::Swept(release) => release,
+    };
+    match release.freed() {
+        // The good ending, and the one the whole ticket is for. It says the call
+        // carries on rather than telling anybody to run it again, because the
+        // blocked call is still running and takes the flock itself: devpod's
+        // acquire is a poll behind that five-second line.
+        Freed::Entirely { cleared } => format!(
+            "dl: cleared what was holding {workspace_id}, and nothing was waiting on it — {}. \
+             This {noun}'s own {call} takes the lock from here.",
+            named(cleared.iter().copied().map(cleared_line))
+        ),
+        // Half of it. Both halves are said and neither is allowed to imply the
+        // other: what went is named because dl killed it, and what stayed is
+        // named because it is the reason the terminal has not moved.
+        Freed::Partly {
+            cleared,
+            still_held,
+        } => format!(
+            "dl: cleared {} from {workspace_id}, and {}, so this {noun} is still waiting.{}",
+            named(cleared.iter().copied().map(cleared_line)),
+            what_is_left(&still_held),
+            what_is_left_to_do(workspace_id, &still_held, waiter),
+        ),
+        // Nothing was dl's to take. Which of the three sentences is a match on
+        // `StillHeld` rather than a fold to `bool` over the holders: a spared
+        // build beside an unstoppable orphan is both findings, and asking
+        // `any_attended` reported it as only the first.
+        Freed::Nothing { still_held } => format!(
+            "dl: {workspace_id} {}. This {noun} is still waiting.{}",
+            what_is_left(&still_held),
+            what_is_left_to_do(workspace_id, &still_held, waiter),
+        ),
+        // The sweep looked and found no holder. A finding rather than a failure,
+        // and the one that says the wait is not an orphan and not dl's to clear.
+        Freed::NothingHeldIt => format!(
+            "dl: nothing on this host is holding {workspace_id}, so whatever devpod is waiting \
+             on is out of dl's reach. This {noun} is still waiting."
+        ),
+    }
+}
+
+/// Who is waiting behind the lock a sweep was run for: what the sweep's report
+/// ends by saying is still waiting, and which devpod call takes the lock next.
+#[derive(Clone, Copy)]
+enum Waiter<'a> {
+    /// A launch, in its `devpod up`.
+    Launch,
+    /// A delete, in its `devpod delete`, named by the verb that was typed.
+    Delete(&'a str),
+}
+
+/// What a release left holding the workspace, as one clause.
+///
+/// Total over [`StillHeld`], so the mixed case has a sentence of its own instead
+/// of borrowing the attended one and burying the orphan inside it.
+fn what_is_left(still_held: &StillHeld<'_>) -> String {
+    let waiting_on = |attended: &NonEmpty<&HostProcess>| {
+        format!(
+            "is held by work somebody is still waiting on, which dl will not interrupt — {}",
+            named(attended.iter().copied().map(process_named))
+        )
+    };
+    let could_not_stop = |unstoppable: &NonEmpty<&HostProcess>| {
+        format!(
+            "is still held by {}, which dl signalled and could not stop — almost certainly \
+             another user's",
+            named(unstoppable.iter().copied().map(process_named))
+        )
+    };
+    match still_held {
+        StillHeld::Attended(attended) => waiting_on(attended),
+        StillHeld::Unstoppable(unstoppable) => could_not_stop(unstoppable),
+        StillHeld::Both {
+            attended,
+            unstoppable,
+        } => format!(
+            "{}, and {}",
+            waiting_on(attended),
+            could_not_stop(unstoppable)
+        ),
+    }
+}
+
+/// What the reader can do about what dl would not or could not clear.
+///
+/// devlaunch#602 item 2: "If every holder is `Attended`, there is nothing to
+/// heal: keep today's notice and today's wait, which are right for that case."
+/// The wait is kept upstream of here. This is the notice half, and it is the
+/// half that went missing: devlaunch#601's line named `dl <ws> kill` as the way
+/// out, this branch took that out of the *blocked* notice because dl now does it
+/// unasked, and in these arms it explicitly does not -- so the reader was left
+/// waiting with no command at all.
+///
+/// The two arms need different answers, which is why it is not one sentence.
+/// Against a spared build, a launch is told the `kill` and what it costs, because
+/// the build is somebody else's and `kill` deletes the workspace under it. A
+/// delete is not: `kill` spares that same build and then withholds its own
+/// delete, so the only way past it is the build ending, from the terminal of
+/// whoever started it, after which this delete goes on. Against an orphan that sat through SIGKILL, `kill` would fail
+/// exactly as this sweep just did, for the same reason -- it is another user's
+/// and dl has no privilege to add -- so naming it would send the reader round
+/// the same loop.
+fn what_is_left_to_do(
+    workspace_id: &str,
+    still_held: &StillHeld<'_>,
+    waiter: Waiter<'_>,
+) -> String {
+    let end_the_build = match waiter {
+        Waiter::Launch => format!(
+            " If that build is not wanted, 'dl {workspace_id} kill' ends it and deletes the \
+                     workspace."
+        ),
+        Waiter::Delete(word) => format!(
+            " If that build is not wanted, stop it in its own terminal, and this {word} deletes \
+             the workspace once it lets go."
+        ),
+    };
+    let not_ours = " Only whoever owns that process, or root, can end it.";
+    match still_held {
+        StillHeld::Attended(_) => end_the_build,
+        StillHeld::Unstoppable(_) => not_ours.to_owned(),
+        StillHeld::Both { .. } => format!("{end_the_build}{not_ours}"),
+    }
+}
+
+/// One holder the sweep took off the workspace.
+///
+/// Total over [`LetGo`], which is [`Ending`] without the arm that did not let go:
+/// there is no "still running after SIGKILL" to phrase here, because [`Freed`]
+/// cannot put one in this list.
+fn cleared_line(cleared: Cleared<'_>) -> String {
+    let how = match cleared.how {
+        LetGo::Terminated => "SIGTERM",
+        LetGo::Killed => "SIGKILL",
+    };
+    format!(
+        "{} ({how}): {}",
+        cleared.process.pid, cleared.process.command
+    )
+}
+
+/// One holder left standing, named as [`killed`] names it.
+fn process_named(process: &HostProcess) -> String {
+    format!("{} ({})", process.pid, process.command)
+}
+
+/// Several processes on one line, in the order the sweep reported them.
+fn named(processes: impl Iterator<Item = String>) -> String {
+    let named: Vec<String> = processes.collect();
+    named.join("; ")
+}
+
 /// A host `dl <ws> kill` cannot work on, and which tool is missing.
 ///
 /// Its own sentence rather than an empty sweep, because the two would look alike
@@ -1788,32 +2357,53 @@ pub(crate) fn kill_delete_withheld(workspace_id: &str) -> String {
 /// is holding the workspace, it has failed to look.
 pub(crate) fn kill_unavailable(cannot: &HostCannot) -> String {
     match cannot {
+        // `kill`'s own opening, kept: its reader typed the verb, so naming it is
+        // what tells them which of their commands could not run.
         HostCannot::ReadItsProcessTable(TableUnreadable::NoPs) => {
             "error: `dl <workspace> kill` reads the host's process table with `ps`, and this \
              host has none"
                 .to_owned()
+        }
+        other => format!("error: {}", cannot_sweep(other)),
+    }
+}
+
+/// Why a sweep could not run on this host, with no verb and no severity on it.
+///
+/// The two callers agree about the host and disagree about everything round it.
+/// `dl <ws> kill` has failed and says `error:`; a launch that could not sweep has
+/// not failed -- it goes on waiting in the `devpod up` it was already in, and
+/// most of the time that `up` then builds and drops the reader in a shell. It
+/// reached for `kill_unavailable` wholesale at first, and printed `error:` on a
+/// launch that was about to succeed, over the name of a command its reader had
+/// not run and that devlaunch#602 is the change that stopped advising.
+///
+/// Sharing the reason and not the frame is what keeps the two from describing
+/// one broken host two different ways, which is what the wholesale reuse was for.
+fn cannot_sweep(cannot: &HostCannot) -> String {
+    match cannot {
+        HostCannot::ReadItsProcessTable(TableUnreadable::NoPs) => {
+            "reading the host's process table needs `ps`, and this host has none".to_owned()
         }
         HostCannot::ReadItsProcessTable(TableUnreadable::Refused { exit, stderr }) => {
             let said = match stderr.trim() {
                 "" => format!("it exited {}", exit_status(*exit)),
                 said => said.to_owned(),
             };
-            format!("error: `ps` would not read this host's process table: {said}")
+            format!("`ps` would not read this host's process table: {said}")
         }
-        HostCannot::ReadItsProcessTable(TableUnreadable::NotStarted(failure)) => format!(
-            "error: `ps` could not be run ({})",
-            os_error_phrase(failure)
-        ),
+        HostCannot::ReadItsProcessTable(TableUnreadable::NotStarted(failure)) => {
+            format!("`ps` could not be run ({})", os_error_phrase(failure))
+        }
         HostCannot::SendASignal(NoSignal::NoKillHere) => {
-            "error: something is holding this workspace and this host has no `kill` to signal \
-             it with"
+            "something is holding this workspace and this host has no `kill` to signal it with"
                 .to_owned()
         }
         // Its own sentence, because the one above sends its reader looking for a
         // program that is already installed. A `kill` the OS would not start is a
         // fact about this run, not about the machine's toolchain.
         HostCannot::SendASignal(NoSignal::NotRun(failure)) => format!(
-            "error: something is holding this workspace and `kill` could not be run ({})",
+            "something is holding this workspace and `kill` could not be run ({})",
             os_error_phrase(failure)
         ),
     }
@@ -2067,7 +2657,7 @@ pub(crate) fn report_refusals<'a>(
     lines.push("Usually this means a container wrote them as a different user, and:".to_owned());
     // Quoted: these paths descend from $XDG_CACHE_HOME or $HOME, and a space in one
     // turns a pasted `sudo rm -rf` into two targets, the first of them wrong. The
-    // crate's one quoter does it, the same one `aid` builds its `dl` command line
+    // crate's one quoter does it, the same one `dla` builds its `dl` command line
     // with — a private copy here would be a third spelling of `shlex.quote` to keep
     // true.
     let by_hand: Vec<String> = remove_by_hand
@@ -2170,6 +2760,17 @@ pub(crate) fn prune_plan_lines(plan: &PrunePlan) -> Vec<String> {
         lines.push(format!(
             "Dropping {} record(s) of directories already gone.",
             plan.stale_records().len()
+        ));
+        lines.push(String::new());
+    }
+    if !plan.reclaiming_locks().is_empty() {
+        // A count and not the names, which is the opposite of the volumes above and
+        // for the reason they are named: a volume that still matters is data loss,
+        // and a launch lock is an empty file that the next launch of that workspace
+        // makes again. What is worth reading here is how many there were.
+        lines.push(format!(
+            "Reclaiming the launch locks of {} workspace(s) devpod no longer lists.",
+            plan.reclaiming_locks().len()
         ));
         lines.push(String::new());
     }
@@ -2295,8 +2896,8 @@ fn worktree_plan_lines(sweep: &WorktreeSweep) -> Vec<String> {
         // anything dl inferred from a directory name.
         lines.push(
             "A regenerable subtree is one whose creator wrote a CACHEDIR.TAG into it and \
-             whose lockfile is still beside it; putting one back is one command and no \
-             network beyond the shared package cache."
+             whose lockfile and manifest are still beside it; putting one back is one \
+             command and no network beyond the shared package cache."
                 .to_owned(),
         );
     }
@@ -2493,6 +3094,32 @@ pub(crate) fn prune_report_lines(report: &PruneReport) -> Vec<String> {
             }
         });
     }
+    if !report.locks_reclaimed.is_empty() {
+        lines.push(format!(
+            "Reclaimed the launch locks of {} workspace(s) devpod no longer lists.",
+            report.locks_reclaimed.len()
+        ));
+    }
+    for kept in &report.locks_kept {
+        lines.push(match &kept.because {
+            LockKeptBecause::ListedAgain => format!(
+                "Left the launch lock of {}: devpod lists that workspace again. That was not \
+                 so when the plan above was printed.",
+                kept.workspace_id
+            ),
+            // Not phrased as a failure, because it is not one: the lock is doing
+            // its job and this run declined to take it away from somebody. The
+            // next prune finds it free.
+            LockKeptBecause::Held => format!(
+                "Left the launch lock of {}: a launch of that workspace is holding it.",
+                kept.workspace_id
+            ),
+            LockKeptBecause::Refused(failure) => format!(
+                "Left the launch lock of {}: {}.",
+                kept.workspace_id, failure.message
+            ),
+        });
+    }
     if !report.refused.is_empty() {
         let by_hand: Vec<std::path::PathBuf> = report
             .refused
@@ -2592,6 +3219,48 @@ fn not_adopted(because: &NotAdopted) -> String {
     }
 }
 
+/// dl's one line about a devpod record devpod cannot load (devlaunch#705).
+///
+/// It names the workspace, what is wrong with its record, and the way out.
+/// devpod's own warning says none of the last, and repeats on every call, which
+/// is why dl drops it and says this once. The way out is removing the directory,
+/// because devpod 0.26.1 cannot: `devpod delete --force <id>` answers that the
+/// workspace is not found and leaves the record where it is (measured). The path
+/// is quoted with the crate's one quoter, so a pasted line removes one directory.
+pub(crate) fn damaged_devpod_record(record: &DamagedRecord) -> String {
+    let what = match &record.damage {
+        Damage::Empty => "is empty".to_owned(),
+        Damage::NotJson { reason } => format!("is not JSON ({reason})"),
+        Damage::NotAnObject { kind } => {
+            format!("holds a JSON {}, not an object", json_kind_word(*kind))
+        }
+    };
+    let dir = record
+        .path
+        .parent()
+        .unwrap_or(&record.path)
+        .display()
+        .to_string();
+    format!(
+        "dl: devpod's record of workspace {} {what}, so devpod cannot load it and warns \
+         about it on every call. 'devpod delete' cannot remove it; clear it with: rm -r {}",
+        record.workspace_id,
+        shell::quote(&dir)
+    )
+}
+
+/// A JSON kind as a sentence names it, with its article's noun.
+fn json_kind_word(kind: JsonKind) -> &'static str {
+    match kind {
+        JsonKind::Null => "null",
+        JsonKind::Bool => "boolean",
+        JsonKind::Number => "number",
+        JsonKind::String => "string",
+        JsonKind::Array => "array",
+        JsonKind::Object => "object",
+    }
+}
+
 /// Why one devpod record could not be re-pointed.
 pub(crate) fn repoint_failure(failure: &RepointFailure) -> String {
     match failure {
@@ -2648,6 +3317,73 @@ pub(crate) fn launch_notice(notice: &LaunchNotice) -> Option<String> {
             format!("Workspace {workspace_id} was brought up by another dl run.")
         }
 
+        // --- the devpod provider (no Python line)
+        //
+        // info for the registration and warning for the failure, and both name the
+        // command by hand, because the whole point of the pair is that the reader
+        // now knows a provider is a thing devpod has and how to look at it. The
+        // registration line is not an apology: it reports a change made to devpod's
+        // configuration on the user's behalf, which is worth one line however
+        // ordinary it is.
+        LaunchNotice::ProviderRegistered { name } => format!(
+            "devpod had no provider registered, so dl added `{name}` and devpod made it \
+             the default. `devpod provider list` shows it; `devpod provider add <other>` \
+             changes it."
+        ),
+        LaunchNotice::ProviderGuardFailed(failure) => provider_guard_refusal(failure),
+
+        // --- the ssh-agent (info; no Python line)
+        //
+        // Same shape as the dotfiles line below and next to it on the terminal:
+        // which question was asked (the variable), what the answer means for this
+        // workspace, what still works, and the one thing that changes it. No
+        // `recreate` advice, because whether a later agent reaches a running
+        // workspace depends on how its devcontainer forwards it, and this line is
+        // said for every repo.
+        LaunchNotice::NoSshAgent { named: None } => "ssh-agent: none on this host \
+             (SSH_AUTH_SOCK is unset), so this workspace has no SSH key to push with. \
+             GitHub still works over HTTPS with the forwarded gh token. Start an agent \
+             and export SSH_AUTH_SOCK to change that."
+            .to_owned(),
+        LaunchNotice::NoSshAgent { named: Some(path) } => format!(
+            "ssh-agent: SSH_AUTH_SOCK names {path}, which is not a socket, so this \
+             workspace has no SSH key to push with. GitHub still works over HTTPS with \
+             the forwarded gh token. Start an agent and export SSH_AUTH_SOCK to change \
+             that."
+        ),
+
+        // --- a devcontainer's demands on this machine (warning; no Python line)
+        //
+        // Both name the repo rather than dl as the thing making the demand, which
+        // is the fact the reader is missing: devpod's own line reads as dl having
+        // broken, and what has actually happened is that a manifest asked this
+        // machine for something it does not have. Both say what to do, and neither
+        // offers to do it: creating paths in someone's home directory because a
+        // third-party repo listed them is not dl's to decide.
+        LaunchNotice::MountSourceMissing { path } => format!(
+            "This repo's devcontainer.json mounts {path} from your machine, and it is not \
+             there, so the container cannot be created. Create it and launch again. dl does \
+             not create host paths a repo asks for."
+        ),
+        LaunchNotice::MountSourceEmpty => "This repo's devcontainer.json mounts a host path \
+             named by an environment variable that is not set here, so the mount had no \
+             source and the container cannot be created. Look for `${localEnv:` in its \
+             .devcontainer/devcontainer.json and set the variable it names."
+            .to_owned(),
+        LaunchNotice::LeftoverContainersRemoved {
+            workspace_id,
+            names,
+        } => leftovers_removed(workspace_id, names),
+        LaunchNotice::LeftoverContainersNotListed {
+            workspace_id,
+            reason,
+        } => leftovers_not_listed(workspace_id, reason),
+        LaunchNotice::LeftoverContainersNotRemoved {
+            workspace_id,
+            names,
+            reason,
+        } => leftovers_not_removed(workspace_id, names, reason),
+
         // --- the dotfiles (info; devlaunch#560, no Python line)
         //
         // Both arms name where the setting comes from, because that is the half
@@ -2668,7 +3404,7 @@ pub(crate) fn launch_notice(notice: &LaunchNotice) -> Option<String> {
         }
         LaunchNotice::DotfilesNotConfigured => "dotfiles: none set in devpod context options, so \
                                                 this up asked for none. 'devpod context \
-                                                set-options DOTFILES_URL=<repo>' is the only \
+                                                set-options -o DOTFILES_URL=<repo>' is the only \
                                                 place dl reads it from."
             .to_owned(),
 
@@ -2683,6 +3419,20 @@ pub(crate) fn launch_notice(notice: &LaunchNotice) -> Option<String> {
              host's to forward into, so `claude` runs as whichever account that configuration \
              holds. A workspace that predates the check picks it up after one `up`.",
             python_repr(name)
+        ),
+
+        LaunchNotice::CodexStageMissing { workspace_id } => format!(
+            "Workspace {workspace_id} was set up without codex, so this launch installs it \
+             before starting the agent. This costs one round trip once; later codex launches \
+             of this workspace are warm."
+        ),
+
+        LaunchNotice::CodexCredentialUnreadable { path } => format!(
+            "Found no Codex access token in {}, so `codex` starts in this workspace without the \
+             host's login and will ask for one. `codex login` on the host rewrites the file; a \
+             host signed in with an API key rather than a ChatGPT account has nothing here to \
+             forward.",
+            python_repr(path)
         ),
 
         // --- the session (warning at 3845, info at 3864/3891, debug at 3875)
@@ -2764,6 +3514,11 @@ pub(crate) fn launch_notice(notice: &LaunchNotice) -> Option<String> {
              for its create, so attaching to it would land as root in a container whose setup \
              did not run. Bringing it up instead."
         ),
+        LaunchNotice::SetupPassNeverFinished { workspace_id } => format!(
+            "Workspace {workspace_id}: the last launch's setup pass did not finish, so its \
+             tools, hostname and shell config may be missing. Running it again before \
+             attaching."
+        ),
         LaunchNotice::AlreadyRunning { workspace_id } => {
             format!("Workspace {workspace_id} is already running.")
         }
@@ -2774,6 +3529,101 @@ pub(crate) fn launch_notice(notice: &LaunchNotice) -> Option<String> {
             "Ignoring --devcontainer: {workspace_id} is already running. Use 'dl {spec} recreate \
              --devcontainer ...' to switch config."
         ),
+
+        // --- the agents a recreate ends (devlaunch#673; no Python line)
+        LaunchNotice::AgentSessionsUnseen { workspace_id } => format!(
+            "This dl is not in a herdr pane, so it cannot see the agents running in \
+             {workspace_id}. The recreate ends them. {}",
+            every_agents_resume()
+        ),
+        LaunchNotice::AgentSessionsUnanswered { workspace_id } => format!(
+            "herdr did not say which panes it has, so the agents running in {workspace_id} \
+             end with the recreate. {}",
+            every_agents_resume()
+        ),
+        LaunchNotice::AgentSessionsHeld {
+            workspace_id,
+            panes,
+        } => {
+            let (noun, pronoun) = if panes.len() == 1 {
+                ("pane", "it")
+            } else {
+                ("panes", "each")
+            };
+            format!(
+                "The recreate ends the agent in {noun} {} of {workspace_id}; dl starts {pronoun} \
+                 again, resumed, once the new container is up.",
+                panes.join(", ")
+            )
+        }
+        LaunchNotice::AgentSessionUnresumable {
+            workspace_id,
+            pane_id,
+            agent,
+        } => {
+            let what_to_do = match herdr_resume_line(agent) {
+                Some(resume) => format!("Run '{resume}' there to pick the conversation up again."),
+                None => format!("Start {agent} there again to pick the conversation up."),
+            };
+            format!(
+                "Pane {pane_id} runs {agent} in {workspace_id}, and herdr saved no line to start \
+                 it again. The recreate ends it. {what_to_do}"
+            )
+        }
+        LaunchNotice::AgentSessionRestarted { pane_id } => {
+            format!("Started the agent in pane {pane_id} again.")
+        }
+        LaunchNotice::DerivedImageRemoved {
+            workspace_id,
+            image,
+        } => format!(
+            "{workspace_id} runs an older image. Removed the tag {image} that devpod built it \
+             under, so the recreate builds the image again from the newer one."
+        ),
+        LaunchNotice::DerivedImageKept(DerivedImageKept {
+            workspace_id,
+            image,
+            why,
+        }) => derived_image_kept(workspace_id, image, why),
+        LaunchNotice::AgentSessionLineNotKept { pane_id } => format!(
+            "Started the agent in pane {pane_id} again, and herdr did not keep the line that \
+             starts it. The next recreate ends it."
+        ),
+        LaunchNotice::AgentSessionLineUnchecked { pane_id } => format!(
+            "Started the agent in pane {pane_id} again, and could not read herdr's session \
+             file to check that herdr kept the line that starts it. If it did not, the next \
+             recreate ends it."
+        ),
+        LaunchNotice::AgentSessionNotRestarted { pane_id, line } => format!(
+            "Could not start the agent in pane {pane_id} again. Run this in that pane: {line}"
+        ),
+        LaunchNotice::AgentSessionInThisPane { line } => format!(
+            "The agent that ran in this pane ended with the recreate. Run this here to start it \
+             again: {line}"
+        ),
+
+        // --- devpod's own lock (devlaunch#600, devlaunch#602; no Python line,
+        // Python never watched)
+        //
+        // **Rewritten by devlaunch#602, and the rewrite is the point of it.** The
+        // line this replaces sent the reader to another terminal to run 'dl <ws>
+        // kill' by hand — correct advice, and dl is now doing it itself, so
+        // repeating it would be telling somebody to go and do the thing happening
+        // in front of them. What is left is the fact that starts the story and no
+        // instruction: the sweep's own line, below, says how it ended.
+        //
+        // It keeps the one judgement the old line shared with [`delete_blocked`]:
+        // devpod's wait has no deadline behind it. That is why the sentence after
+        // it matters, and why neither line ends without saying where the launch
+        // stands.
+        LaunchNotice::UpBlockedOnTheLock { workspace_id } => format!(
+            "dl: devpod is waiting for another process to let go of {workspace_id}, and its \
+             wait has no deadline behind it. Looking for what is holding it..."
+        ),
+        LaunchNotice::SweptTheLockHolders {
+            workspace_id,
+            released,
+        } => swept_the_lock(workspace_id, released, Waiter::Launch),
 
         // --- the terminal title (no level at all: not a sentence)
         //
@@ -2988,6 +3838,34 @@ pub(crate) fn is_binary_missing(aborted: &LaunchAborted) -> bool {
     }
 }
 
+/// What to run to pick up a conversation an unseen recreate ended, for each agent
+/// dl knows: dl cannot say which agent a pane ran, so it names every agent's own
+/// resume rather than claude's alone.
+fn every_agents_resume() -> String {
+    let quoted: Vec<String> = herdr_resume_lines()
+        .iter()
+        .map(|line| format!("'{line}'"))
+        .collect();
+    let listed = match quoted.split_last() {
+        Some((last, rest)) if !rest.is_empty() => format!("{} or {last}", rest.join(", ")),
+        _ => quoted.concat(),
+    };
+    format!(
+        "To pick a conversation up again, run its agent's resume in the new container: \
+         {listed}."
+    )
+}
+
+/// devpod's tag for a stale workspace's image stayed, so a recreate keeps the
+/// older image.
+fn derived_image_kept(workspace_id: &str, image: &str, why: &str) -> String {
+    format!(
+        "{workspace_id} runs an older image, and dl could not remove the tag {image} that \
+         devpod built it under ({why}). A recreate builds the container from the older image \
+         again. Remove the tag with 'docker image rm --force {image}', then recreate."
+    )
+}
+
 /// Why a launch will not go ahead, in the words `_run_cli` refused it with.
 ///
 /// `None` is a refusal with nothing to say: `devpod up` and `devpod stop` write
@@ -3009,6 +3887,14 @@ pub(crate) fn launch_refusal(refused: &LaunchRefusal) -> Option<String> {
             workspace_id,
             &format!("{owner}/{repo}@{branch}"),
             &format!("{recorded_owner}/{recorded_repo}@{recorded_branch}"),
+        )),
+        LaunchRefusal::DerivedImageKept(DerivedImageKept {
+            workspace_id,
+            image,
+            why,
+        }) => Some(format!(
+            "{} The refresh does not recreate it.",
+            derived_image_kept(workspace_id, image, why)
         )),
         LaunchRefusal::BranchNotNamed { owner, repo, error } => Some(format!(
             "Repository '{owner}/{repo}': {}",
@@ -3136,7 +4022,7 @@ pub(crate) fn wrong_owner_hint(refused: &LaunchRefusal, known: &CompletionData) 
     }
     // Each suggestion is a whole spec, branch included: a spec typed with a
     // `@branch` is offered back with the same one, so it can be retyped as it reads.
-    // A spec rather than a command line, because `aid` reaches this same rendering
+    // A spec rather than a command line, because `dla` reaches this same rendering
     // through `dl::run` and its own invocation carries an agent prompt after the
     // spec — naming the spec is right for both binaries, where naming `dl …` would
     // be right for one and misleading for the other.
@@ -3448,24 +4334,44 @@ pub(crate) fn startup_reason(refused: &StartupError) -> String {
 /// failures cost the workspace its tools and not its session, and Python says
 /// nothing about most of them at the default level. The two that speak are the
 /// setup stages, each at the level the stage itself declares
-/// ([`FailureLevel`]) — and both of those levels print, because
-/// `basicConfig(level=INFO)` prints an info as well as a warning.
+/// ([`FailureLevel`]). Both levels print, because `basicConfig(level=INFO)` prints
+/// an info as well as a warning, but they do not read alike: a warning names a
+/// stage that failed, and an info failure is said in words that do not read as a
+/// fault (#704).
 pub(crate) fn provision_event(event: &ProvisionEvent) -> Option<String> {
     Some(match event {
-        // tools.py:926/934. `loudness` is info for the hostname stage and warning
-        // for the rest — `sudo hostname` cannot succeed without CAP_SYS_ADMIN,
-        // which Docker drops by default, so failure is the majority case there and
-        // a warning on most cold launches would erode what a warning means. Both
-        // reach stderr as the bare message, so the field is read and not rendered.
+        // tools.py:926/934. `loudness` is info for the hostname, session-name and
+        // title stages and warning for the rest. `sudo hostname` cannot succeed
+        // without CAP_SYS_ADMIN, which Docker drops by default, so failure is the
+        // majority case there (#167), and the bare "stage exited 1" read as a fault
+        // to everyone who saw it on a cold launch (#704). The other two are info
+        // because their failure costs a duller name, not because it is common, so
+        // their line says only that nothing else is affected. A warning keeps the
+        // bare sentence.
         ProvisionEvent::StageFailed {
             workspace,
             stage,
             status,
-            loudness,
-        } => {
-            let _: &FailureLevel = loudness;
-            format!("{workspace}: the {stage} setup stage exited {status}.")
-        }
+            loudness: FailureLevel::Info,
+        } if *stage == "hostname" => format!(
+            "{workspace}: did not set the hostname (exit {status}; setting it usually needs \
+             CAP_SYS_ADMIN, which Docker drops by default), so the prompt keeps the \
+             container's own hostname. Nothing else is affected."
+        ),
+        ProvisionEvent::StageFailed {
+            workspace,
+            stage,
+            status,
+            loudness: FailureLevel::Info,
+        } => format!(
+            "{workspace}: the {stage} setup stage exited {status}; nothing else is affected."
+        ),
+        ProvisionEvent::StageFailed {
+            workspace,
+            stage,
+            status,
+            loudness: FailureLevel::Warning,
+        } => format!("{workspace}: the {stage} setup stage exited {status}."),
         ProvisionEvent::StageNotReported {
             workspace,
             stage,
@@ -3500,15 +4406,176 @@ pub(crate) fn provision_event(event: &ProvisionEvent) -> Option<String> {
     })
 }
 
+// ---------------------------------------------------------------------------
+// a pull request named where a branch goes
+// ---------------------------------------------------------------------------
+
+/// What the reference resolved to, said out loud before anything is launched.
+///
+/// Printed rather than kept quiet, and printed *every* time, because the spec the
+/// launch went on to use is not the spec the user typed: everything after this
+/// line — the workspace name, the clone directory, `dl --ls`, the title on the
+/// terminal — is in terms of the branch, and a person who pasted a link has no
+/// way to connect the two without being told once.
+///
+/// It also states which repository the branch is in, which is the part a reader
+/// of a fork request needs: `dl` clones the fork, so the workspace is named after
+/// the fork and not after the repository whose URL they pasted.
+pub(crate) fn pull_request_resolved(
+    named: &PullRequestRef,
+    head: &PullRequestHead,
+    spec: &str,
+) -> Vec<String> {
+    let mut lines = vec![format!(
+        "Pull request {}/{}#{} is {spec}",
+        named.owner, named.repo, named.number
+    )];
+    // Said before the checkout rather than after it fails, because "couldn't find
+    // branch 'landed'" is a confusing way to be told that a request merged.
+    match &head.state {
+        PullRequestState::Open => {}
+        PullRequestState::Merged => lines.push(format!(
+            "That request has merged. GitHub deletes the head branch of most merged requests, so \
+             '{}' may no longer be there.",
+            head.branch
+        )),
+        PullRequestState::Closed => lines.push(format!(
+            "That request is closed. Its head branch '{}' may have been deleted with it.",
+            head.branch
+        )),
+        PullRequestState::Other(state) => {
+            lines.push(format!("GitHub reports that request as '{state}'."))
+        }
+    }
+    lines
+}
+
+/// Why a pull request reference produced no spec, without the `error: ` prefix.
+pub(crate) fn pull_request_refusal(refusal: &PullRequestRefusal) -> String {
+    match refusal {
+        PullRequestRefusal::Malformed(malformed) => malformed_pull_request(malformed),
+        PullRequestRefusal::NotLookedUp { named, why } => format!(
+            "could not look up pull request {}/{}#{}: {}",
+            named.owner,
+            named.repo,
+            named.number,
+            pull_request_unavailable(why)
+        ),
+        // Refused rather than handed on, because a spec dl would read back as
+        // something else opens the wrong workspace instead of failing, and one dl
+        // will not name a workspace after fails deep inside the launch with a
+        // generic name-rule error. Both arrive here as one sentence, because the
+        // reader's next move is the same either way.
+        PullRequestRefusal::Unusable { named, spelled } => format!(
+            "pull request {}/{}#{} resolved to '{spelled}', which dl cannot open as a workspace. \
+             Check that branch out by hand in a workspace opened from {}/{}.",
+            named.owner, named.repo, named.number, named.owner, named.repo
+        ),
+    }
+}
+
+fn malformed_pull_request(malformed: &PullRequestMalformed) -> String {
+    match malformed {
+        PullRequestMalformed::RepoMismatch {
+            prefix_owner,
+            prefix_repo,
+            url_owner,
+            url_repo,
+        } => format!(
+            "that spec names two different repositories: '{prefix_owner}/{prefix_repo}' before \
+             the '@' and '{url_owner}/{url_repo}' in the link. Drop the part before the '@', or \
+             correct it to '{url_owner}/{url_repo}'."
+        ),
+        PullRequestMalformed::NotANumber { found } if found.is_empty() => {
+            "that looks like a pull request reference with no number in it. A pull request is \
+             named by its number, as in 'owner/repo@#579'."
+                .to_owned()
+        }
+        PullRequestMalformed::NotANumber { found } => format!(
+            "'{found}' is not a pull request number. A pull request is named by its number, as \
+             in 'owner/repo@#579'."
+        ),
+    }
+}
+
+fn pull_request_unavailable(why: &PullRequestUnavailable) -> String {
+    match why {
+        // The only arm with a remedy that is not "try again": name the branch
+        // instead, and nothing needs installing.
+        PullRequestUnavailable::GhMissing => "gh is not on PATH, and only gh can say which branch \
+                                              a pull request is. Install the GitHub CLI, or name \
+                                              the branch instead of the link."
+            .to_owned(),
+        // gh's own words. It writes the useful half of this -- no such request, not
+        // logged in, no such repository -- and re-deriving those sentences here
+        // would be a second opinion that goes stale.
+        PullRequestUnavailable::Refused { reason, .. } => reason.clone(),
+        PullRequestUnavailable::TimedOut => "gh did not answer in time".to_owned(),
+        PullRequestUnavailable::Blocked(failure) => {
+            format!("gh could not run ({:?})", failure.kind)
+        }
+        // Never the output itself: it may be an HTML error page, and a diagnostic
+        // is no place to put one.
+        PullRequestUnavailable::Unreadable => {
+            "gh printed something that is not the answer it was asked for".to_owned()
+        }
+        PullRequestUnavailable::HeadRepositoryGone => {
+            "the repository that request was opened from no longer exists, so there is no branch \
+             left to open"
+                .to_owned()
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::path::PathBuf;
 
-    use devlaunch_core::flows::kill::{HostProcess, Signalled};
+    use devlaunch_core::flows::agent_worktrees::WorktreeReport;
+    use devlaunch_core::flows::kill::{Release, Signalled};
     use devlaunch_core::flows::launch::{HerdrTabRename, TerminalTitle};
+    use devlaunch_core::flows::lifecycle::LockKept;
     use devlaunch_core::flows::listing::{SourceDescription, SourceKind};
 
     use super::*;
+
+    /// The notice's `rm -r` is meant to be pasted, so a devpod home with a space
+    /// in its path must come out as one shell word that names one directory.
+    #[test]
+    fn a_damaged_record_under_a_path_with_a_space_is_cleared_with_one_quoted_word() {
+        let line = damaged_devpod_record(&DamagedRecord {
+            workspace_id: "broken-ws".to_owned(),
+            path: PathBuf::from("/home/a user/.devpod/contexts/default/workspaces/broken-ws")
+                .join("workspace.json"),
+            damage: Damage::Empty,
+        });
+        assert!(
+            line.ends_with(
+                "clear it with: rm -r '/home/a user/.devpod/contexts/default/workspaces/broken-ws'"
+            ),
+            "{line}"
+        );
+    }
+
+    /// A record that parses but holds no object is JSON, so "not JSON" would send
+    /// someone looking for a syntax error that is not there.
+    #[test]
+    fn a_damaged_record_that_is_json_but_no_object_says_so() {
+        let line = damaged_devpod_record(&DamagedRecord {
+            workspace_id: "broken-ws".to_owned(),
+            path: PathBuf::from("/h/.devpod/contexts/default/workspaces/broken-ws/workspace.json"),
+            damage: Damage::NotAnObject {
+                kind: JsonKind::Array,
+            },
+        });
+        assert!(
+            line.starts_with(
+                "dl: devpod's record of workspace broken-ws holds a JSON array, not an object, \
+                 so devpod cannot load it"
+            ),
+            "{line}"
+        );
+    }
 
     /// A profile row, with only the fields the columns read.
     fn profile(
@@ -3523,6 +4590,7 @@ mod tests {
             state,
             account,
             shares_account_with: shares_with.iter().map(|n| (*n).to_owned()).collect(),
+            usage_snapshot: None,
         }
     }
 
@@ -3537,6 +4605,49 @@ mod tests {
             seat_tier: seat_tier.map(str::to_owned),
             account_uuid: None,
         }
+    }
+
+    #[test]
+    fn a_picker_offers_the_logins_that_can_launch_in_the_listings_own_rows() {
+        let rows = [
+            profile(
+                "default",
+                claude_profiles::ProfileState::NoCredential,
+                None,
+                &[],
+            ),
+            profile(
+                "fresh",
+                claude_profiles::ProfileState::NoCredential,
+                None,
+                &[],
+            ),
+            profile(
+                "work",
+                claude_profiles::ProfileState::Authed,
+                Some(account(Some("me@acme.example"), None, None)),
+                &["default"],
+            ),
+        ];
+        let lines = claude_profile_lines(&rows);
+        let (heading, offers) = claude_profile_offers(&rows);
+
+        assert_eq!(heading, lines[0]);
+        // `fresh` would refuse the launch, so it is not offered. `default` passes no
+        // flag, so it is offered whatever its state.
+        assert_eq!(
+            offers,
+            [
+                ClaudeProfileOffer {
+                    name: "default".to_owned(),
+                    label: lines[1].clone(),
+                },
+                ClaudeProfileOffer {
+                    name: "work".to_owned(),
+                    label: lines[3].clone(),
+                },
+            ]
+        );
     }
 
     #[test]
@@ -3711,6 +4822,119 @@ mod tests {
         // a listing that found nothing, which is a different claim.
         assert!(claude_profile_lines(&[]).is_empty());
         assert!(no_claude_profiles().contains("no profiles to list"));
+    }
+
+    // ---------------------------------------------------------- --json's document
+
+    /// The table's three account-column readings, agreed with `--json`'s.
+    ///
+    /// `claude_profiles::json_document` and `claude_profile_lines` both read
+    /// `ProfileSummary` and neither re-derives the other's answer, but the *words*
+    /// each picks (`"not logged in"` here, `"not-logged-in"` there; `"unknown"`
+    /// here, `account: null` there) are a second hand-maintained copy of the same
+    /// three facts, per this repo's standing rule about those. This is the diff
+    /// that keeps them from drifting: for every `(state, account)` pair the table
+    /// distinguishes, the JSON row is asserted to say the same thing in its own
+    /// words.
+    #[test]
+    fn the_json_document_agrees_with_the_table_on_every_state_the_columns_distinguish() {
+        let cases = [
+            // authed, with an account the state file names
+            (
+                profile(
+                    "work",
+                    claude_profiles::ProfileState::Authed,
+                    Some(account(Some("me@example.com"), None, None)),
+                    &[],
+                ),
+                "authed",
+                true,
+            ),
+            // authed, but the state file named nobody -- the table's "unknown"
+            (
+                profile("odd", claude_profiles::ProfileState::Authed, None, &[]),
+                "authed",
+                false,
+            ),
+            // never logged in -- the table's "-"
+            (
+                profile(
+                    "fresh",
+                    claude_profiles::ProfileState::NoCredential,
+                    None,
+                    &[],
+                ),
+                "not-logged-in",
+                false,
+            ),
+        ];
+        for (row, expected_state, has_account) in cases {
+            let table = claude_profile_lines(std::slice::from_ref(&row));
+            let json = claude_profiles::json_document(std::slice::from_ref(&row));
+            let wire_state = json[0]["state"].as_str().expect("a state string");
+            assert_eq!(wire_state, expected_state, "{}: {table:#?}", row.name);
+            assert_eq!(
+                json[0]["account"].is_null(),
+                !has_account,
+                "{}: {table:#?}",
+                row.name
+            );
+            match (wire_state, has_account) {
+                ("authed", true) => assert!(table[1].contains("authed") && !table[1].contains('-')),
+                ("authed", false) => assert!(table[1].contains("unknown"), "{table:#?}"),
+                ("not-logged-in", false) => {
+                    assert!(table[1].contains("not logged in"), "{table:#?}")
+                }
+                other => panic!("an untested combination: {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn the_json_document_names_the_account_and_the_shared_group() {
+        let json = claude_profiles::json_document(&[profile(
+            "work",
+            claude_profiles::ProfileState::Authed,
+            Some(account(Some("me@example.com"), Some("Acme"), Some("max"))),
+            &["spare"],
+        )]);
+        let row = &json[0];
+        assert_eq!(row["name"], "work");
+        assert_eq!(row["default"], false);
+        assert_eq!(row["account"]["email"], "me@example.com");
+        assert_eq!(row["account"]["organization"], "Acme");
+        assert_eq!(row["account"]["seatTier"], "max");
+        assert_eq!(row["sharesAccountWith"], serde_json::json!(["spare"]));
+        // No accountUuid on the wire: `shares_account_with` already carries what a
+        // caller would use it for.
+        assert!(row["account"].get("accountUuid").is_none());
+    }
+
+    #[test]
+    fn the_default_row_says_so_in_json_without_a_directory_of_its_own() {
+        // `default` is pushed into the listing whether or not its directory
+        // exists (see `claude_profiles::summarise`), so a JSON consumer needs a
+        // way to tell it apart from a name `read_dir` actually found -- rather
+        // than hard-coding the string `"default"` a second time.
+        let json = claude_profiles::json_document(&[
+            profile(
+                claude_profiles::DEFAULT_PROFILE,
+                claude_profiles::ProfileState::NoCredential,
+                None,
+                &[],
+            ),
+            profile("work", claude_profiles::ProfileState::Authed, None, &[]),
+        ]);
+        assert_eq!(json[0]["default"], true);
+        assert_eq!(json[1]["default"], false);
+    }
+
+    #[test]
+    fn an_empty_listing_is_an_empty_json_array() {
+        // Unlike the table, which says why on stderr and prints nothing: a parser
+        // reading stdout wants a value every time, and `[]` already says "no
+        // profiles" without a sentinel to special-case.
+        assert_eq!(claude_profiles::json_document(&[]), serde_json::json!([]));
     }
 
     /// The three sentences a refused `--claude-profile` produces.
@@ -4542,6 +5766,158 @@ mod tests {
         );
     }
 
+    /// devlaunch#673. A line dl could not type is only worth anything if it can be
+    /// pasted, so it is given whole, at the end, with nothing after it.
+    #[test]
+    fn an_agent_line_dl_could_not_type_is_handed_over_whole() {
+        let line = "dl myws -- claude --remote-control=myws --resume 4b1e";
+        let said = launch_notice(&LaunchNotice::AgentSessionNotRestarted {
+            pane_id: "w1:p3".to_owned(),
+            line: line.to_owned(),
+        })
+        .expect("a sentence");
+        assert!(said.contains("pane w1:p3"), "{said}");
+        assert!(said.ends_with(&format!(": {line}")), "{said}");
+
+        let here = launch_notice(&LaunchNotice::AgentSessionInThisPane {
+            line: line.to_owned(),
+        })
+        .expect("a sentence");
+        assert!(here.ends_with(&format!(": {line}")), "{here}");
+    }
+
+    /// devlaunch#673. A pane herdr says runs codex is told codex's own resume, not
+    /// 'claude --resume'; an agent dl does not know is told to start it again.
+    #[test]
+    fn a_pane_with_no_line_is_told_about_the_agent_it_runs() {
+        let unresumable = |agent: &str| {
+            launch_notice(&LaunchNotice::AgentSessionUnresumable {
+                workspace_id: "myws".to_owned(),
+                pane_id: "w1:p2".to_owned(),
+                agent: agent.to_owned(),
+            })
+            .expect("a sentence")
+        };
+        let codex = unresumable("codex");
+        assert!(codex.contains("Run 'codex resume' there"), "{codex}");
+        assert!(!codex.contains("claude"), "{codex}");
+        assert_eq!(
+            unresumable("claude"),
+            "Pane w1:p2 runs claude in myws, and herdr saved no line to start it again. \
+             The recreate ends it. Run 'claude --resume' there to pick the conversation up again."
+        );
+        assert_eq!(
+            unresumable("aider"),
+            "Pane w1:p2 runs aider in myws, and herdr saved no line to start it again. \
+             The recreate ends it. Start aider there again to pick the conversation up."
+        );
+    }
+
+    /// devlaunch#673. When dl cannot see which agents a recreate ends, it does not
+    /// tell a codex or gemini user to run 'claude --resume': it names each known
+    /// agent's own resume.
+    #[test]
+    fn agents_dl_cannot_see_are_told_every_known_agents_resume() {
+        for said in [
+            LaunchNotice::AgentSessionsUnseen {
+                workspace_id: "myws".to_owned(),
+            },
+            LaunchNotice::AgentSessionsUnanswered {
+                workspace_id: "myws".to_owned(),
+            },
+        ]
+        .iter()
+        .map(|notice| launch_notice(notice).expect("a sentence"))
+        {
+            assert!(!said.contains("Run 'claude --resume'"), "{said}");
+            for resume in ["'claude --resume'", "'codex resume'", "'gemini --resume'"] {
+                assert!(said.contains(resume), "{resume} missing: {said}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_agents_a_recreate_will_start_again_are_named_by_pane() {
+        let said = launch_notice(&LaunchNotice::AgentSessionsHeld {
+            workspace_id: "myws".to_owned(),
+            panes: vec!["w1:p1".to_owned(), "w1:p4".to_owned()],
+        })
+        .expect("a sentence");
+        assert!(said.contains("panes w1:p1, w1:p4 of myws"), "{said}");
+        assert!(said.contains("starts each again"), "{said}");
+    }
+
+    #[test]
+    fn the_agents_a_recreate_cannot_start_again_are_said_word_for_word() {
+        assert_eq!(
+            launch_notice(&LaunchNotice::AgentSessionsUnseen {
+                workspace_id: "myws".to_owned(),
+            })
+            .as_deref(),
+            Some(
+                "This dl is not in a herdr pane, so it cannot see the agents running in myws. \
+                 The recreate ends them. To pick a conversation up again, run its agent's \
+                 resume in the new container: 'claude --resume', 'codex resume' or \
+                 'gemini --resume'."
+            )
+        );
+        assert_eq!(
+            launch_notice(&LaunchNotice::AgentSessionsUnanswered {
+                workspace_id: "myws".to_owned(),
+            })
+            .as_deref(),
+            Some(
+                "herdr did not say which panes it has, so the agents running in myws end with \
+                 the recreate. To pick a conversation up again, run its agent's resume in the \
+                 new container: 'claude --resume', 'codex resume' or 'gemini --resume'."
+            )
+        );
+        assert_eq!(
+            launch_notice(&LaunchNotice::AgentSessionUnresumable {
+                workspace_id: "myws".to_owned(),
+                pane_id: "w1:p2".to_owned(),
+                agent: "claude".to_owned(),
+            })
+            .as_deref(),
+            Some(
+                "Pane w1:p2 runs claude in myws, and herdr saved no line to start it again. \
+                 The recreate ends it. Run 'claude --resume' there to pick the conversation up \
+                 again."
+            )
+        );
+        assert_eq!(
+            launch_notice(&LaunchNotice::AgentSessionUnresumable {
+                workspace_id: "myws".to_owned(),
+                pane_id: "w1:p2".to_owned(),
+                agent: "codex".to_owned(),
+            })
+            .as_deref(),
+            Some(
+                "Pane w1:p2 runs codex in myws, and herdr saved no line to start it again. \
+                 The recreate ends it. Run 'codex resume' there to pick the conversation up \
+                 again."
+            )
+        );
+        assert_eq!(
+            launch_notice(&LaunchNotice::AgentSessionRestarted {
+                pane_id: "w1:p1".to_owned(),
+            })
+            .as_deref(),
+            Some("Started the agent in pane w1:p1 again.")
+        );
+        assert_eq!(
+            launch_notice(&LaunchNotice::AgentSessionLineUnchecked {
+                pane_id: "w3:pAX".to_owned(),
+            })
+            .as_deref(),
+            Some(
+                "Started the agent in pane w3:pAX again, and could not read herdr's session \
+                 file to check that herdr kept the line that starts it. If it did not, the \
+                 next recreate ends it."
+            )
+        );
+    }
+
     #[test]
     fn the_stale_checkout_line_claims_the_clone_and_never_the_remote() {
         // devlaunch#560. The wording is the deliverable here: the fact was
@@ -4589,6 +5965,384 @@ mod tests {
         assert!(
             line.contains("(and 4 of its own it has not pushed)"),
             "{line}"
+        );
+    }
+
+    // -----------------------------------------------------------------
+    // a blocked launch's own sweep of devpod's lock (devlaunch#602)
+    // -----------------------------------------------------------------
+
+    fn an_orphan(pid: u32) -> HostProcess {
+        HostProcess {
+            pid,
+            parent: 1,
+            command: "devpod up my-ws --ide none".to_owned(),
+        }
+    }
+
+    fn swept(release: Release) -> String {
+        launch_notice(&LaunchNotice::SweptTheLockHolders {
+            workspace_id: "my-ws".to_owned(),
+            released: Released::Swept(release),
+        })
+        .expect("the sweep is a line")
+    }
+
+    /// The good ending, and the one thing it must not leave out: **the pid and
+    /// the command line**. The process is gone by the time anybody reads this, so
+    /// the report is the only record of what dl killed on their behalf.
+    #[test]
+    fn a_sweep_that_cleared_the_lock_names_what_it_killed_and_says_the_up_carries_on() {
+        let line = swept(Release {
+            signalled: vec![Signalled {
+                process: an_orphan(732_721),
+                ending: Ending::Terminated,
+            }],
+            holding: Holding::Free,
+        });
+
+        assert!(line.contains("732721"), "{line}");
+        assert!(line.contains("devpod up my-ws --ide none"), "{line}");
+        assert!(line.contains("SIGTERM"), "{line}");
+        assert!(
+            line.contains("takes the lock from here"),
+            "the reader is told the launch is carrying on: {line}"
+        );
+    }
+
+    /// Two orphans, one cleared and one that sat through SIGKILL. The lock is
+    /// **not** free, and the report must not say the launch is carrying on: it is
+    /// still behind the survivor, and a sentence claiming otherwise is the one
+    /// thing a reader cannot check for themselves. The survivor must also still
+    /// be named — it is the process they have to go and deal with.
+    #[test]
+    fn a_sweep_that_cleared_one_holder_and_left_another_does_not_claim_the_lock_is_free() {
+        let line = swept(Release {
+            signalled: vec![
+                Signalled {
+                    process: an_orphan(732_721),
+                    ending: Ending::Terminated,
+                },
+                Signalled {
+                    process: an_orphan(2_315_160),
+                    ending: Ending::Survived,
+                },
+            ],
+            holding: Holding::StillHeld {
+                holders: vec![Standing::AnOrphan(an_orphan(2_315_160))],
+            },
+        });
+
+        assert!(
+            line.contains("732721"),
+            "the clearance is still reported: {line}"
+        );
+        assert!(
+            line.contains("2315160"),
+            "the survivor was dropped from the report: {line}"
+        );
+        assert!(
+            !line.contains("takes the lock from here"),
+            "the lock is not free, so the launch is not carrying on: {line}"
+        );
+        assert!(line.contains("still waiting"), "{line}");
+    }
+
+    /// Somebody else's build. The launch waits, as devlaunch#601 had it wait, and
+    /// the line says which of the two it is: a holder to wait for rather than a
+    /// leftover to go and look at.
+    #[test]
+    fn a_sweep_that_spared_a_live_build_says_it_is_waiting_for_it() {
+        let line = swept(Release {
+            signalled: Vec::new(),
+            holding: Holding::StillHeld {
+                holders: vec![Standing::ABuild(HostProcess {
+                    pid: 5001,
+                    parent: 5000,
+                    command: "devpod up my-ws".to_owned(),
+                })],
+            },
+        });
+
+        assert!(line.contains("5001"), "{line}");
+        assert!(
+            line.contains("will not interrupt"),
+            "the line says why nothing was killed: {line}"
+        );
+        assert!(!line.contains("cleared"), "nothing was cleared: {line}");
+    }
+
+    /// An orphan that sat through SIGKILL. Almost always another user's, since
+    /// devlaunch has no privilege to add, and a launch that claimed to have
+    /// cleared it would send somebody back to wait out a process no launch of
+    /// theirs can ever take the lock from.
+    #[test]
+    fn a_sweep_whose_orphans_outlived_sigkill_says_it_could_not_stop_them() {
+        let line = swept(Release {
+            signalled: vec![Signalled {
+                process: an_orphan(2_315_160),
+                ending: Ending::Survived,
+            }],
+            holding: Holding::StillHeld {
+                holders: vec![Standing::AnOrphan(an_orphan(2_315_160))],
+            },
+        });
+
+        assert!(line.contains("2315160"), "{line}");
+        assert!(line.contains("could not stop"), "{line}");
+        assert!(
+            !line.contains("cleared"),
+            "a survivor is not a clearance: {line}"
+        );
+        assert!(line.contains("still waiting"), "{line}");
+    }
+
+    /// A live build and an orphan that sat through SIGKILL, holding the same
+    /// workspace. The two ask opposite things of the reader -- wait for the
+    /// first, go and deal with the second -- and a report that names them in one
+    /// breath as "work somebody is still waiting on" loses the only one they can
+    /// act on.
+    #[test]
+    fn a_sweep_that_left_a_build_and_an_unstoppable_orphan_does_not_call_the_orphan_somebodys_work()
+    {
+        let line = swept(Release {
+            signalled: vec![Signalled {
+                process: an_orphan(2_315_160),
+                ending: Ending::Survived,
+            }],
+            holding: Holding::StillHeld {
+                holders: vec![
+                    Standing::ABuild(HostProcess {
+                        pid: 5001,
+                        parent: 5000,
+                        command: "devpod up my-ws".to_owned(),
+                    }),
+                    Standing::AnOrphan(an_orphan(2_315_160)),
+                ],
+            },
+        });
+
+        assert!(line.contains("5001"), "the build is named: {line}");
+        assert!(line.contains("2315160"), "the orphan is named: {line}");
+        assert!(
+            line.contains("will not interrupt"),
+            "the build is said to be somebody's: {line}"
+        );
+        assert!(
+            line.contains("could not stop"),
+            "the orphan is reported as one dl signalled and failed to stop, not as \
+             somebody's work: {line}"
+        );
+    }
+
+    /// devlaunch#602 item 2: "If every holder is `Attended`, there is nothing to
+    /// heal: keep today's notice and today's wait, which are right for that
+    /// case." The wait was kept and the notice was not -- devlaunch#601's line
+    /// named a way out, this branch took it out of the blocked notice because dl
+    /// now does it itself, and in this arm dl explicitly does not. A reader left
+    /// behind a build they know is abandoned had a command and now has none.
+    #[test]
+    fn a_sweep_that_spared_a_build_still_names_the_way_out_it_did_not_take() {
+        let line = swept(Release {
+            signalled: Vec::new(),
+            holding: Holding::StillHeld {
+                holders: vec![Standing::ABuild(HostProcess {
+                    pid: 5001,
+                    parent: 5000,
+                    command: "devpod up my-ws".to_owned(),
+                })],
+            },
+        });
+
+        assert!(
+            line.contains("'dl my-ws kill'"),
+            "the one command that ends it is named, with the workspace in it: {line}"
+        );
+        assert!(
+            line.contains("deletes the workspace"),
+            "and what it costs, because this arm is somebody else's build: {line}"
+        );
+    }
+
+    /// A delete behind somebody's live build has no `kill` to be sent to: `kill`
+    /// spares that build exactly as this sweep did, then withholds its own delete
+    /// (`kill_delete_withheld`). The only way past it is the build ending, which
+    /// whoever started it does from their own terminal.
+    #[test]
+    fn a_delete_behind_a_spared_build_does_not_name_a_kill_that_cannot_end_it() {
+        for word in ["rm", "rme", "--rm"] {
+            let line = delete_swept(
+                "my-ws",
+                word,
+                &Released::Swept(Release {
+                    signalled: Vec::new(),
+                    holding: Holding::StillHeld {
+                        holders: vec![Standing::ABuild(HostProcess {
+                            pid: 5001,
+                            parent: 5000,
+                            command: "devpod up my-ws".to_owned(),
+                        })],
+                    },
+                }),
+            );
+
+            assert!(
+                !line.contains("kill"),
+                "kill spares a live build and keeps its delete back: {line}"
+            );
+            assert!(
+                line.contains("in its own terminal"),
+                "the reader is told where that build can be stopped: {line}"
+            );
+            assert!(
+                line.contains(&format!("this {word} deletes the workspace")),
+                "and that this {word} then goes on with the delete: {line}"
+            );
+        }
+    }
+
+    /// A delete whose sweep freed the lock is still sitting in its own `devpod
+    /// delete`, and that is the call that takes the lock next. Saying "this
+    /// launch's own devpod up" sends the reader looking for a launch that is not
+    /// there.
+    #[test]
+    fn a_delete_whose_sweep_freed_the_lock_is_told_its_own_delete_takes_it() {
+        for word in ["--rm", "rm"] {
+            let line = delete_swept(
+                "my-ws",
+                word,
+                &Released::Swept(Release {
+                    signalled: vec![Signalled {
+                        process: an_orphan(732_721),
+                        ending: Ending::Terminated,
+                    }],
+                    holding: Holding::Free,
+                }),
+            );
+
+            assert!(
+                line.contains(&format!(
+                    "This {word}'s own devpod delete takes the lock from here."
+                )),
+                "the {word} is told its own delete carries on: {line}"
+            );
+            assert!(!line.contains("launch"), "{line}");
+        }
+    }
+
+    /// An orphan dl signalled and could not stop is almost always another user's,
+    /// so `dl <ws> kill` is not the way out -- it would fail the same way, for the
+    /// same reason. Saying who *can* end it is what stops the reader retrying the
+    /// verb that already failed.
+    #[test]
+    fn a_sweep_that_could_not_stop_an_orphan_says_who_can() {
+        let line = swept(Release {
+            signalled: vec![Signalled {
+                process: an_orphan(2_315_160),
+                ending: Ending::Survived,
+            }],
+            holding: Holding::StillHeld {
+                holders: vec![Standing::AnOrphan(an_orphan(2_315_160))],
+            },
+        });
+
+        assert!(
+            line.contains("root"),
+            "the reader is told whose problem it now is: {line}"
+        );
+        assert!(
+            !line.contains("'dl my-ws kill'"),
+            "kill would fail exactly as this sweep did: {line}"
+        );
+    }
+
+    /// The sweep looked and found no holder. A finding rather than a failure, and
+    /// the one that sends the reader somewhere dl does not reach.
+    #[test]
+    fn a_sweep_that_found_no_holder_at_all_says_the_wait_is_out_of_dls_reach() {
+        let line = swept(Release {
+            signalled: Vec::new(),
+            holding: Holding::Free,
+        });
+
+        assert!(
+            line.contains("nothing on this host is holding my-ws"),
+            "{line}"
+        );
+        assert!(line.contains("out of dl's reach"), "{line}");
+    }
+
+    /// A host that could not be read has not established that nothing holds the
+    /// workspace, so the launch says why and goes on waiting.
+    ///
+    /// The old assertion here was `line.starts_with(&kill_unavailable(..))`,
+    /// which compared the function to itself and was green for any sentence it
+    /// returned -- including the one it was returning: `kill`'s, verbatim, which
+    /// opens `error:` and names `dl <workspace> kill`. This launch did not fail
+    /// and did not run that command, and devlaunch#602 is the change that stopped
+    /// telling its reader to.
+    #[test]
+    fn a_sweep_that_could_not_run_says_why_without_borrowing_kills_error() {
+        let line = launch_notice(&LaunchNotice::SweptTheLockHolders {
+            workspace_id: "my-ws".to_owned(),
+            released: Released::Unavailable(HostCannot::ReadItsProcessTable(TableUnreadable::NoPs)),
+        })
+        .expect("the sweep is a line");
+
+        assert!(
+            line.contains("`ps`"),
+            "the reason is still the same reason: {line}"
+        );
+        assert!(
+            !line.contains("error:"),
+            "the launch has not failed; it is about to build: {line}"
+        );
+        assert!(
+            !line.contains("kill`"),
+            "a launch must not name a verb its reader did not run: {line}"
+        );
+        assert!(line.contains("still waiting"), "{line}");
+    }
+
+    /// The two verbs still describe one broken host one way: the reason is
+    /// shared, and only the framing round it differs.
+    #[test]
+    fn a_launch_and_a_kill_give_the_same_reason_for_the_same_broken_host() {
+        for cannot in [
+            HostCannot::ReadItsProcessTable(TableUnreadable::NoPs),
+            HostCannot::SendASignal(NoSignal::NoKillHere),
+        ] {
+            let reason = cannot_sweep(&cannot);
+            assert!(
+                kill_unavailable(&cannot).contains(&reason)
+                    || cannot == HostCannot::ReadItsProcessTable(TableUnreadable::NoPs),
+                "{cannot:?}"
+            );
+            let line = launch_notice(&LaunchNotice::SweptTheLockHolders {
+                workspace_id: "my-ws".to_owned(),
+                released: Released::Unavailable(cannot.clone()),
+            })
+            .expect("the sweep is a line");
+            assert!(line.contains(&reason), "{line}");
+        }
+    }
+
+    /// devlaunch#602 took the instruction out of the notice that opens the story.
+    /// dl sweeps the lock itself now, so telling the reader to go and run `dl <ws>
+    /// kill` in another terminal would be telling them to do the thing happening
+    /// in front of them — and `kill` deletes the workspace they just asked for.
+    #[test]
+    fn the_blocked_notice_no_longer_sends_the_reader_off_to_run_kill() {
+        let line = launch_notice(&LaunchNotice::UpBlockedOnTheLock {
+            workspace_id: "my-ws".to_owned(),
+        })
+        .expect("the notice is a line");
+
+        assert!(!line.contains("kill"), "{line}");
+        assert!(!line.contains("another terminal"), "{line}");
+        assert!(
+            line.contains("no deadline"),
+            "the unbounded wait is still said: {line}"
         );
     }
 
@@ -4675,6 +6429,184 @@ mod tests {
                  device (os error 28)), so this workspace opens without a GitHub login."
                     .to_owned()
             )
+        );
+    }
+
+    /// The line the fresh-machine case produces. It names the command that shows
+    /// what was done and the command that changes it, because a reader meeting
+    /// "provider" for the first time has neither.
+    #[test]
+    fn registering_a_provider_says_what_was_done_and_how_to_change_it() {
+        let line = launch_notice(&LaunchNotice::ProviderRegistered {
+            name: "docker".to_owned(),
+        })
+        .expect("a line");
+
+        assert!(line.contains("devpod had no provider registered"), "{line}");
+        assert!(line.contains("`devpod provider list`"), "{line}");
+        assert!(line.contains("`devpod provider add <other>`"), "{line}");
+    }
+
+    /// The guard failing is a warning and never an error: the `up` it runs ahead of
+    /// still runs. So the line says what dl did *not* do and leaves the verdict to
+    /// devpod, rather than claiming the launch is over.
+    #[test]
+    fn a_provider_guard_that_failed_reports_a_warning_and_not_a_refusal() {
+        let line = launch_notice(&LaunchNotice::ProviderGuardFailed(
+            EnsureProviderFailed::ListUnreadable(ProviderListUnreadable::Failed {
+                exit: Exit::Code(1),
+                stderr: "boom\n".to_owned(),
+            }),
+        ))
+        .expect("a line");
+
+        assert_eq!(
+            line,
+            "Could not read devpod's provider list (`devpod provider list` exited 1: 'boom'), \
+             so dl left devpod's providers alone. A devpod with no provider refuses every \
+             launch: `devpod provider add docker` registers one."
+        );
+        assert!(!line.starts_with("error:"), "{line}");
+    }
+
+    /// A devpod that is not installed is the one failure this guard shares with
+    /// every other devpod call, and it must not be reported as devpod refusing.
+    #[test]
+    fn a_provider_guard_with_no_devpod_to_ask_says_that_and_not_an_exit_code() {
+        let line = launch_notice(&LaunchNotice::ProviderGuardFailed(
+            EnsureProviderFailed::AddFailed(AddFailed::NotRun(NotRun::NotInstalled)),
+        ))
+        .expect("a line");
+
+        assert!(line.contains("devpod is not installed"), "{line}");
+    }
+
+    /// Both arms name the variable, say what still works, and end on the one
+    /// change that fixes it; the second names the path the shell is pointing at.
+    #[test]
+    fn no_agent_says_what_was_asked_what_still_works_and_what_changes_it() {
+        let unset = launch_notice(&LaunchNotice::NoSshAgent { named: None }).expect("a line");
+        assert!(
+            unset.starts_with("ssh-agent: none on this host (SSH_AUTH_SOCK is unset)"),
+            "{unset}"
+        );
+        assert!(unset.contains("GitHub still works over HTTPS"), "{unset}");
+        assert!(
+            unset.ends_with("export SSH_AUTH_SOCK to change that."),
+            "{unset}"
+        );
+
+        let dead = launch_notice(&LaunchNotice::NoSshAgent {
+            named: Some("/run/user/1000/gone".to_owned()),
+        })
+        .expect("a line");
+        assert!(
+            dead.starts_with(
+                "ssh-agent: SSH_AUTH_SOCK names /run/user/1000/gone, which is not a socket"
+            ),
+            "{dead}"
+        );
+    }
+
+    /// Both lines put the repo, not dl, at the front: devpod's own refusal reads
+    /// as dl having broken, where what happened is a manifest asking this machine
+    /// for something it does not have. And both stop at saying so.
+    #[test]
+    fn a_manifests_demand_on_this_machine_names_the_repo_and_offers_nothing() {
+        let missing = launch_notice(&LaunchNotice::MountSourceMissing {
+            path: "/home/dev/.config/gh".to_owned(),
+        })
+        .expect("a line");
+        assert!(
+            missing.starts_with("This repo's devcontainer.json mounts"),
+            "{missing}"
+        );
+        assert!(missing.contains("/home/dev/.config/gh"), "{missing}");
+        assert!(
+            missing.contains("dl does not create host paths a repo asks for"),
+            "{missing}"
+        );
+
+        let empty = launch_notice(&LaunchNotice::MountSourceEmpty).expect("a line");
+        assert!(
+            empty.starts_with("This repo's devcontainer.json mounts"),
+            "{empty}"
+        );
+        assert!(empty.contains("${localEnv:"), "{empty}");
+    }
+
+    /// Leftover containers are named, and a removal docker refused hands over
+    /// the command that does it by hand.
+    #[test]
+    fn leftover_containers_are_named_and_a_refusal_gives_the_command() {
+        let removed = launch_notice(&LaunchNotice::LeftoverContainersRemoved {
+            workspace_id: "ws".to_owned(),
+            names: NonEmpty::of(["dev_ws".to_owned(), "side_ws".to_owned()]).expect("two names"),
+        });
+        assert_eq!(
+            removed.as_deref(),
+            Some("Removed containers ws left behind: dev_ws, side_ws")
+        );
+
+        let volumes = lifecycle_notice(&LifecycleNotice::WorkspaceVolumesRemoved {
+            workspace_id: "ws".to_owned(),
+            names: NonEmpty::of(["ws-pixi".to_owned(), "dc_bazel-output".to_owned()])
+                .expect("two names"),
+        });
+        assert_eq!(
+            volumes.as_deref(),
+            Some("Removed Docker volumes only ws used: ws-pixi, dc_bazel-output")
+        );
+        let volume_kept = lifecycle_notice(&LifecycleNotice::WorkspaceVolumeNotRemoved {
+            workspace_id: "ws".to_owned(),
+            name: "ws-pixi".to_owned(),
+            reason: "docker volume rm failed".to_owned(),
+        });
+        assert_eq!(
+            volume_kept.as_deref(),
+            Some(
+                "Could not remove Docker volume ws-pixi of ws (docker volume rm failed). \
+                 Remove it with: docker volume rm ws-pixi"
+            )
+        );
+        let volume_in_use = lifecycle_notice(&LifecycleNotice::WorkspaceVolumeInUse {
+            workspace_id: "ws".to_owned(),
+            name: "dc_bazel-output".to_owned(),
+        });
+        assert_eq!(
+            volume_in_use.as_deref(),
+            Some(
+                "Kept Docker volume dc_bazel-output of ws: another container still uses it. \
+                 Find it with: docker ps -a --filter volume=dc_bazel-output"
+            )
+        );
+        let volumes_unread = lifecycle_notice(&LifecycleNotice::WorkspaceVolumesNotRead {
+            workspace_id: "ws".to_owned(),
+            reason: "docker ps failed (Code(1)): daemon down".to_owned(),
+        });
+        assert_eq!(
+            volumes_unread.as_deref(),
+            Some(
+                "Could not read which Docker volumes ws used: docker ps failed (Code(1)): daemon down"
+            )
+        );
+
+        let refused = lifecycle_notice(&LifecycleNotice::LeftoverContainersNotRemoved {
+            workspace_id: "ws".to_owned(),
+            names: NonEmpty::of(["dev_ws".to_owned()]).expect("a name"),
+            reason: "docker rm failed".to_owned(),
+        })
+        .expect("a line");
+        assert!(refused.ends_with("docker rm -f dev_ws"), "{refused}");
+
+        let unlisted = lifecycle_notice(&LifecycleNotice::LeftoverContainersNotListed {
+            workspace_id: "ws".to_owned(),
+            reason: "docker ps did not answer in time".to_owned(),
+        })
+        .expect("a line");
+        assert_eq!(
+            unlisted,
+            "Could not check for containers ws left behind: docker ps did not answer in time"
         );
     }
 
@@ -4820,6 +6752,44 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_stage_whose_failure_is_its_usual_outcome_does_not_read_as_a_fault() {
+        // #704: the hostname stage fails on most cold launches, and is marked info
+        // for that reason (#167). A warning-level stage keeps the bare sentence.
+        assert_eq!(
+            provision_event(&ProvisionEvent::StageFailed {
+                workspace: "ws".to_owned(),
+                stage: "hostname",
+                status: 1,
+                loudness: FailureLevel::Info,
+            }),
+            Some(
+                "ws: did not set the hostname (exit 1; setting it usually needs CAP_SYS_ADMIN, \
+                 which Docker drops by default), so the prompt keeps the container's own \
+                 hostname. Nothing else is affected."
+                    .to_owned()
+            )
+        );
+        assert_eq!(
+            provision_event(&ProvisionEvent::StageFailed {
+                workspace: "ws".to_owned(),
+                stage: "session-name",
+                status: 2,
+                loudness: FailureLevel::Info,
+            }),
+            Some("ws: the session-name setup stage exited 2; nothing else is affected.".to_owned())
+        );
+        assert_eq!(
+            provision_event(&ProvisionEvent::StageFailed {
+                workspace: "ws".to_owned(),
+                stage: "zellij",
+                status: 1,
+                loudness: FailureLevel::Warning,
+            }),
+            Some("ws: the zellij setup stage exited 1.".to_owned())
+        );
+    }
+
     // -----------------------------------------------------------------------
     // the storage flows' own lines
     // -----------------------------------------------------------------------
@@ -4951,6 +6921,23 @@ mod tests {
             ["Last cache sweep of blooop/devlaunch: ran out of time fetching"]
         );
         assert!(sweep_notes(&[]).is_empty(), "a clean cache says nothing");
+    }
+
+    #[test]
+    fn each_stale_workspace_gets_one_line_in_the_order_given() {
+        assert_eq!(
+            stale_image_notes([
+                ("zeta-main-1", "ghcr.io/o/img:latest"),
+                ("alpha-main-2", "ubuntu:24.04"),
+            ]),
+            [
+                "zeta-main-1 runs an older image than ghcr.io/o/img:latest now names. \
+                 Run `dl zeta-main-1 recreate` to move it.",
+                "alpha-main-2 runs an older image than ubuntu:24.04 now names. \
+                 Run `dl alpha-main-2 recreate` to move it.",
+            ]
+        );
+        assert!(stale_image_notes([]).is_empty());
     }
 
     #[test]
@@ -5241,6 +7228,53 @@ mod tests {
                  (a NaN cannot be JSON)"
                     .to_owned()
             )
+        );
+    }
+
+    fn refused_over_unpushed(remote: RemoteCheck) -> RemovalRefused {
+        RemovalRefused {
+            workspace_id: "devlaunch-main".to_owned(),
+            because: RemovalGrounds::WouldLose("1 unpushed commit(s)".to_owned()),
+            remote,
+        }
+    }
+
+    #[test]
+    fn a_remote_asked_or_never_asked_leaves_the_refusal_as_it_was() {
+        for remote in [RemoteCheck::NotAsked, RemoteCheck::Fetched] {
+            assert_eq!(
+                removal_refusal(&refused_over_unpushed(remote), "devlaunch-main rm"),
+                "devlaunch-main holds 1 unpushed commit(s). Push or commit it, or run: dl \
+                 devlaunch-main rm --force"
+            );
+        }
+    }
+
+    #[test]
+    fn an_unreachable_remote_is_quoted_by_the_first_line_git_wrote() {
+        let refusal = removal_refusal(
+            &refused_over_unpushed(RemoteCheck::Unreachable {
+                reason: "\n  \nfatal: x\nmore".to_owned(),
+            }),
+            "devlaunch-main rm",
+        );
+        assert!(
+            refusal.contains(" could not reach the remote to check (fatal: x), so "),
+            "{refusal}"
+        );
+    }
+
+    #[test]
+    fn an_unreachable_remote_git_said_nothing_about_says_so() {
+        let refusal = removal_refusal(
+            &refused_over_unpushed(RemoteCheck::Unreachable {
+                reason: String::new(),
+            }),
+            "devlaunch-main rm",
+        );
+        assert!(
+            refusal.contains(" could not reach the remote to check (no reason given), so "),
+            "{refusal}"
         );
     }
 
@@ -5554,6 +7588,265 @@ mod tests {
         assert_eq!(
             killed("my-ws", &never_ran)[0],
             "Could not kill this workspace's containers: could not run docker (TimedOut)"
+        );
+    }
+
+    /// The whole of what a prune says about the launch locks, as lines.
+    ///
+    /// Written against the *sequence* and not against `contains`, because the
+    /// defect this catches is a duplicate: an earlier draft of this block landed
+    /// twice and every line in it was correct, so nothing but the count was wrong
+    /// and nothing but a run of the binary showed it.
+    #[test]
+    fn a_prune_says_what_became_of_the_launch_locks_once_each() {
+        let report = PruneReport {
+            removed: Vec::new(),
+            withheld: Vec::new(),
+            refused: Vec::new(),
+            reclaimed: Vec::new(),
+            volumes_kept: Vec::new(),
+            worktrees: WorktreeReport::default(),
+            locks_reclaimed: vec!["r-main-aa".to_owned(), "r-main-bb".to_owned()],
+            locks_kept: vec![
+                LockKept {
+                    workspace_id: "r-main-cc".to_owned(),
+                    because: LockKeptBecause::Held,
+                },
+                LockKept {
+                    workspace_id: "r-main-dd".to_owned(),
+                    because: LockKeptBecause::ListedAgain,
+                },
+            ],
+        };
+
+        assert_eq!(
+            prune_report_lines(&report),
+            [
+                "Removed 0 clone director(ies) -- 0 B.",
+                "Reclaimed the launch locks of 2 workspace(s) devpod no longer lists.",
+                "Left the launch lock of r-main-cc: a launch of that workspace is holding it.",
+                "Left the launch lock of r-main-dd: devpod lists that workspace again. That was \
+                 not so when the plan above was printed.",
+            ]
+        );
+    }
+
+    /// A run with no locks to reclaim says nothing about them at all.
+    #[test]
+    fn a_prune_with_no_stale_launch_locks_is_silent_about_them() {
+        let report = PruneReport {
+            removed: Vec::new(),
+            withheld: Vec::new(),
+            refused: Vec::new(),
+            reclaimed: Vec::new(),
+            volumes_kept: Vec::new(),
+            worktrees: WorktreeReport::default(),
+            locks_reclaimed: Vec::new(),
+            locks_kept: Vec::new(),
+        };
+
+        assert_eq!(
+            prune_report_lines(&report),
+            ["Removed 0 clone director(ies) -- 0 B."]
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // a pull request named where a branch goes
+    // -----------------------------------------------------------------------
+
+    fn a_reference(number: u32) -> PullRequestRef {
+        PullRequestRef {
+            owner: "blooop".to_owned(),
+            repo: "devlaunch".to_owned(),
+            number,
+        }
+    }
+
+    fn a_head(branch: &str, state: PullRequestState) -> PullRequestHead {
+        PullRequestHead {
+            owner: "blooop".to_owned(),
+            repo: "devlaunch".to_owned(),
+            branch: branch.to_owned(),
+            state,
+        }
+    }
+
+    #[test]
+    fn an_open_request_reports_the_spec_it_became_and_nothing_else() {
+        assert_eq!(
+            pull_request_resolved(
+                &a_reference(579),
+                &a_head("pr_link", PullRequestState::Open),
+                "blooop/devlaunch@pr_link",
+            ),
+            ["Pull request blooop/devlaunch#579 is blooop/devlaunch@pr_link"]
+        );
+    }
+
+    #[test]
+    fn a_merged_request_warns_that_its_branch_is_probably_gone() {
+        let lines = pull_request_resolved(
+            &a_reference(579),
+            &a_head("landed", PullRequestState::Merged),
+            "blooop/devlaunch@landed",
+        );
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        assert!(lines[1].contains("has merged"), "{}", lines[1]);
+        assert!(lines[1].contains("'landed'"), "{}", lines[1]);
+    }
+
+    #[test]
+    fn a_disagreeing_prefix_is_told_which_half_to_drop() {
+        let line = pull_request_refusal(&PullRequestRefusal::Malformed(
+            PullRequestMalformed::RepoMismatch {
+                prefix_owner: "a".to_owned(),
+                prefix_repo: "b".to_owned(),
+                url_owner: "blooop".to_owned(),
+                url_repo: "devlaunch".to_owned(),
+            },
+        ));
+        assert!(line.contains("'a/b' before the '@'"), "{line}");
+        assert!(line.contains("'blooop/devlaunch' in the link"), "{line}");
+    }
+
+    #[test]
+    fn a_gh_refusal_is_reported_in_ghs_own_words() {
+        // gh writes the useful half of this -- no such request, not logged in, no
+        // such repository -- and a second wording here would go stale.
+        let line = pull_request_refusal(&PullRequestRefusal::NotLookedUp {
+            named: a_reference(579),
+            why: PullRequestUnavailable::Refused {
+                exit: Exit::Code(1),
+                reason: "could not find any pull requests".to_owned(),
+            },
+        });
+        assert_eq!(
+            line,
+            "could not look up pull request blooop/devlaunch#579: could not find any pull requests"
+        );
+    }
+
+    #[test]
+    fn no_gh_says_the_one_thing_that_needs_no_install() {
+        let line = pull_request_refusal(&PullRequestRefusal::NotLookedUp {
+            named: a_reference(579),
+            why: PullRequestUnavailable::GhMissing,
+        });
+        assert!(
+            line.contains("name the branch instead of the link"),
+            "{line}"
+        );
+    }
+
+    #[test]
+    fn a_reference_with_no_number_is_shown_the_shorthand() {
+        let line = pull_request_refusal(&PullRequestRefusal::Malformed(
+            PullRequestMalformed::NotANumber {
+                found: String::new(),
+            },
+        ));
+        assert!(line.contains("owner/repo@#579"), "{line}");
+    }
+
+    // --- dl --refresh-stale (devlaunch#673)
+
+    fn planned(verdict: Verdict) -> Planned {
+        Planned {
+            workspace_id: "myws".to_owned(),
+            reference: "ghcr.io/o/img:latest".to_owned(),
+            verdict,
+        }
+    }
+
+    #[test]
+    fn the_refresh_plan_names_the_workspace_and_what_it_will_do() {
+        assert_eq!(
+            refresh_stale_line(&planned(Verdict::Refresh)),
+            "Refreshing myws: it runs an older image than ghcr.io/o/img:latest now names."
+        );
+        assert_eq!(
+            refresh_stale_line(&planned(Verdict::Skip(Skip::Building {
+                program: "cc1plus".to_owned(),
+                pid: 77,
+            }))),
+            "Skipping myws: a build runs in it (cc1plus, pid 77). Run `dl myws recreate` once it is done."
+        );
+    }
+
+    /// Every skip says why in words of its own, so a reader can tell two apart.
+    #[test]
+    fn each_reason_to_skip_reads_differently() {
+        let reasons = [
+            Skip::LaunchUnderWay,
+            Skip::LockUnreadable {
+                why: "eacces".to_owned(),
+            },
+            Skip::ProcessesUnread {
+                why: "not running".to_owned(),
+            },
+            Skip::Building {
+                program: "make".to_owned(),
+                pid: 1,
+            },
+            Skip::AgentRunsACommand {
+                program: "bash".to_owned(),
+                pid: 1,
+            },
+            Skip::SessionsUnseen,
+            Skip::HerdrUnanswered,
+            Skip::Unresumable {
+                pane_id: "w1:p1".to_owned(),
+            },
+            Skip::AgentBusy {
+                pane_id: "w1:p1".to_owned(),
+                state: AgentState::Working,
+            },
+            Skip::AgentBusy {
+                pane_id: "w1:p1".to_owned(),
+                state: AgentState::Blocked,
+            },
+            Skip::AgentBusy {
+                pane_id: "w1:p1".to_owned(),
+                state: AgentState::Unknown,
+            },
+            Skip::AgentBusy {
+                pane_id: "w1:p1".to_owned(),
+                state: AgentState::Unanswered,
+            },
+            Skip::SessionsOutsidePanes {
+                running: 2,
+                held: 1,
+            },
+        ];
+        let lines: Vec<String> = reasons
+            .into_iter()
+            .map(|skip| refresh_stale_line(&planned(Verdict::Skip(skip))))
+            .collect();
+        for line in &lines {
+            assert!(line.starts_with("Skipping myws: "), "{line}");
+        }
+        let distinct: std::collections::BTreeSet<&String> = lines.iter().collect();
+        assert_eq!(distinct.len(), lines.len(), "{lines:#?}");
+    }
+
+    #[test]
+    fn the_refresh_summary_counts_what_happened() {
+        assert_eq!(
+            refresh_stale_summary(Tally {
+                refreshed: 2,
+                skipped: 1,
+                failed: 1
+            }),
+            "Refreshed 2 stale workspaces, skipped 1, and 1 failed."
+        );
+        assert_eq!(
+            refresh_stale_summary(Tally {
+                refreshed: 1,
+                skipped: 0,
+                failed: 0
+            }),
+            "Refreshed 1 stale workspace, skipped 0, and 0 failed."
         );
     }
 }

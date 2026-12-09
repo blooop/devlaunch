@@ -2,6 +2,19 @@ pub mod devlaunch_core
 pub fn alloc::vec::Vec<T>::say(&mut self, T)
 pub mod devlaunch_core::clients
 pub mod devlaunch_core::clients::devpod
+pub enum devlaunch_core::clients::devpod::AddFailed
+pub devlaunch_core::clients::devpod::AddFailed::NotRun(devlaunch_core::clients::devpod::NotRun)
+pub devlaunch_core::clients::devpod::AddFailed::Refused
+pub devlaunch_core::clients::devpod::AddFailed::Refused::exit: devlaunch_runner::Exit
+pub devlaunch_core::clients::devpod::AddFailed::Refused::stderr: alloc::string::String
+impl core::clone::Clone for devlaunch_core::clients::devpod::AddFailed
+pub fn devlaunch_core::clients::devpod::AddFailed::clone(&self) -> devlaunch_core::clients::devpod::AddFailed
+impl core::cmp::Eq for devlaunch_core::clients::devpod::AddFailed
+impl core::cmp::PartialEq for devlaunch_core::clients::devpod::AddFailed
+pub fn devlaunch_core::clients::devpod::AddFailed::eq(&self, &devlaunch_core::clients::devpod::AddFailed) -> bool
+impl core::fmt::Debug for devlaunch_core::clients::devpod::AddFailed
+pub fn devlaunch_core::clients::devpod::AddFailed::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::StructuralPartialEq for devlaunch_core::clients::devpod::AddFailed
 pub enum devlaunch_core::clients::devpod::ContainerState
 pub devlaunch_core::clients::devpod::ContainerState::Busy
 pub devlaunch_core::clients::devpod::ContainerState::NotFound
@@ -16,6 +29,17 @@ pub fn devlaunch_core::clients::devpod::ContainerState::eq(&self, &devlaunch_cor
 impl core::fmt::Debug for devlaunch_core::clients::devpod::ContainerState
 pub fn devlaunch_core::clients::devpod::ContainerState::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 impl core::marker::StructuralPartialEq for devlaunch_core::clients::devpod::ContainerState
+pub enum devlaunch_core::clients::devpod::EnsureProviderFailed
+pub devlaunch_core::clients::devpod::EnsureProviderFailed::AddFailed(devlaunch_core::clients::devpod::AddFailed)
+pub devlaunch_core::clients::devpod::EnsureProviderFailed::ListUnreadable(devlaunch_core::clients::devpod::ProviderListUnreadable)
+impl core::clone::Clone for devlaunch_core::clients::devpod::EnsureProviderFailed
+pub fn devlaunch_core::clients::devpod::EnsureProviderFailed::clone(&self) -> devlaunch_core::clients::devpod::EnsureProviderFailed
+impl core::cmp::Eq for devlaunch_core::clients::devpod::EnsureProviderFailed
+impl core::cmp::PartialEq for devlaunch_core::clients::devpod::EnsureProviderFailed
+pub fn devlaunch_core::clients::devpod::EnsureProviderFailed::eq(&self, &devlaunch_core::clients::devpod::EnsureProviderFailed) -> bool
+impl core::fmt::Debug for devlaunch_core::clients::devpod::EnsureProviderFailed
+pub fn devlaunch_core::clients::devpod::EnsureProviderFailed::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::StructuralPartialEq for devlaunch_core::clients::devpod::EnsureProviderFailed
 pub enum devlaunch_core::clients::devpod::ListingUnreadable
 pub devlaunch_core::clients::devpod::ListingUnreadable::Failed
 pub devlaunch_core::clients::devpod::ListingUnreadable::Failed::exit: devlaunch_runner::Exit
@@ -50,6 +74,20 @@ pub fn devlaunch_core::clients::devpod::NotAListing::eq(&self, &devlaunch_core::
 impl core::fmt::Debug for devlaunch_core::clients::devpod::NotAListing
 pub fn devlaunch_core::clients::devpod::NotAListing::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 impl core::marker::StructuralPartialEq for devlaunch_core::clients::devpod::NotAListing
+pub enum devlaunch_core::clients::devpod::NotAProviderListing
+pub devlaunch_core::clients::devpod::NotAProviderListing::NotJson
+pub devlaunch_core::clients::devpod::NotAProviderListing::NotJson::output: alloc::string::String
+pub devlaunch_core::clients::devpod::NotAProviderListing::NotJson::reason: alloc::string::String
+pub devlaunch_core::clients::devpod::NotAProviderListing::NotKeyedByName
+pub devlaunch_core::clients::devpod::NotAProviderListing::NotKeyedByName::kind: devlaunch_core::json::JsonKind
+impl core::clone::Clone for devlaunch_core::clients::devpod::NotAProviderListing
+pub fn devlaunch_core::clients::devpod::NotAProviderListing::clone(&self) -> devlaunch_core::clients::devpod::NotAProviderListing
+impl core::cmp::Eq for devlaunch_core::clients::devpod::NotAProviderListing
+impl core::cmp::PartialEq for devlaunch_core::clients::devpod::NotAProviderListing
+pub fn devlaunch_core::clients::devpod::NotAProviderListing::eq(&self, &devlaunch_core::clients::devpod::NotAProviderListing) -> bool
+impl core::fmt::Debug for devlaunch_core::clients::devpod::NotAProviderListing
+pub fn devlaunch_core::clients::devpod::NotAProviderListing::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::StructuralPartialEq for devlaunch_core::clients::devpod::NotAProviderListing
 pub enum devlaunch_core::clients::devpod::NotRun
 pub devlaunch_core::clients::devpod::NotRun::Blocked(devlaunch_runner::OsFailure)
 pub devlaunch_core::clients::devpod::NotRun::NotInstalled
@@ -75,6 +113,32 @@ impl core::fmt::Debug for devlaunch_core::clients::devpod::Patience
 pub fn devlaunch_core::clients::devpod::Patience::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 impl core::marker::Copy for devlaunch_core::clients::devpod::Patience
 impl core::marker::StructuralPartialEq for devlaunch_core::clients::devpod::Patience
+pub enum devlaunch_core::clients::devpod::ProviderListUnreadable
+pub devlaunch_core::clients::devpod::ProviderListUnreadable::Failed
+pub devlaunch_core::clients::devpod::ProviderListUnreadable::Failed::exit: devlaunch_runner::Exit
+pub devlaunch_core::clients::devpod::ProviderListUnreadable::Failed::stderr: alloc::string::String
+pub devlaunch_core::clients::devpod::ProviderListUnreadable::NotRun(devlaunch_core::clients::devpod::NotRun)
+pub devlaunch_core::clients::devpod::ProviderListUnreadable::Unreadable(devlaunch_core::clients::devpod::NotAProviderListing)
+impl core::clone::Clone for devlaunch_core::clients::devpod::ProviderListUnreadable
+pub fn devlaunch_core::clients::devpod::ProviderListUnreadable::clone(&self) -> devlaunch_core::clients::devpod::ProviderListUnreadable
+impl core::cmp::Eq for devlaunch_core::clients::devpod::ProviderListUnreadable
+impl core::cmp::PartialEq for devlaunch_core::clients::devpod::ProviderListUnreadable
+pub fn devlaunch_core::clients::devpod::ProviderListUnreadable::eq(&self, &devlaunch_core::clients::devpod::ProviderListUnreadable) -> bool
+impl core::fmt::Debug for devlaunch_core::clients::devpod::ProviderListUnreadable
+pub fn devlaunch_core::clients::devpod::ProviderListUnreadable::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::StructuralPartialEq for devlaunch_core::clients::devpod::ProviderListUnreadable
+pub enum devlaunch_core::clients::devpod::ProviderRegistration
+pub devlaunch_core::clients::devpod::ProviderRegistration::Added
+pub devlaunch_core::clients::devpod::ProviderRegistration::AlreadyRegistered
+impl core::clone::Clone for devlaunch_core::clients::devpod::ProviderRegistration
+pub fn devlaunch_core::clients::devpod::ProviderRegistration::clone(&self) -> devlaunch_core::clients::devpod::ProviderRegistration
+impl core::cmp::Eq for devlaunch_core::clients::devpod::ProviderRegistration
+impl core::cmp::PartialEq for devlaunch_core::clients::devpod::ProviderRegistration
+pub fn devlaunch_core::clients::devpod::ProviderRegistration::eq(&self, &devlaunch_core::clients::devpod::ProviderRegistration) -> bool
+impl core::fmt::Debug for devlaunch_core::clients::devpod::ProviderRegistration
+pub fn devlaunch_core::clients::devpod::ProviderRegistration::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::Copy for devlaunch_core::clients::devpod::ProviderRegistration
+impl core::marker::StructuralPartialEq for devlaunch_core::clients::devpod::ProviderRegistration
 pub enum devlaunch_core::clients::devpod::StatusUnreadable
 pub devlaunch_core::clients::devpod::StatusUnreadable::Failed
 pub devlaunch_core::clients::devpod::StatusUnreadable::Failed::exit: devlaunch_runner::Exit
@@ -120,6 +184,20 @@ pub fn devlaunch_core::clients::devpod::Workspace::fmt(&self, &mut core::fmt::Fo
 impl core::marker::StructuralPartialEq for devlaunch_core::clients::devpod::Workspace
 pub fn devlaunch_core::clients::devpod::reads_as_arm(&str) -> bool
 pub mod devlaunch_core::clients::devpod_home
+pub enum devlaunch_core::clients::devpod_home::Damage
+pub devlaunch_core::clients::devpod_home::Damage::Empty
+pub devlaunch_core::clients::devpod_home::Damage::NotAnObject
+pub devlaunch_core::clients::devpod_home::Damage::NotAnObject::kind: devlaunch_core::json::JsonKind
+pub devlaunch_core::clients::devpod_home::Damage::NotJson
+pub devlaunch_core::clients::devpod_home::Damage::NotJson::reason: alloc::string::String
+impl core::clone::Clone for devlaunch_core::clients::devpod_home::Damage
+pub fn devlaunch_core::clients::devpod_home::Damage::clone(&self) -> devlaunch_core::clients::devpod_home::Damage
+impl core::cmp::Eq for devlaunch_core::clients::devpod_home::Damage
+impl core::cmp::PartialEq for devlaunch_core::clients::devpod_home::Damage
+pub fn devlaunch_core::clients::devpod_home::Damage::eq(&self, &devlaunch_core::clients::devpod_home::Damage) -> bool
+impl core::fmt::Debug for devlaunch_core::clients::devpod_home::Damage
+pub fn devlaunch_core::clients::devpod_home::Damage::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::StructuralPartialEq for devlaunch_core::clients::devpod_home::Damage
 pub enum devlaunch_core::clients::devpod_home::RepointFailure
 pub devlaunch_core::clients::devpod_home::RepointFailure::NotADevpodRecord
 pub devlaunch_core::clients::devpod_home::RepointFailure::NotADevpodRecord::path: std::path::PathBuf
@@ -140,6 +218,19 @@ pub fn devlaunch_core::clients::devpod_home::RepointFailure::eq(&self, &devlaunc
 impl core::fmt::Debug for devlaunch_core::clients::devpod_home::RepointFailure
 pub fn devlaunch_core::clients::devpod_home::RepointFailure::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 impl core::marker::StructuralPartialEq for devlaunch_core::clients::devpod_home::RepointFailure
+pub struct devlaunch_core::clients::devpod_home::DamagedRecord
+pub devlaunch_core::clients::devpod_home::DamagedRecord::damage: devlaunch_core::clients::devpod_home::Damage
+pub devlaunch_core::clients::devpod_home::DamagedRecord::path: std::path::PathBuf
+pub devlaunch_core::clients::devpod_home::DamagedRecord::workspace_id: alloc::string::String
+impl core::clone::Clone for devlaunch_core::clients::devpod_home::DamagedRecord
+pub fn devlaunch_core::clients::devpod_home::DamagedRecord::clone(&self) -> devlaunch_core::clients::devpod_home::DamagedRecord
+impl core::cmp::Eq for devlaunch_core::clients::devpod_home::DamagedRecord
+impl core::cmp::PartialEq for devlaunch_core::clients::devpod_home::DamagedRecord
+pub fn devlaunch_core::clients::devpod_home::DamagedRecord::eq(&self, &devlaunch_core::clients::devpod_home::DamagedRecord) -> bool
+impl core::fmt::Debug for devlaunch_core::clients::devpod_home::DamagedRecord
+pub fn devlaunch_core::clients::devpod_home::DamagedRecord::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::StructuralPartialEq for devlaunch_core::clients::devpod_home::DamagedRecord
+pub fn devlaunch_core::clients::devpod_home::damaged_records(&devlaunch_core::clients::devpod_home::DevpodHome) -> alloc::vec::Vec<devlaunch_core::clients::devpod_home::DamagedRecord>
 pub mod devlaunch_core::clients::gh
 pub enum devlaunch_core::clients::gh::GhEvent
 pub devlaunch_core::clients::gh::GhEvent::CouldNotRun(devlaunch_core::clients::gh::GhUnavailable)
@@ -167,6 +258,50 @@ impl core::fmt::Debug for devlaunch_core::clients::gh::GhUnavailable
 pub fn devlaunch_core::clients::gh::GhUnavailable::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 impl core::marker::Copy for devlaunch_core::clients::gh::GhUnavailable
 impl core::marker::StructuralPartialEq for devlaunch_core::clients::gh::GhUnavailable
+pub enum devlaunch_core::clients::gh::PullRequestState
+pub devlaunch_core::clients::gh::PullRequestState::Closed
+pub devlaunch_core::clients::gh::PullRequestState::Merged
+pub devlaunch_core::clients::gh::PullRequestState::Open
+pub devlaunch_core::clients::gh::PullRequestState::Other(alloc::string::String)
+impl core::clone::Clone for devlaunch_core::clients::gh::PullRequestState
+pub fn devlaunch_core::clients::gh::PullRequestState::clone(&self) -> devlaunch_core::clients::gh::PullRequestState
+impl core::cmp::Eq for devlaunch_core::clients::gh::PullRequestState
+impl core::cmp::PartialEq for devlaunch_core::clients::gh::PullRequestState
+pub fn devlaunch_core::clients::gh::PullRequestState::eq(&self, &devlaunch_core::clients::gh::PullRequestState) -> bool
+impl core::fmt::Debug for devlaunch_core::clients::gh::PullRequestState
+pub fn devlaunch_core::clients::gh::PullRequestState::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::StructuralPartialEq for devlaunch_core::clients::gh::PullRequestState
+pub enum devlaunch_core::clients::gh::PullRequestUnavailable
+pub devlaunch_core::clients::gh::PullRequestUnavailable::Blocked(devlaunch_runner::OsFailure)
+pub devlaunch_core::clients::gh::PullRequestUnavailable::GhMissing
+pub devlaunch_core::clients::gh::PullRequestUnavailable::HeadRepositoryGone
+pub devlaunch_core::clients::gh::PullRequestUnavailable::Refused
+pub devlaunch_core::clients::gh::PullRequestUnavailable::Refused::exit: devlaunch_runner::Exit
+pub devlaunch_core::clients::gh::PullRequestUnavailable::Refused::reason: alloc::string::String
+pub devlaunch_core::clients::gh::PullRequestUnavailable::TimedOut
+pub devlaunch_core::clients::gh::PullRequestUnavailable::Unreadable
+impl core::clone::Clone for devlaunch_core::clients::gh::PullRequestUnavailable
+pub fn devlaunch_core::clients::gh::PullRequestUnavailable::clone(&self) -> devlaunch_core::clients::gh::PullRequestUnavailable
+impl core::cmp::Eq for devlaunch_core::clients::gh::PullRequestUnavailable
+impl core::cmp::PartialEq for devlaunch_core::clients::gh::PullRequestUnavailable
+pub fn devlaunch_core::clients::gh::PullRequestUnavailable::eq(&self, &devlaunch_core::clients::gh::PullRequestUnavailable) -> bool
+impl core::fmt::Debug for devlaunch_core::clients::gh::PullRequestUnavailable
+pub fn devlaunch_core::clients::gh::PullRequestUnavailable::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::StructuralPartialEq for devlaunch_core::clients::gh::PullRequestUnavailable
+pub struct devlaunch_core::clients::gh::PullRequestHead
+pub devlaunch_core::clients::gh::PullRequestHead::branch: alloc::string::String
+pub devlaunch_core::clients::gh::PullRequestHead::owner: alloc::string::String
+pub devlaunch_core::clients::gh::PullRequestHead::repo: alloc::string::String
+pub devlaunch_core::clients::gh::PullRequestHead::state: devlaunch_core::clients::gh::PullRequestState
+impl core::clone::Clone for devlaunch_core::clients::gh::PullRequestHead
+pub fn devlaunch_core::clients::gh::PullRequestHead::clone(&self) -> devlaunch_core::clients::gh::PullRequestHead
+impl core::cmp::Eq for devlaunch_core::clients::gh::PullRequestHead
+impl core::cmp::PartialEq for devlaunch_core::clients::gh::PullRequestHead
+pub fn devlaunch_core::clients::gh::PullRequestHead::eq(&self, &devlaunch_core::clients::gh::PullRequestHead) -> bool
+impl core::fmt::Debug for devlaunch_core::clients::gh::PullRequestHead
+pub fn devlaunch_core::clients::gh::PullRequestHead::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::StructuralPartialEq for devlaunch_core::clients::gh::PullRequestHead
+pub fn devlaunch_core::clients::gh::pull_request_head(&dyn devlaunch_runner::Runner, &str, &str, u32) -> core::result::Result<devlaunch_core::clients::gh::PullRequestHead, devlaunch_core::clients::gh::PullRequestUnavailable>
 pub mod devlaunch_core::clients::git
 pub enum devlaunch_core::clients::git::Failure
 pub devlaunch_core::clients::git::Failure::BranchAlreadyExists
@@ -231,6 +366,23 @@ impl core::fmt::Debug for devlaunch_core::clients::ssh::UnsafeRequest
 pub fn devlaunch_core::clients::ssh::UnsafeRequest::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 impl core::marker::StructuralPartialEq for devlaunch_core::clients::ssh::UnsafeRequest
 pub fn devlaunch_core::clients::ssh::tty_disabled_by_environment() -> bool
+pub struct devlaunch_core::clients::ProfileName(_)
+impl devlaunch_core::clients::ProfileName
+pub fn devlaunch_core::clients::ProfileName::as_str(&self) -> &str
+pub fn devlaunch_core::clients::ProfileName::parse(&str) -> core::option::Option<Self>
+impl core::clone::Clone for devlaunch_core::clients::ProfileName
+pub fn devlaunch_core::clients::ProfileName::clone(&self) -> devlaunch_core::clients::ProfileName
+impl core::cmp::Eq for devlaunch_core::clients::ProfileName
+impl core::cmp::PartialEq for devlaunch_core::clients::ProfileName
+pub fn devlaunch_core::clients::ProfileName::eq(&self, &devlaunch_core::clients::ProfileName) -> bool
+impl core::fmt::Debug for devlaunch_core::clients::ProfileName
+pub fn devlaunch_core::clients::ProfileName::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::StructuralPartialEq for devlaunch_core::clients::ProfileName
+pub fn devlaunch_core::clients::herdr_agent_named(&str) -> core::option::Option<&'static str>
+pub fn devlaunch_core::clients::herdr_binary_from_process() -> core::option::Option<alloc::string::String>
+pub fn devlaunch_core::clients::herdr_is_assignment(&str) -> bool
+pub fn devlaunch_core::clients::herdr_resume_line(&str) -> core::option::Option<alloc::string::String>
+pub fn devlaunch_core::clients::herdr_resume_lines() -> alloc::vec::Vec<alloc::string::String>
 pub mod devlaunch_core::domain
 pub mod devlaunch_core::domain::config
 pub enum devlaunch_core::domain::config::ConfigError
@@ -291,6 +443,9 @@ pub devlaunch_core::domain::locks::LockError::CreateParent::path: std::path::Pat
 pub devlaunch_core::domain::locks::LockError::Open
 pub devlaunch_core::domain::locks::LockError::Open::failure: devlaunch_core::domain::metadata::OsFailure
 pub devlaunch_core::domain::locks::LockError::Open::path: std::path::PathBuf
+pub devlaunch_core::domain::locks::LockError::Superseded
+pub devlaunch_core::domain::locks::LockError::Superseded::attempts: usize
+pub devlaunch_core::domain::locks::LockError::Superseded::path: std::path::PathBuf
 impl core::clone::Clone for devlaunch_core::domain::locks::LockError
 pub fn devlaunch_core::domain::locks::LockError::clone(&self) -> devlaunch_core::domain::locks::LockError
 impl core::cmp::Eq for devlaunch_core::domain::locks::LockError
@@ -299,6 +454,20 @@ pub fn devlaunch_core::domain::locks::LockError::eq(&self, &devlaunch_core::doma
 impl core::fmt::Debug for devlaunch_core::domain::locks::LockError
 pub fn devlaunch_core::domain::locks::LockError::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 impl core::marker::StructuralPartialEq for devlaunch_core::domain::locks::LockError
+pub enum devlaunch_core::domain::locks::Reclaimed
+pub devlaunch_core::domain::locks::Reclaimed::AlreadyGone
+pub devlaunch_core::domain::locks::Reclaimed::Held
+pub devlaunch_core::domain::locks::Reclaimed::Refused(devlaunch_core::domain::metadata::OsFailure)
+pub devlaunch_core::domain::locks::Reclaimed::Removed
+impl core::clone::Clone for devlaunch_core::domain::locks::Reclaimed
+pub fn devlaunch_core::domain::locks::Reclaimed::clone(&self) -> devlaunch_core::domain::locks::Reclaimed
+impl core::cmp::Eq for devlaunch_core::domain::locks::Reclaimed
+impl core::cmp::PartialEq for devlaunch_core::domain::locks::Reclaimed
+pub fn devlaunch_core::domain::locks::Reclaimed::eq(&self, &devlaunch_core::domain::locks::Reclaimed) -> bool
+impl core::fmt::Debug for devlaunch_core::domain::locks::Reclaimed
+pub fn devlaunch_core::domain::locks::Reclaimed::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::StructuralPartialEq for devlaunch_core::domain::locks::Reclaimed
+pub fn devlaunch_core::domain::locks::reclaim(&std::path::Path) -> devlaunch_core::domain::locks::Reclaimed
 pub mod devlaunch_core::domain::metadata
 pub enum devlaunch_core::domain::metadata::Backup
 pub devlaunch_core::domain::metadata::Backup::Copied
@@ -497,6 +666,48 @@ pub fn devlaunch_core::domain::model::WorktreeInfo::fmt(&self, &mut core::fmt::F
 impl core::marker::StructuralPartialEq for devlaunch_core::domain::model::WorktreeInfo
 impl serde_core::ser::Serialize for devlaunch_core::domain::model::WorktreeInfo
 pub fn devlaunch_core::domain::model::WorktreeInfo::serialize<__S>(&self, __S) -> core::result::Result<<__S as serde_core::ser::Serializer>::Ok, <__S as serde_core::ser::Serializer>::Error> where __S: serde_core::ser::Serializer
+pub mod devlaunch_core::domain::pull_request
+pub enum devlaunch_core::domain::pull_request::Classified
+pub devlaunch_core::domain::pull_request::Classified::Malformed(devlaunch_core::domain::pull_request::Malformed)
+pub devlaunch_core::domain::pull_request::Classified::Names(devlaunch_core::domain::pull_request::PullRequestRef)
+pub devlaunch_core::domain::pull_request::Classified::NotOne
+impl core::clone::Clone for devlaunch_core::domain::pull_request::Classified
+pub fn devlaunch_core::domain::pull_request::Classified::clone(&self) -> devlaunch_core::domain::pull_request::Classified
+impl core::cmp::Eq for devlaunch_core::domain::pull_request::Classified
+impl core::cmp::PartialEq for devlaunch_core::domain::pull_request::Classified
+pub fn devlaunch_core::domain::pull_request::Classified::eq(&self, &devlaunch_core::domain::pull_request::Classified) -> bool
+impl core::fmt::Debug for devlaunch_core::domain::pull_request::Classified
+pub fn devlaunch_core::domain::pull_request::Classified::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::StructuralPartialEq for devlaunch_core::domain::pull_request::Classified
+pub enum devlaunch_core::domain::pull_request::Malformed
+pub devlaunch_core::domain::pull_request::Malformed::NotANumber
+pub devlaunch_core::domain::pull_request::Malformed::NotANumber::found: alloc::string::String
+pub devlaunch_core::domain::pull_request::Malformed::RepoMismatch
+pub devlaunch_core::domain::pull_request::Malformed::RepoMismatch::prefix_owner: alloc::string::String
+pub devlaunch_core::domain::pull_request::Malformed::RepoMismatch::prefix_repo: alloc::string::String
+pub devlaunch_core::domain::pull_request::Malformed::RepoMismatch::url_owner: alloc::string::String
+pub devlaunch_core::domain::pull_request::Malformed::RepoMismatch::url_repo: alloc::string::String
+impl core::clone::Clone for devlaunch_core::domain::pull_request::Malformed
+pub fn devlaunch_core::domain::pull_request::Malformed::clone(&self) -> devlaunch_core::domain::pull_request::Malformed
+impl core::cmp::Eq for devlaunch_core::domain::pull_request::Malformed
+impl core::cmp::PartialEq for devlaunch_core::domain::pull_request::Malformed
+pub fn devlaunch_core::domain::pull_request::Malformed::eq(&self, &devlaunch_core::domain::pull_request::Malformed) -> bool
+impl core::fmt::Debug for devlaunch_core::domain::pull_request::Malformed
+pub fn devlaunch_core::domain::pull_request::Malformed::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::StructuralPartialEq for devlaunch_core::domain::pull_request::Malformed
+pub struct devlaunch_core::domain::pull_request::PullRequestRef
+pub devlaunch_core::domain::pull_request::PullRequestRef::number: u32
+pub devlaunch_core::domain::pull_request::PullRequestRef::owner: alloc::string::String
+pub devlaunch_core::domain::pull_request::PullRequestRef::repo: alloc::string::String
+impl core::clone::Clone for devlaunch_core::domain::pull_request::PullRequestRef
+pub fn devlaunch_core::domain::pull_request::PullRequestRef::clone(&self) -> devlaunch_core::domain::pull_request::PullRequestRef
+impl core::cmp::Eq for devlaunch_core::domain::pull_request::PullRequestRef
+impl core::cmp::PartialEq for devlaunch_core::domain::pull_request::PullRequestRef
+pub fn devlaunch_core::domain::pull_request::PullRequestRef::eq(&self, &devlaunch_core::domain::pull_request::PullRequestRef) -> bool
+impl core::fmt::Debug for devlaunch_core::domain::pull_request::PullRequestRef
+pub fn devlaunch_core::domain::pull_request::PullRequestRef::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::StructuralPartialEq for devlaunch_core::domain::pull_request::PullRequestRef
+pub fn devlaunch_core::domain::pull_request::classify(&str) -> devlaunch_core::domain::pull_request::Classified
 pub mod devlaunch_core::domain::spec
 pub enum devlaunch_core::domain::spec::DevcontainerRefError
 pub devlaunch_core::domain::spec::DevcontainerRefError::FlagLike
@@ -617,6 +828,7 @@ pub struct devlaunch_core::domain::workspace_state::NonEmpty<T>
 impl devlaunch_core::domain::workspace_state::NonEmpty<devlaunch_core::domain::workspace_state::Loss>
 pub fn devlaunch_core::domain::workspace_state::NonEmpty<devlaunch_core::domain::workspace_state::Loss>::describe(&self) -> alloc::string::String
 impl<T> devlaunch_core::domain::workspace_state::NonEmpty<T>
+pub fn devlaunch_core::domain::workspace_state::NonEmpty<T>::first(&self) -> &T
 pub fn devlaunch_core::domain::workspace_state::NonEmpty<T>::iter(&self) -> impl core::iter::traits::iterator::Iterator<Item = &T>
 pub fn devlaunch_core::domain::workspace_state::NonEmpty<T>::of(impl core::iter::traits::collect::IntoIterator<Item = T>) -> core::option::Option<Self>
 impl<T: core::clone::Clone> core::clone::Clone for devlaunch_core::domain::workspace_state::NonEmpty<T>
@@ -647,9 +859,91 @@ pub fn devlaunch_core::domain::xdg::clone_root_in(&std::path::Path) -> std::path
 pub fn devlaunch_core::domain::xdg::config_home() -> core::result::Result<std::path::PathBuf, devlaunch_core::domain::xdg::NoHomeDirectory>
 pub fn devlaunch_core::domain::xdg::devlaunch_cache() -> core::result::Result<std::path::PathBuf, devlaunch_core::domain::xdg::NoHomeDirectory>
 pub mod devlaunch_core::flows
+pub mod devlaunch_core::flows::agent_sessions
+pub enum devlaunch_core::flows::agent_sessions::Restarted
+pub devlaunch_core::flows::agent_sessions::Restarted::NotTyped
+pub devlaunch_core::flows::agent_sessions::Restarted::NotTyped::line: alloc::string::String
+pub devlaunch_core::flows::agent_sessions::Restarted::NotTyped::pane_id: alloc::string::String
+pub devlaunch_core::flows::agent_sessions::Restarted::OwnPane
+pub devlaunch_core::flows::agent_sessions::Restarted::OwnPane::line: alloc::string::String
+pub devlaunch_core::flows::agent_sessions::Restarted::OwnPane::pane_id: alloc::string::String
+pub devlaunch_core::flows::agent_sessions::Restarted::Typed
+pub devlaunch_core::flows::agent_sessions::Restarted::Typed::pane_id: alloc::string::String
+impl core::clone::Clone for devlaunch_core::flows::agent_sessions::Restarted
+pub fn devlaunch_core::flows::agent_sessions::Restarted::clone(&self) -> devlaunch_core::flows::agent_sessions::Restarted
+impl core::cmp::Eq for devlaunch_core::flows::agent_sessions::Restarted
+impl core::cmp::PartialEq for devlaunch_core::flows::agent_sessions::Restarted
+pub fn devlaunch_core::flows::agent_sessions::Restarted::eq(&self, &devlaunch_core::flows::agent_sessions::Restarted) -> bool
+impl core::fmt::Debug for devlaunch_core::flows::agent_sessions::Restarted
+pub fn devlaunch_core::flows::agent_sessions::Restarted::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::StructuralPartialEq for devlaunch_core::flows::agent_sessions::Restarted
+pub struct devlaunch_core::flows::agent_sessions::HeldSession
+pub devlaunch_core::flows::agent_sessions::HeldSession::line: alloc::vec::Vec<alloc::string::String>
+pub devlaunch_core::flows::agent_sessions::HeldSession::pane_id: alloc::string::String
+impl devlaunch_core::flows::agent_sessions::HeldSession
+pub fn devlaunch_core::flows::agent_sessions::HeldSession::shell_line(&self) -> alloc::string::String
+impl core::clone::Clone for devlaunch_core::flows::agent_sessions::HeldSession
+pub fn devlaunch_core::flows::agent_sessions::HeldSession::clone(&self) -> devlaunch_core::flows::agent_sessions::HeldSession
+impl core::cmp::Eq for devlaunch_core::flows::agent_sessions::HeldSession
+impl core::cmp::PartialEq for devlaunch_core::flows::agent_sessions::HeldSession
+pub fn devlaunch_core::flows::agent_sessions::HeldSession::eq(&self, &devlaunch_core::flows::agent_sessions::HeldSession) -> bool
+impl core::fmt::Debug for devlaunch_core::flows::agent_sessions::HeldSession
+pub fn devlaunch_core::flows::agent_sessions::HeldSession::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::StructuralPartialEq for devlaunch_core::flows::agent_sessions::HeldSession
+pub struct devlaunch_core::flows::agent_sessions::HeldSessions
+pub devlaunch_core::flows::agent_sessions::HeldSessions::sessions: alloc::vec::Vec<devlaunch_core::flows::agent_sessions::HeldSession>
+pub devlaunch_core::flows::agent_sessions::HeldSessions::unresumable: alloc::vec::Vec<devlaunch_core::flows::agent_sessions::UnresumablePane>
+impl core::clone::Clone for devlaunch_core::flows::agent_sessions::HeldSessions
+pub fn devlaunch_core::flows::agent_sessions::HeldSessions::clone(&self) -> devlaunch_core::flows::agent_sessions::HeldSessions
+impl core::cmp::Eq for devlaunch_core::flows::agent_sessions::HeldSessions
+impl core::cmp::PartialEq for devlaunch_core::flows::agent_sessions::HeldSessions
+pub fn devlaunch_core::flows::agent_sessions::HeldSessions::eq(&self, &devlaunch_core::flows::agent_sessions::HeldSessions) -> bool
+impl core::default::Default for devlaunch_core::flows::agent_sessions::HeldSessions
+pub fn devlaunch_core::flows::agent_sessions::HeldSessions::default() -> devlaunch_core::flows::agent_sessions::HeldSessions
+impl core::fmt::Debug for devlaunch_core::flows::agent_sessions::HeldSessions
+pub fn devlaunch_core::flows::agent_sessions::HeldSessions::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::StructuralPartialEq for devlaunch_core::flows::agent_sessions::HeldSessions
+pub struct devlaunch_core::flows::agent_sessions::HerdrPanes
+impl devlaunch_core::flows::agent_sessions::HerdrPanes
+pub fn devlaunch_core::flows::agent_sessions::HerdrPanes::from_host(&devlaunch_core::flows::launch::Host) -> core::option::Option<Self>
+impl core::clone::Clone for devlaunch_core::flows::agent_sessions::HerdrPanes
+pub fn devlaunch_core::flows::agent_sessions::HerdrPanes::clone(&self) -> devlaunch_core::flows::agent_sessions::HerdrPanes
+impl core::cmp::Eq for devlaunch_core::flows::agent_sessions::HerdrPanes
+impl core::cmp::PartialEq for devlaunch_core::flows::agent_sessions::HerdrPanes
+pub fn devlaunch_core::flows::agent_sessions::HerdrPanes::eq(&self, &devlaunch_core::flows::agent_sessions::HerdrPanes) -> bool
+impl core::fmt::Debug for devlaunch_core::flows::agent_sessions::HerdrPanes
+pub fn devlaunch_core::flows::agent_sessions::HerdrPanes::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::StructuralPartialEq for devlaunch_core::flows::agent_sessions::HerdrPanes
+pub struct devlaunch_core::flows::agent_sessions::UnresumablePane
+pub devlaunch_core::flows::agent_sessions::UnresumablePane::agent: alloc::string::String
+pub devlaunch_core::flows::agent_sessions::UnresumablePane::pane_id: alloc::string::String
+impl core::clone::Clone for devlaunch_core::flows::agent_sessions::UnresumablePane
+pub fn devlaunch_core::flows::agent_sessions::UnresumablePane::clone(&self) -> devlaunch_core::flows::agent_sessions::UnresumablePane
+impl core::cmp::Eq for devlaunch_core::flows::agent_sessions::UnresumablePane
+impl core::cmp::PartialEq for devlaunch_core::flows::agent_sessions::UnresumablePane
+pub fn devlaunch_core::flows::agent_sessions::UnresumablePane::eq(&self, &devlaunch_core::flows::agent_sessions::UnresumablePane) -> bool
+impl core::fmt::Debug for devlaunch_core::flows::agent_sessions::UnresumablePane
+pub fn devlaunch_core::flows::agent_sessions::UnresumablePane::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::StructuralPartialEq for devlaunch_core::flows::agent_sessions::UnresumablePane
+pub fn devlaunch_core::flows::agent_sessions::collect(&dyn devlaunch_runner::Runner, &devlaunch_core::flows::agent_sessions::HerdrPanes, &str, &dyn core::ops::function::Fn(&std::path::Path) -> core::option::Option<alloc::string::String>) -> core::option::Option<devlaunch_core::flows::agent_sessions::HeldSessions>
+pub fn devlaunch_core::flows::agent_sessions::restart(&dyn devlaunch_runner::Runner, &devlaunch_core::flows::agent_sessions::HerdrPanes, &devlaunch_core::flows::agent_sessions::HeldSessions, &dyn core::ops::function::Fn(core::time::Duration)) -> alloc::vec::Vec<devlaunch_core::flows::agent_sessions::Restarted>
 pub mod devlaunch_core::flows::agent_worktrees
+pub enum devlaunch_core::flows::agent_worktrees::AgentOwner
+pub devlaunch_core::flows::agent_worktrees::AgentOwner::CouldNotTell(alloc::string::String)
+pub devlaunch_core::flows::agent_worktrees::AgentOwner::StillRunning(alloc::string::String)
+impl core::clone::Clone for devlaunch_core::flows::agent_worktrees::AgentOwner
+pub fn devlaunch_core::flows::agent_worktrees::AgentOwner::clone(&self) -> devlaunch_core::flows::agent_worktrees::AgentOwner
+impl core::cmp::Eq for devlaunch_core::flows::agent_worktrees::AgentOwner
+impl core::cmp::PartialEq for devlaunch_core::flows::agent_worktrees::AgentOwner
+pub fn devlaunch_core::flows::agent_worktrees::AgentOwner::eq(&self, &devlaunch_core::flows::agent_worktrees::AgentOwner) -> bool
+impl core::fmt::Debug for devlaunch_core::flows::agent_worktrees::AgentOwner
+pub fn devlaunch_core::flows::agent_worktrees::AgentOwner::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::StructuralPartialEq for devlaunch_core::flows::agent_worktrees::AgentOwner
 pub enum devlaunch_core::flows::agent_worktrees::Blank
 pub devlaunch_core::flows::agent_worktrees::Blank::ASiteSitsInside
+pub devlaunch_core::flows::agent_worktrees::Blank::AgentLock
+pub devlaunch_core::flows::agent_worktrees::Blank::AgentLock::owner: devlaunch_core::flows::agent_worktrees::AgentOwner
+pub devlaunch_core::flows::agent_worktrees::Blank::AgentLock::reason: alloc::string::String
 pub devlaunch_core::flows::agent_worktrees::Blank::AppearedAfterThePlan
 pub devlaunch_core::flows::agent_worktrees::Blank::GitWouldNotSay(devlaunch_core::domain::workspace_state::CouldNotTell)
 pub devlaunch_core::flows::agent_worktrees::Blank::NotThisClonesToAccountFor(devlaunch_core::flows::agent_worktrees::Unaccountable)
@@ -683,6 +977,7 @@ pub devlaunch_core::flows::agent_worktrees::NoRecipe::LockfileDoesNotNameIt
 pub devlaunch_core::flows::agent_worktrees::NoRecipe::LockfileDoesNotNameIt::environment: alloc::string::String
 pub devlaunch_core::flows::agent_worktrees::NoRecipe::LockfileRebuildsAnotherDirectory
 pub devlaunch_core::flows::agent_worktrees::NoRecipe::LockfileRebuildsAnotherDirectory::environment: alloc::string::String
+pub devlaunch_core::flows::agent_worktrees::NoRecipe::ManifestAbsent
 pub devlaunch_core::flows::agent_worktrees::NoRecipe::NoReaderRecognisedIt
 pub devlaunch_core::flows::agent_worktrees::NoRecipe::RecordNamesNoEnvironment
 impl devlaunch_core::flows::agent_worktrees::NoRecipe
@@ -698,6 +993,7 @@ impl core::marker::StructuralPartialEq for devlaunch_core::flows::agent_worktree
 pub enum devlaunch_core::flows::agent_worktrees::NotDerivableNow
 pub devlaunch_core::flows::agent_worktrees::NotDerivableNow::Answered(alloc::boxed::Box<devlaunch_core::flows::agent_worktrees::Tagged>)
 pub devlaunch_core::flows::agent_worktrees::NotDerivableNow::NoTagThere
+pub devlaunch_core::flows::agent_worktrees::NotDerivableNow::NotWeighedHere
 pub devlaunch_core::flows::agent_worktrees::NotDerivableNow::TheCloneWouldNotAnswer
 impl devlaunch_core::flows::agent_worktrees::NotDerivableNow
 pub fn devlaunch_core::flows::agent_worktrees::NotDerivableNow::describe(&self) -> alloc::string::String
@@ -1130,6 +1426,7 @@ pub devlaunch_core::flows::claude_profiles::ProfileSummary::name: alloc::string:
 pub devlaunch_core::flows::claude_profiles::ProfileSummary::path: std::path::PathBuf
 pub devlaunch_core::flows::claude_profiles::ProfileSummary::shares_account_with: alloc::vec::Vec<alloc::string::String>
 pub devlaunch_core::flows::claude_profiles::ProfileSummary::state: devlaunch_core::flows::claude_profiles::ProfileState
+pub devlaunch_core::flows::claude_profiles::ProfileSummary::usage_snapshot: core::option::Option<alloc::string::String>
 impl core::clone::Clone for devlaunch_core::flows::claude_profiles::ProfileSummary
 pub fn devlaunch_core::flows::claude_profiles::ProfileSummary::clone(&self) -> devlaunch_core::flows::claude_profiles::ProfileSummary
 impl core::cmp::Eq for devlaunch_core::flows::claude_profiles::ProfileSummary
@@ -1140,6 +1437,7 @@ pub fn devlaunch_core::flows::claude_profiles::ProfileSummary::fmt(&self, &mut c
 impl core::marker::StructuralPartialEq for devlaunch_core::flows::claude_profiles::ProfileSummary
 pub const devlaunch_core::flows::claude_profiles::DEFAULT_PROFILE: &str
 pub fn devlaunch_core::flows::claude_profiles::from_process() -> alloc::vec::Vec<devlaunch_core::flows::claude_profiles::ProfileSummary>
+pub fn devlaunch_core::flows::claude_profiles::json_document(&[devlaunch_core::flows::claude_profiles::ProfileSummary]) -> serde_json::value::Value
 pub fn devlaunch_core::flows::claude_profiles::summarise(core::option::Option<&std::path::Path>, core::option::Option<&std::path::Path>) -> alloc::vec::Vec<devlaunch_core::flows::claude_profiles::ProfileSummary>
 pub mod devlaunch_core::flows::completion
 pub enum devlaunch_core::flows::completion::FileState
@@ -1262,6 +1560,49 @@ impl core::fmt::Debug for devlaunch_core::flows::disk_usage::DiskUsage
 pub fn devlaunch_core::flows::disk_usage::DiskUsage::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 impl core::marker::StructuralPartialEq for devlaunch_core::flows::disk_usage::DiskUsage
 pub fn devlaunch_core::flows::disk_usage::describe_usage(&devlaunch_core::flows::disk_usage::DiskUsage) -> alloc::string::String
+pub mod devlaunch_core::flows::herdr_environment
+pub enum devlaunch_core::flows::herdr_environment::ClaudeConfig
+pub devlaunch_core::flows::herdr_environment::ClaudeConfig::Cleared
+pub devlaunch_core::flows::herdr_environment::ClaudeConfig::Directory(alloc::string::String)
+pub devlaunch_core::flows::herdr_environment::ClaudeConfig::Inherited
+pub devlaunch_core::flows::herdr_environment::ClaudeConfig::Profile(devlaunch_core::clients::ProfileName)
+pub devlaunch_core::flows::herdr_environment::ClaudeConfig::ServerDefault
+impl devlaunch_core::flows::herdr_environment::ClaudeConfig
+pub fn devlaunch_core::flows::herdr_environment::ClaudeConfig::profile_name(&self) -> core::option::Option<&str>
+impl core::clone::Clone for devlaunch_core::flows::herdr_environment::ClaudeConfig
+pub fn devlaunch_core::flows::herdr_environment::ClaudeConfig::clone(&self) -> devlaunch_core::flows::herdr_environment::ClaudeConfig
+impl core::cmp::Eq for devlaunch_core::flows::herdr_environment::ClaudeConfig
+impl core::cmp::PartialEq for devlaunch_core::flows::herdr_environment::ClaudeConfig
+pub fn devlaunch_core::flows::herdr_environment::ClaudeConfig::eq(&self, &devlaunch_core::flows::herdr_environment::ClaudeConfig) -> bool
+impl core::default::Default for devlaunch_core::flows::herdr_environment::ClaudeConfig
+pub fn devlaunch_core::flows::herdr_environment::ClaudeConfig::default() -> devlaunch_core::flows::herdr_environment::ClaudeConfig
+impl core::fmt::Debug for devlaunch_core::flows::herdr_environment::ClaudeConfig
+pub fn devlaunch_core::flows::herdr_environment::ClaudeConfig::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::StructuralPartialEq for devlaunch_core::flows::herdr_environment::ClaudeConfig
+pub struct devlaunch_core::flows::herdr_environment::Environment
+impl devlaunch_core::flows::herdr_environment::Environment
+pub fn devlaunch_core::flows::herdr_environment::Environment::claude(&self) -> &devlaunch_core::flows::herdr_environment::ClaudeConfig
+pub fn devlaunch_core::flows::herdr_environment::Environment::select_profile(&mut self, &str, &std::path::Path) -> core::io::error::Result<()>
+pub fn devlaunch_core::flows::herdr_environment::Environment::set(&mut self, &str, core::option::Option<alloc::string::String>) -> core::io::error::Result<()>
+pub fn devlaunch_core::flows::herdr_environment::Environment::variables(&self) -> &alloc::collections::btree::map::BTreeMap<alloc::string::String, core::option::Option<alloc::string::String>>
+impl core::clone::Clone for devlaunch_core::flows::herdr_environment::Environment
+pub fn devlaunch_core::flows::herdr_environment::Environment::clone(&self) -> devlaunch_core::flows::herdr_environment::Environment
+impl core::default::Default for devlaunch_core::flows::herdr_environment::Environment
+pub fn devlaunch_core::flows::herdr_environment::Environment::default() -> devlaunch_core::flows::herdr_environment::Environment
+impl core::fmt::Debug for devlaunch_core::flows::herdr_environment::Environment
+pub fn devlaunch_core::flows::herdr_environment::Environment::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl serde_core::ser::Serialize for devlaunch_core::flows::herdr_environment::Environment
+pub fn devlaunch_core::flows::herdr_environment::Environment::serialize<__S>(&self, __S) -> core::result::Result<<__S as serde_core::ser::Serializer>::Ok, <__S as serde_core::ser::Serializer>::Error> where __S: serde_core::ser::Serializer
+impl<'de> serde_core::de::Deserialize<'de> for devlaunch_core::flows::herdr_environment::Environment
+pub fn devlaunch_core::flows::herdr_environment::Environment::deserialize<__D>(__D) -> core::result::Result<Self, <__D as serde_core::de::Deserializer>::Error> where __D: serde_core::de::Deserializer<'de>
+pub struct devlaunch_core::flows::herdr_environment::Store
+impl devlaunch_core::flows::herdr_environment::Store
+pub fn devlaunch_core::flows::herdr_environment::Store::clear(&self) -> core::io::error::Result<()>
+pub fn devlaunch_core::flows::herdr_environment::Store::new(&std::path::Path, &std::path::Path, &str) -> core::io::error::Result<Self>
+pub fn devlaunch_core::flows::herdr_environment::Store::read(&self) -> core::io::error::Result<devlaunch_core::flows::herdr_environment::Environment>
+pub fn devlaunch_core::flows::herdr_environment::Store::update(&self, impl core::ops::function::FnOnce(&mut devlaunch_core::flows::herdr_environment::Environment) -> core::io::error::Result<()>) -> core::io::error::Result<()>
+pub fn devlaunch_core::flows::herdr_environment::configure(&std::path::Path, &std::path::Path, &std::path::Path) -> core::io::error::Result<bool>
+pub fn devlaunch_core::flows::herdr_environment::profile_directory(&devlaunch_core::clients::ProfileName, &std::path::Path) -> core::io::error::Result<std::path::PathBuf>
 pub mod devlaunch_core::flows::kept_copies
 pub mod devlaunch_core::flows::kill
 pub enum devlaunch_core::flows::kill::ContainerRefusal
@@ -1305,6 +1646,23 @@ impl core::fmt::Debug for devlaunch_core::flows::kill::Ending
 pub fn devlaunch_core::flows::kill::Ending::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 impl core::marker::Copy for devlaunch_core::flows::kill::Ending
 impl core::marker::StructuralPartialEq for devlaunch_core::flows::kill::Ending
+pub enum devlaunch_core::flows::kill::Freed<'a>
+pub devlaunch_core::flows::kill::Freed::Entirely
+pub devlaunch_core::flows::kill::Freed::Entirely::cleared: devlaunch_core::domain::workspace_state::NonEmpty<devlaunch_core::flows::kill::Cleared<'a>>
+pub devlaunch_core::flows::kill::Freed::Nothing
+pub devlaunch_core::flows::kill::Freed::Nothing::still_held: devlaunch_core::flows::kill::StillHeld<'a>
+pub devlaunch_core::flows::kill::Freed::NothingHeldIt
+pub devlaunch_core::flows::kill::Freed::Partly
+pub devlaunch_core::flows::kill::Freed::Partly::cleared: devlaunch_core::domain::workspace_state::NonEmpty<devlaunch_core::flows::kill::Cleared<'a>>
+pub devlaunch_core::flows::kill::Freed::Partly::still_held: devlaunch_core::flows::kill::StillHeld<'a>
+impl<'a> core::clone::Clone for devlaunch_core::flows::kill::Freed<'a>
+pub fn devlaunch_core::flows::kill::Freed<'a>::clone(&self) -> devlaunch_core::flows::kill::Freed<'a>
+impl<'a> core::cmp::Eq for devlaunch_core::flows::kill::Freed<'a>
+impl<'a> core::cmp::PartialEq for devlaunch_core::flows::kill::Freed<'a>
+pub fn devlaunch_core::flows::kill::Freed<'a>::eq(&self, &devlaunch_core::flows::kill::Freed<'a>) -> bool
+impl<'a> core::fmt::Debug for devlaunch_core::flows::kill::Freed<'a>
+pub fn devlaunch_core::flows::kill::Freed<'a>::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl<'a> core::marker::StructuralPartialEq for devlaunch_core::flows::kill::Freed<'a>
 pub enum devlaunch_core::flows::kill::Holding
 pub devlaunch_core::flows::kill::Holding::Free
 pub devlaunch_core::flows::kill::Holding::StillHeld
@@ -1342,6 +1700,18 @@ pub fn devlaunch_core::flows::kill::Killed::eq(&self, &devlaunch_core::flows::ki
 impl core::fmt::Debug for devlaunch_core::flows::kill::Killed
 pub fn devlaunch_core::flows::kill::Killed::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 impl core::marker::StructuralPartialEq for devlaunch_core::flows::kill::Killed
+pub enum devlaunch_core::flows::kill::LetGo
+pub devlaunch_core::flows::kill::LetGo::Killed
+pub devlaunch_core::flows::kill::LetGo::Terminated
+impl core::clone::Clone for devlaunch_core::flows::kill::LetGo
+pub fn devlaunch_core::flows::kill::LetGo::clone(&self) -> devlaunch_core::flows::kill::LetGo
+impl core::cmp::Eq for devlaunch_core::flows::kill::LetGo
+impl core::cmp::PartialEq for devlaunch_core::flows::kill::LetGo
+pub fn devlaunch_core::flows::kill::LetGo::eq(&self, &devlaunch_core::flows::kill::LetGo) -> bool
+impl core::fmt::Debug for devlaunch_core::flows::kill::LetGo
+pub fn devlaunch_core::flows::kill::LetGo::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::Copy for devlaunch_core::flows::kill::LetGo
+impl core::marker::StructuralPartialEq for devlaunch_core::flows::kill::LetGo
 pub enum devlaunch_core::flows::kill::Marker
 pub devlaunch_core::flows::kill::Marker::Absent
 pub devlaunch_core::flows::kill::Marker::LeftForALiveHolder
@@ -1369,6 +1739,17 @@ pub fn devlaunch_core::flows::kill::NoSignal::eq(&self, &devlaunch_core::flows::
 impl core::fmt::Debug for devlaunch_core::flows::kill::NoSignal
 pub fn devlaunch_core::flows::kill::NoSignal::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 impl core::marker::StructuralPartialEq for devlaunch_core::flows::kill::NoSignal
+pub enum devlaunch_core::flows::kill::Released
+pub devlaunch_core::flows::kill::Released::Swept(devlaunch_core::flows::kill::Release)
+pub devlaunch_core::flows::kill::Released::Unavailable(devlaunch_core::flows::kill::HostCannot)
+impl core::clone::Clone for devlaunch_core::flows::kill::Released
+pub fn devlaunch_core::flows::kill::Released::clone(&self) -> devlaunch_core::flows::kill::Released
+impl core::cmp::Eq for devlaunch_core::flows::kill::Released
+impl core::cmp::PartialEq for devlaunch_core::flows::kill::Released
+pub fn devlaunch_core::flows::kill::Released::eq(&self, &devlaunch_core::flows::kill::Released) -> bool
+impl core::fmt::Debug for devlaunch_core::flows::kill::Released
+pub fn devlaunch_core::flows::kill::Released::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::StructuralPartialEq for devlaunch_core::flows::kill::Released
 pub enum devlaunch_core::flows::kill::Standing
 pub devlaunch_core::flows::kill::Standing::ABuild(devlaunch_core::flows::kill::HostProcess)
 pub devlaunch_core::flows::kill::Standing::ASession(devlaunch_core::flows::kill::HostProcess)
@@ -1383,6 +1764,20 @@ pub fn devlaunch_core::flows::kill::Standing::eq(&self, &devlaunch_core::flows::
 impl core::fmt::Debug for devlaunch_core::flows::kill::Standing
 pub fn devlaunch_core::flows::kill::Standing::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 impl core::marker::StructuralPartialEq for devlaunch_core::flows::kill::Standing
+pub enum devlaunch_core::flows::kill::StillHeld<'a>
+pub devlaunch_core::flows::kill::StillHeld::Attended(devlaunch_core::domain::workspace_state::NonEmpty<&'a devlaunch_core::flows::kill::HostProcess>)
+pub devlaunch_core::flows::kill::StillHeld::Both
+pub devlaunch_core::flows::kill::StillHeld::Both::attended: devlaunch_core::domain::workspace_state::NonEmpty<&'a devlaunch_core::flows::kill::HostProcess>
+pub devlaunch_core::flows::kill::StillHeld::Both::unstoppable: devlaunch_core::domain::workspace_state::NonEmpty<&'a devlaunch_core::flows::kill::HostProcess>
+pub devlaunch_core::flows::kill::StillHeld::Unstoppable(devlaunch_core::domain::workspace_state::NonEmpty<&'a devlaunch_core::flows::kill::HostProcess>)
+impl<'a> core::clone::Clone for devlaunch_core::flows::kill::StillHeld<'a>
+pub fn devlaunch_core::flows::kill::StillHeld<'a>::clone(&self) -> devlaunch_core::flows::kill::StillHeld<'a>
+impl<'a> core::cmp::Eq for devlaunch_core::flows::kill::StillHeld<'a>
+impl<'a> core::cmp::PartialEq for devlaunch_core::flows::kill::StillHeld<'a>
+pub fn devlaunch_core::flows::kill::StillHeld<'a>::eq(&self, &devlaunch_core::flows::kill::StillHeld<'a>) -> bool
+impl<'a> core::fmt::Debug for devlaunch_core::flows::kill::StillHeld<'a>
+pub fn devlaunch_core::flows::kill::StillHeld<'a>::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl<'a> core::marker::StructuralPartialEq for devlaunch_core::flows::kill::StillHeld<'a>
 pub enum devlaunch_core::flows::kill::TableUnreadable
 pub devlaunch_core::flows::kill::TableUnreadable::NoPs
 pub devlaunch_core::flows::kill::TableUnreadable::NotStarted(devlaunch_runner::OsFailure)
@@ -1397,6 +1792,18 @@ pub fn devlaunch_core::flows::kill::TableUnreadable::eq(&self, &devlaunch_core::
 impl core::fmt::Debug for devlaunch_core::flows::kill::TableUnreadable
 pub fn devlaunch_core::flows::kill::TableUnreadable::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 impl core::marker::StructuralPartialEq for devlaunch_core::flows::kill::TableUnreadable
+pub struct devlaunch_core::flows::kill::Cleared<'a>
+pub devlaunch_core::flows::kill::Cleared::how: devlaunch_core::flows::kill::LetGo
+pub devlaunch_core::flows::kill::Cleared::process: &'a devlaunch_core::flows::kill::HostProcess
+impl<'a> core::clone::Clone for devlaunch_core::flows::kill::Cleared<'a>
+pub fn devlaunch_core::flows::kill::Cleared<'a>::clone(&self) -> devlaunch_core::flows::kill::Cleared<'a>
+impl<'a> core::cmp::Eq for devlaunch_core::flows::kill::Cleared<'a>
+impl<'a> core::cmp::PartialEq for devlaunch_core::flows::kill::Cleared<'a>
+pub fn devlaunch_core::flows::kill::Cleared<'a>::eq(&self, &devlaunch_core::flows::kill::Cleared<'a>) -> bool
+impl<'a> core::fmt::Debug for devlaunch_core::flows::kill::Cleared<'a>
+pub fn devlaunch_core::flows::kill::Cleared<'a>::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl<'a> core::marker::Copy for devlaunch_core::flows::kill::Cleared<'a>
+impl<'a> core::marker::StructuralPartialEq for devlaunch_core::flows::kill::Cleared<'a>
 pub struct devlaunch_core::flows::kill::HostProcess
 pub devlaunch_core::flows::kill::HostProcess::command: alloc::string::String
 pub devlaunch_core::flows::kill::HostProcess::parent: u32
@@ -1409,6 +1816,19 @@ pub fn devlaunch_core::flows::kill::HostProcess::eq(&self, &devlaunch_core::flow
 impl core::fmt::Debug for devlaunch_core::flows::kill::HostProcess
 pub fn devlaunch_core::flows::kill::HostProcess::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 impl core::marker::StructuralPartialEq for devlaunch_core::flows::kill::HostProcess
+pub struct devlaunch_core::flows::kill::Release
+pub devlaunch_core::flows::kill::Release::holding: devlaunch_core::flows::kill::Holding
+pub devlaunch_core::flows::kill::Release::signalled: alloc::vec::Vec<devlaunch_core::flows::kill::Signalled>
+impl devlaunch_core::flows::kill::Release
+pub fn devlaunch_core::flows::kill::Release::freed(&self) -> devlaunch_core::flows::kill::Freed<'_>
+impl core::clone::Clone for devlaunch_core::flows::kill::Release
+pub fn devlaunch_core::flows::kill::Release::clone(&self) -> devlaunch_core::flows::kill::Release
+impl core::cmp::Eq for devlaunch_core::flows::kill::Release
+impl core::cmp::PartialEq for devlaunch_core::flows::kill::Release
+pub fn devlaunch_core::flows::kill::Release::eq(&self, &devlaunch_core::flows::kill::Release) -> bool
+impl core::fmt::Debug for devlaunch_core::flows::kill::Release
+pub fn devlaunch_core::flows::kill::Release::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::StructuralPartialEq for devlaunch_core::flows::kill::Release
 pub struct devlaunch_core::flows::kill::Signalled
 pub devlaunch_core::flows::kill::Signalled::ending: devlaunch_core::flows::kill::Ending
 pub devlaunch_core::flows::kill::Signalled::process: devlaunch_core::flows::kill::HostProcess
@@ -1435,6 +1855,7 @@ pub fn devlaunch_core::flows::kill::Sweep::eq(&self, &devlaunch_core::flows::kil
 impl core::fmt::Debug for devlaunch_core::flows::kill::Sweep
 pub fn devlaunch_core::flows::kill::Sweep::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 impl core::marker::StructuralPartialEq for devlaunch_core::flows::kill::Sweep
+pub fn devlaunch_core::flows::kill::release_the_lock(&dyn devlaunch_runner::Runner, &str, &mut dyn core::ops::function::FnMut(core::time::Duration)) -> devlaunch_core::flows::kill::Released
 pub fn devlaunch_core::flows::kill::workspace_kill(&dyn devlaunch_runner::Runner, core::option::Option<&devlaunch_core::clients::devpod_home::DevpodHome>, &str, &mut dyn core::ops::function::FnMut(core::time::Duration)) -> devlaunch_core::flows::kill::Killed
 pub mod devlaunch_core::flows::launch
 pub enum devlaunch_core::flows::launch::BranchNotNamed
@@ -1494,6 +1915,7 @@ pub devlaunch_core::flows::launch::LaunchRefusal::BranchNotNamed
 pub devlaunch_core::flows::launch::LaunchRefusal::BranchNotNamed::error: devlaunch_core::flows::launch::BranchNotNamed
 pub devlaunch_core::flows::launch::LaunchRefusal::BranchNotNamed::owner: alloc::string::String
 pub devlaunch_core::flows::launch::LaunchRefusal::BranchNotNamed::repo: alloc::string::String
+pub devlaunch_core::flows::launch::LaunchRefusal::DerivedImageKept(devlaunch_core::flows::launch::DerivedImageKept)
 pub devlaunch_core::flows::launch::LaunchRefusal::IdCollision
 pub devlaunch_core::flows::launch::LaunchRefusal::IdCollision::branch: alloc::string::String
 pub devlaunch_core::flows::launch::LaunchRefusal::IdCollision::owner: alloc::string::String
@@ -1591,6 +2013,19 @@ pub fn devlaunch_core::flows::launch::Plan::eq(&self, &devlaunch_core::flows::la
 impl core::fmt::Debug for devlaunch_core::flows::launch::Plan
 pub fn devlaunch_core::flows::launch::Plan::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 impl core::marker::StructuralPartialEq for devlaunch_core::flows::launch::Plan
+pub enum devlaunch_core::flows::launch::RemoteCommand
+pub devlaunch_core::flows::launch::RemoteCommand::Argv(devlaunch_core::domain::workspace_state::NonEmpty<alloc::string::String>)
+pub devlaunch_core::flows::launch::RemoteCommand::Script(alloc::string::String)
+impl devlaunch_core::flows::launch::RemoteCommand
+pub fn devlaunch_core::flows::launch::RemoteCommand::line(&self) -> alloc::borrow::Cow<'_, str>
+impl core::clone::Clone for devlaunch_core::flows::launch::RemoteCommand
+pub fn devlaunch_core::flows::launch::RemoteCommand::clone(&self) -> devlaunch_core::flows::launch::RemoteCommand
+impl core::cmp::Eq for devlaunch_core::flows::launch::RemoteCommand
+impl core::cmp::PartialEq for devlaunch_core::flows::launch::RemoteCommand
+pub fn devlaunch_core::flows::launch::RemoteCommand::eq(&self, &devlaunch_core::flows::launch::RemoteCommand) -> bool
+impl core::fmt::Debug for devlaunch_core::flows::launch::RemoteCommand
+pub fn devlaunch_core::flows::launch::RemoteCommand::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::StructuralPartialEq for devlaunch_core::flows::launch::RemoteCommand
 pub enum devlaunch_core::flows::launch::Resolution
 pub devlaunch_core::flows::launch::Resolution::Cold
 pub devlaunch_core::flows::launch::Resolution::Cold::workspace: devlaunch_core::domain::workspace_id::WorkspaceId
@@ -1651,6 +2086,18 @@ pub fn devlaunch_core::flows::launch::TerminalTitle::eq(&self, &devlaunch_core::
 impl core::fmt::Debug for devlaunch_core::flows::launch::TerminalTitle
 pub fn devlaunch_core::flows::launch::TerminalTitle::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 impl core::marker::StructuralPartialEq for devlaunch_core::flows::launch::TerminalTitle
+pub struct devlaunch_core::flows::launch::DerivedImageKept
+pub devlaunch_core::flows::launch::DerivedImageKept::image: alloc::string::String
+pub devlaunch_core::flows::launch::DerivedImageKept::why: alloc::string::String
+pub devlaunch_core::flows::launch::DerivedImageKept::workspace_id: alloc::string::String
+impl core::clone::Clone for devlaunch_core::flows::launch::DerivedImageKept
+pub fn devlaunch_core::flows::launch::DerivedImageKept::clone(&self) -> devlaunch_core::flows::launch::DerivedImageKept
+impl core::cmp::Eq for devlaunch_core::flows::launch::DerivedImageKept
+impl core::cmp::PartialEq for devlaunch_core::flows::launch::DerivedImageKept
+pub fn devlaunch_core::flows::launch::DerivedImageKept::eq(&self, &devlaunch_core::flows::launch::DerivedImageKept) -> bool
+impl core::fmt::Debug for devlaunch_core::flows::launch::DerivedImageKept
+pub fn devlaunch_core::flows::launch::DerivedImageKept::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::StructuralPartialEq for devlaunch_core::flows::launch::DerivedImageKept
 pub struct devlaunch_core::flows::launch::UnquotableCommand
 pub devlaunch_core::flows::launch::UnquotableCommand::command: alloc::string::String
 impl core::clone::Clone for devlaunch_core::flows::launch::UnquotableCommand
@@ -1663,7 +2110,21 @@ pub fn devlaunch_core::flows::launch::UnquotableCommand::fmt(&self, &mut core::f
 impl core::marker::StructuralPartialEq for devlaunch_core::flows::launch::UnquotableCommand
 pub fn devlaunch_core::flows::launch::names_for(&devlaunch_core::flows::launch::Host, &str) -> (devlaunch_core::flows::launch::TerminalTitle, devlaunch_core::flows::launch::HerdrTabRename)
 pub fn devlaunch_core::flows::launch::plan(&str) -> core::result::Result<devlaunch_core::flows::launch::Plan, devlaunch_core::domain::workspace_id::UnsafeName>
+pub fn devlaunch_core::flows::launch::recorded_ids_labelled(&devlaunch_core::domain::metadata::MetadataStorage, &str, impl core::ops::function::Fn(&str) -> bool) -> alloc::vec::Vec<alloc::string::String>
+pub fn devlaunch_core::flows::launch::recorded_label_in(&std::path::Path, &str) -> core::option::Option<alloc::string::String>
 pub fn devlaunch_core::flows::launch::resolve_triple(&mut devlaunch_core::flows::listing::CommandContext<'_>, &mut dyn devlaunch_core::flows::launch::ColdMachinery<'_>, &devlaunch_core::domain::workspace_id::WorkspaceId, &mut dyn devlaunch_core::notices::Notices<devlaunch_core::flows::launch::LaunchNotice>, devlaunch_core::clients::devpod::Patience) -> core::result::Result<devlaunch_core::flows::launch::Resolution, devlaunch_core::clients::devpod::NotRun>
+pub mod devlaunch_core::flows::launch_locks
+pub struct devlaunch_core::flows::launch_locks::LaunchLocks
+impl devlaunch_core::flows::launch_locks::LaunchLocks
+pub fn devlaunch_core::flows::launch_locks::LaunchLocks::under(&std::path::Path) -> Self
+impl core::clone::Clone for devlaunch_core::flows::launch_locks::LaunchLocks
+pub fn devlaunch_core::flows::launch_locks::LaunchLocks::clone(&self) -> devlaunch_core::flows::launch_locks::LaunchLocks
+impl core::cmp::Eq for devlaunch_core::flows::launch_locks::LaunchLocks
+impl core::cmp::PartialEq for devlaunch_core::flows::launch_locks::LaunchLocks
+pub fn devlaunch_core::flows::launch_locks::LaunchLocks::eq(&self, &devlaunch_core::flows::launch_locks::LaunchLocks) -> bool
+impl core::fmt::Debug for devlaunch_core::flows::launch_locks::LaunchLocks
+pub fn devlaunch_core::flows::launch_locks::LaunchLocks::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::StructuralPartialEq for devlaunch_core::flows::launch_locks::LaunchLocks
 pub mod devlaunch_core::flows::lifecycle
 pub enum devlaunch_core::flows::lifecycle::Adoption
 pub devlaunch_core::flows::lifecycle::Adoption::Refused
@@ -1707,6 +2168,18 @@ pub fn devlaunch_core::flows::lifecycle::KeptBecause::eq(&self, &devlaunch_core:
 impl core::fmt::Debug for devlaunch_core::flows::lifecycle::KeptBecause
 pub fn devlaunch_core::flows::lifecycle::KeptBecause::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 impl core::marker::StructuralPartialEq for devlaunch_core::flows::lifecycle::KeptBecause
+pub enum devlaunch_core::flows::lifecycle::LockKeptBecause
+pub devlaunch_core::flows::lifecycle::LockKeptBecause::Held
+pub devlaunch_core::flows::lifecycle::LockKeptBecause::ListedAgain
+pub devlaunch_core::flows::lifecycle::LockKeptBecause::Refused(devlaunch_core::domain::metadata::OsFailure)
+impl core::clone::Clone for devlaunch_core::flows::lifecycle::LockKeptBecause
+pub fn devlaunch_core::flows::lifecycle::LockKeptBecause::clone(&self) -> devlaunch_core::flows::lifecycle::LockKeptBecause
+impl core::cmp::Eq for devlaunch_core::flows::lifecycle::LockKeptBecause
+impl core::cmp::PartialEq for devlaunch_core::flows::lifecycle::LockKeptBecause
+pub fn devlaunch_core::flows::lifecycle::LockKeptBecause::eq(&self, &devlaunch_core::flows::lifecycle::LockKeptBecause) -> bool
+impl core::fmt::Debug for devlaunch_core::flows::lifecycle::LockKeptBecause
+pub fn devlaunch_core::flows::lifecycle::LockKeptBecause::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::StructuralPartialEq for devlaunch_core::flows::lifecycle::LockKeptBecause
 pub enum devlaunch_core::flows::lifecycle::NotAdopted
 pub devlaunch_core::flows::lifecycle::NotAdopted::CloneWantedByManyWorkspaces
 pub devlaunch_core::flows::lifecycle::NotAdopted::CloneWantedByManyWorkspaces::clone: std::path::PathBuf
@@ -1947,12 +2420,24 @@ pub fn devlaunch_core::flows::lifecycle::Kept::eq(&self, &devlaunch_core::flows:
 impl core::fmt::Debug for devlaunch_core::flows::lifecycle::Kept
 pub fn devlaunch_core::flows::lifecycle::Kept::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 impl core::marker::StructuralPartialEq for devlaunch_core::flows::lifecycle::Kept
+pub struct devlaunch_core::flows::lifecycle::LockKept
+pub devlaunch_core::flows::lifecycle::LockKept::because: devlaunch_core::flows::lifecycle::LockKeptBecause
+pub devlaunch_core::flows::lifecycle::LockKept::workspace_id: alloc::string::String
+impl core::clone::Clone for devlaunch_core::flows::lifecycle::LockKept
+pub fn devlaunch_core::flows::lifecycle::LockKept::clone(&self) -> devlaunch_core::flows::lifecycle::LockKept
+impl core::cmp::Eq for devlaunch_core::flows::lifecycle::LockKept
+impl core::cmp::PartialEq for devlaunch_core::flows::lifecycle::LockKept
+pub fn devlaunch_core::flows::lifecycle::LockKept::eq(&self, &devlaunch_core::flows::lifecycle::LockKept) -> bool
+impl core::fmt::Debug for devlaunch_core::flows::lifecycle::LockKept
+pub fn devlaunch_core::flows::lifecycle::LockKept::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::StructuralPartialEq for devlaunch_core::flows::lifecycle::LockKept
 pub struct devlaunch_core::flows::lifecycle::PrunePlan
 impl devlaunch_core::flows::lifecycle::PrunePlan
 pub fn devlaunch_core::flows::lifecycle::PrunePlan::clones_freed(&self) -> devlaunch_core::flows::disk_usage::DiskUsage
 pub fn devlaunch_core::flows::lifecycle::PrunePlan::keeping(&self) -> &[devlaunch_core::flows::lifecycle::Kept]
 pub fn devlaunch_core::flows::lifecycle::PrunePlan::nothing_to_do(&self) -> bool
 pub fn devlaunch_core::flows::lifecycle::PrunePlan::reclaiming(&self) -> &[devlaunch_core::flows::lifecycle::ReclaimableVolumes]
+pub fn devlaunch_core::flows::lifecycle::PrunePlan::reclaiming_locks(&self) -> &[alloc::string::String]
 pub fn devlaunch_core::flows::lifecycle::PrunePlan::removing(&self) -> &[devlaunch_core::flows::lifecycle::Reclaimable]
 pub fn devlaunch_core::flows::lifecycle::PrunePlan::root(&self) -> &std::path::Path
 pub fn devlaunch_core::flows::lifecycle::PrunePlan::stale_records(&self) -> &[devlaunch_core::domain::model::WorktreeInfo]
@@ -1966,6 +2451,8 @@ impl core::fmt::Debug for devlaunch_core::flows::lifecycle::PrunePlan
 pub fn devlaunch_core::flows::lifecycle::PrunePlan::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 impl core::marker::StructuralPartialEq for devlaunch_core::flows::lifecycle::PrunePlan
 pub struct devlaunch_core::flows::lifecycle::PruneReport
+pub devlaunch_core::flows::lifecycle::PruneReport::locks_kept: alloc::vec::Vec<devlaunch_core::flows::lifecycle::LockKept>
+pub devlaunch_core::flows::lifecycle::PruneReport::locks_reclaimed: alloc::vec::Vec<alloc::string::String>
 pub devlaunch_core::flows::lifecycle::PruneReport::reclaimed: alloc::vec::Vec<devlaunch_core::flows::lifecycle::ReclaimableVolumes>
 pub devlaunch_core::flows::lifecycle::PruneReport::refused: alloc::vec::Vec<devlaunch_core::flows::repo_manager::Refusal>
 pub devlaunch_core::flows::lifecycle::PruneReport::removed: alloc::vec::Vec<devlaunch_core::flows::lifecycle::Reclaimable>
@@ -2099,8 +2586,8 @@ pub fn devlaunch_core::flows::lifecycle::Withheld::fmt(&self, &mut core::fmt::Fo
 impl core::marker::StructuralPartialEq for devlaunch_core::flows::lifecycle::Withheld
 pub fn devlaunch_core::flows::lifecycle::apply_reconciliation(&mut devlaunch_core::flows::listing::CommandContext<'_>, &mut devlaunch_core::flows::lifecycle::Refresh<'_>, &mut devlaunch_core::domain::metadata::MetadataStorage, &devlaunch_core::clients::devpod_home::DevpodHome, &devlaunch_core::flows::lifecycle::ReconcilePlan, &mut dyn devlaunch_core::notices::Notices<devlaunch_core::flows::lifecycle::LifecycleNotice>) -> devlaunch_core::flows::lifecycle::ReconcileReport
 pub fn devlaunch_core::flows::lifecycle::child_work(&std::path::Path, devlaunch_core::flows::lifecycle::RefreshReason) -> devlaunch_core::flows::lifecycle::ChildWork
-pub fn devlaunch_core::flows::lifecycle::prune_clones(&mut devlaunch_core::flows::listing::CommandContext<'_>, &devlaunch_core::flows::workspace_clone::WorkspaceCloneManager<'_>, &mut devlaunch_core::domain::metadata::MetadataStorage, &devlaunch_core::flows::kept_copies::KeptCopies, &devlaunch_core::flows::lifecycle::PrunePlan, &mut dyn devlaunch_core::notices::Notices<devlaunch_core::flows::lifecycle::LifecycleNotice>) -> core::result::Result<devlaunch_core::flows::lifecycle::PruneOutcome, devlaunch_core::flows::lifecycle::PruneError>
-pub fn devlaunch_core::flows::lifecycle::prune_plan(&devlaunch_core::flows::workspace_clone::WorkspaceCloneManager<'_>, &devlaunch_core::domain::metadata::MetadataStorage, &[devlaunch_core::clients::devpod::Workspace], &devlaunch_core::flows::kept_copies::KeptCopies, &devlaunch_core::flows::lifecycle::ClonePlacement, devlaunch_core::flows::lifecycle::Insisted, &mut dyn devlaunch_core::notices::Notices<devlaunch_core::flows::lifecycle::LifecycleNotice>) -> core::result::Result<devlaunch_core::flows::lifecycle::PrunePlan, devlaunch_core::flows::lifecycle::PruneError>
+pub fn devlaunch_core::flows::lifecycle::prune_clones(&mut devlaunch_core::flows::listing::CommandContext<'_>, &devlaunch_core::flows::workspace_clone::WorkspaceCloneManager<'_>, &mut devlaunch_core::domain::metadata::MetadataStorage, &devlaunch_core::flows::kept_copies::KeptCopies, &devlaunch_core::flows::launch_locks::LaunchLocks, &devlaunch_core::flows::lifecycle::PrunePlan, &mut dyn devlaunch_core::notices::Notices<devlaunch_core::flows::lifecycle::LifecycleNotice>) -> core::result::Result<devlaunch_core::flows::lifecycle::PruneOutcome, devlaunch_core::flows::lifecycle::PruneError>
+pub fn devlaunch_core::flows::lifecycle::prune_plan(&devlaunch_core::flows::workspace_clone::WorkspaceCloneManager<'_>, &devlaunch_core::domain::metadata::MetadataStorage, &[devlaunch_core::clients::devpod::Workspace], &devlaunch_core::flows::kept_copies::KeptCopies, &devlaunch_core::flows::launch_locks::LaunchLocks, &devlaunch_core::flows::lifecycle::ClonePlacement, devlaunch_core::flows::lifecycle::Insisted, &mut dyn devlaunch_core::notices::Notices<devlaunch_core::flows::lifecycle::LifecycleNotice>) -> core::result::Result<devlaunch_core::flows::lifecycle::PrunePlan, devlaunch_core::flows::lifecycle::PruneError>
 pub fn devlaunch_core::flows::lifecycle::purge_all_data(&mut devlaunch_core::flows::listing::CommandContext<'_>, &devlaunch_core::flows::lifecycle::PurgePlan, core::option::Option<&devlaunch_core::clients::devpod_home::DevpodHome>, &mut dyn core::ops::function::FnMut(devlaunch_core::flows::lifecycle::PurgeStep)) -> core::result::Result<devlaunch_core::flows::lifecycle::PurgeOutcome, devlaunch_core::clients::devpod::NotRun>
 pub fn devlaunch_core::flows::lifecycle::purge_plan(&mut devlaunch_core::flows::listing::CommandContext<'_>, &std::path::Path) -> core::result::Result<devlaunch_core::flows::lifecycle::PurgePlan, devlaunch_core::clients::devpod::ListingUnreadable>
 pub fn devlaunch_core::flows::lifecycle::reconcile_plan(&devlaunch_core::flows::workspace_clone::WorkspaceCloneManager<'_>, &devlaunch_core::domain::metadata::MetadataStorage, &[devlaunch_core::clients::devpod::Workspace], &devlaunch_core::flows::lifecycle::ClonePlacement, &mut dyn devlaunch_core::notices::Notices<devlaunch_core::flows::lifecycle::LifecycleNotice>) -> devlaunch_core::flows::lifecycle::ReconcilePlan
@@ -2187,6 +2674,8 @@ pub devlaunch_core::flows::listing::DlView::cache_dir: &'a std::path::Path
 pub devlaunch_core::flows::listing::DlView::clones: &'a dyn devlaunch_core::flows::listing::ClonePathResolver
 pub devlaunch_core::flows::listing::DlView::storage: &'a devlaunch_core::domain::metadata::MetadataStorage
 pub struct devlaunch_core::flows::listing::ListedWorkspace
+impl devlaunch_core::flows::listing::ListedWorkspace
+pub fn devlaunch_core::flows::listing::ListedWorkspace::id(&self) -> &str
 impl core::clone::Clone for devlaunch_core::flows::listing::ListedWorkspace
 pub fn devlaunch_core::flows::listing::ListedWorkspace::clone(&self) -> devlaunch_core::flows::listing::ListedWorkspace
 impl core::cmp::Eq for devlaunch_core::flows::listing::ListedWorkspace
@@ -2280,8 +2769,10 @@ pub fn devlaunch_core::flows::listing::describe_source(&devlaunch_core::clients:
 pub fn devlaunch_core::flows::listing::discover_repos_from_workspaces(&devlaunch_core::clients::git::Git<'_>, &[devlaunch_core::clients::devpod::Workspace]) -> devlaunch_core::flows::listing::RepoDiscovery
 pub fn devlaunch_core::flows::listing::flatten_repos(&indexmap::map::IndexMap<alloc::string::String, alloc::vec::Vec<alloc::string::String>>) -> alloc::vec::Vec<alloc::string::String>
 pub fn devlaunch_core::flows::listing::head_branch_of(&devlaunch_core::clients::devpod::Workspace, &std::path::Path) -> core::option::Option<alloc::string::String>
+pub fn devlaunch_core::flows::listing::mark_stale_images(&mut [devlaunch_core::flows::listing::ListedWorkspace], &devlaunch_core::flows::stale_images::StaleImages)
 pub fn devlaunch_core::flows::listing::outstanding_sweep_notes(&devlaunch_core::domain::metadata::MetadataStorage) -> alloc::vec::Vec<devlaunch_core::flows::listing::SweptRepoNote>
 pub fn devlaunch_core::flows::listing::owner_of(&devlaunch_core::clients::devpod::Workspace, &std::path::Path) -> core::option::Option<alloc::string::String>
+pub fn devlaunch_core::flows::listing::quiet_damaged_records(&mut devlaunch_core::flows::listing::CommandContext<'_>, &[devlaunch_core::clients::devpod_home::DamagedRecord])
 pub fn devlaunch_core::flows::listing::repo_of(&devlaunch_core::clients::devpod::Workspace, &std::path::Path) -> core::option::Option<alloc::string::String>
 pub fn devlaunch_core::flows::listing::workspace_table(&mut devlaunch_core::flows::listing::CommandContext<'_>, &std::path::Path, devlaunch_core::flows::listing::Sizes) -> core::result::Result<devlaunch_core::flows::listing::WorkspaceTable, devlaunch_core::clients::devpod::ListingUnreadable>
 pub mod devlaunch_core::flows::migration
@@ -2427,6 +2918,18 @@ impl core::fmt::Debug for devlaunch_core::flows::provision::ClaudeConfig
 pub fn devlaunch_core::flows::provision::ClaudeConfig::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 impl core::marker::Copy for devlaunch_core::flows::provision::ClaudeConfig
 impl core::marker::StructuralPartialEq for devlaunch_core::flows::provision::ClaudeConfig
+pub enum devlaunch_core::flows::provision::CodexSwitch
+pub devlaunch_core::flows::provision::CodexSwitch::Install
+pub devlaunch_core::flows::provision::CodexSwitch::Skip
+impl core::clone::Clone for devlaunch_core::flows::provision::CodexSwitch
+pub fn devlaunch_core::flows::provision::CodexSwitch::clone(&self) -> devlaunch_core::flows::provision::CodexSwitch
+impl core::cmp::Eq for devlaunch_core::flows::provision::CodexSwitch
+impl core::cmp::PartialEq for devlaunch_core::flows::provision::CodexSwitch
+pub fn devlaunch_core::flows::provision::CodexSwitch::eq(&self, &devlaunch_core::flows::provision::CodexSwitch) -> bool
+impl core::fmt::Debug for devlaunch_core::flows::provision::CodexSwitch
+pub fn devlaunch_core::flows::provision::CodexSwitch::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::Copy for devlaunch_core::flows::provision::CodexSwitch
+impl core::marker::StructuralPartialEq for devlaunch_core::flows::provision::CodexSwitch
 pub enum devlaunch_core::flows::provision::FailureLevel
 pub devlaunch_core::flows::provision::FailureLevel::Info
 pub devlaunch_core::flows::provision::FailureLevel::Warning
@@ -2511,7 +3014,7 @@ pub fn devlaunch_core::flows::provision::DevpodMissing::fmt(&self, &mut core::fm
 impl core::marker::StructuralPartialEq for devlaunch_core::flows::provision::DevpodMissing
 pub struct devlaunch_core::flows::provision::HostLayout
 impl devlaunch_core::flows::provision::HostLayout
-pub fn devlaunch_core::flows::provision::HostLayout::from_env() -> core::option::Option<Self>
+pub fn devlaunch_core::flows::provision::HostLayout::from_env(core::option::Option<devlaunch_core::clients::devpod_home::DevpodHome>) -> core::option::Option<Self>
 impl core::clone::Clone for devlaunch_core::flows::provision::HostLayout
 pub fn devlaunch_core::flows::provision::HostLayout::clone(&self) -> devlaunch_core::flows::provision::HostLayout
 impl core::cmp::Eq for devlaunch_core::flows::provision::HostLayout
@@ -2533,9 +3036,11 @@ impl core::fmt::Debug for devlaunch_core::flows::provision::Pass
 pub fn devlaunch_core::flows::provision::Pass::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 impl core::marker::StructuralPartialEq for devlaunch_core::flows::provision::Pass
 pub struct devlaunch_core::flows::provision::Switches
+pub devlaunch_core::flows::provision::Switches::codex: devlaunch_core::flows::provision::CodexSwitch
 pub devlaunch_core::flows::provision::Switches::tools: devlaunch_core::flows::provision::ToolsSwitch
 pub devlaunch_core::flows::provision::Switches::zellij: devlaunch_core::flows::provision::ZellijSwitch
 impl devlaunch_core::flows::provision::Switches
+pub fn devlaunch_core::flows::provision::Switches::for_agent(self, core::option::Option<&str>) -> Self
 pub fn devlaunch_core::flows::provision::Switches::from_env() -> Self
 impl core::clone::Clone for devlaunch_core::flows::provision::Switches
 pub fn devlaunch_core::flows::provision::Switches::clone(&self) -> devlaunch_core::flows::provision::Switches
@@ -2547,9 +3052,133 @@ pub fn devlaunch_core::flows::provision::Switches::fmt(&self, &mut core::fmt::Fo
 impl core::marker::Copy for devlaunch_core::flows::provision::Switches
 impl core::marker::StructuralPartialEq for devlaunch_core::flows::provision::Switches
 pub fn devlaunch_core::flows::provision::provision_tools(&dyn devlaunch_runner::Runner, &str, devlaunch_core::flows::provision::PassOccasion, devlaunch_core::flows::provision::Switches, core::option::Option<&str>, core::option::Option<&devlaunch_core::flows::provision::HostLayout>, core::option::Option<&devlaunch_core::flows::provision::verdict_cache::VerdictCache>, &mut dyn devlaunch_core::notices::Notices<devlaunch_core::flows::provision::ProvisionEvent>) -> core::result::Result<devlaunch_core::flows::provision::Pass, devlaunch_core::flows::provision::DevpodMissing>
+pub mod devlaunch_core::flows::pull_request
+pub enum devlaunch_core::flows::pull_request::Refusal
+pub devlaunch_core::flows::pull_request::Refusal::Malformed(devlaunch_core::domain::pull_request::Malformed)
+pub devlaunch_core::flows::pull_request::Refusal::NotLookedUp
+pub devlaunch_core::flows::pull_request::Refusal::NotLookedUp::named: devlaunch_core::domain::pull_request::PullRequestRef
+pub devlaunch_core::flows::pull_request::Refusal::NotLookedUp::why: devlaunch_core::clients::gh::PullRequestUnavailable
+pub devlaunch_core::flows::pull_request::Refusal::Unusable
+pub devlaunch_core::flows::pull_request::Refusal::Unusable::named: devlaunch_core::domain::pull_request::PullRequestRef
+pub devlaunch_core::flows::pull_request::Refusal::Unusable::spelled: alloc::string::String
+impl core::clone::Clone for devlaunch_core::flows::pull_request::Refusal
+pub fn devlaunch_core::flows::pull_request::Refusal::clone(&self) -> devlaunch_core::flows::pull_request::Refusal
+impl core::cmp::Eq for devlaunch_core::flows::pull_request::Refusal
+impl core::cmp::PartialEq for devlaunch_core::flows::pull_request::Refusal
+pub fn devlaunch_core::flows::pull_request::Refusal::eq(&self, &devlaunch_core::flows::pull_request::Refusal) -> bool
+impl core::fmt::Debug for devlaunch_core::flows::pull_request::Refusal
+pub fn devlaunch_core::flows::pull_request::Refusal::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::StructuralPartialEq for devlaunch_core::flows::pull_request::Refusal
+pub enum devlaunch_core::flows::pull_request::Resolved
+pub devlaunch_core::flows::pull_request::Resolved::AsTyped
+pub devlaunch_core::flows::pull_request::Resolved::Refused(devlaunch_core::flows::pull_request::Refusal)
+pub devlaunch_core::flows::pull_request::Resolved::Rewritten
+pub devlaunch_core::flows::pull_request::Resolved::Rewritten::head: devlaunch_core::clients::gh::PullRequestHead
+pub devlaunch_core::flows::pull_request::Resolved::Rewritten::named: devlaunch_core::domain::pull_request::PullRequestRef
+pub devlaunch_core::flows::pull_request::Resolved::Rewritten::spec: alloc::string::String
+impl core::clone::Clone for devlaunch_core::flows::pull_request::Resolved
+pub fn devlaunch_core::flows::pull_request::Resolved::clone(&self) -> devlaunch_core::flows::pull_request::Resolved
+impl core::cmp::Eq for devlaunch_core::flows::pull_request::Resolved
+impl core::cmp::PartialEq for devlaunch_core::flows::pull_request::Resolved
+pub fn devlaunch_core::flows::pull_request::Resolved::eq(&self, &devlaunch_core::flows::pull_request::Resolved) -> bool
+impl core::fmt::Debug for devlaunch_core::flows::pull_request::Resolved
+pub fn devlaunch_core::flows::pull_request::Resolved::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::StructuralPartialEq for devlaunch_core::flows::pull_request::Resolved
+pub fn devlaunch_core::flows::pull_request::resolve(&dyn devlaunch_runner::Runner, &str) -> devlaunch_core::flows::pull_request::Resolved
 pub mod devlaunch_core::flows::records
 pub fn devlaunch_core::flows::records::open_records<'r>(&'r dyn devlaunch_runner::Runner) -> core::result::Result<devlaunch_core::flows::records::Records<'r>, devlaunch_core::flows::records::StartupError>
 pub fn devlaunch_core::flows::records::open_storage() -> core::result::Result<(devlaunch_core::domain::metadata::MetadataStorage, alloc::vec::Vec<devlaunch_core::domain::metadata::Notice>), devlaunch_core::flows::records::StartupError>
+pub mod devlaunch_core::flows::refresh_stale
+pub enum devlaunch_core::flows::refresh_stale::AgentState
+pub devlaunch_core::flows::refresh_stale::AgentState::Blocked
+pub devlaunch_core::flows::refresh_stale::AgentState::Unanswered
+pub devlaunch_core::flows::refresh_stale::AgentState::Unknown
+pub devlaunch_core::flows::refresh_stale::AgentState::Working
+impl core::clone::Clone for devlaunch_core::flows::refresh_stale::AgentState
+pub fn devlaunch_core::flows::refresh_stale::AgentState::clone(&self) -> devlaunch_core::flows::refresh_stale::AgentState
+impl core::cmp::Eq for devlaunch_core::flows::refresh_stale::AgentState
+impl core::cmp::PartialEq for devlaunch_core::flows::refresh_stale::AgentState
+pub fn devlaunch_core::flows::refresh_stale::AgentState::eq(&self, &devlaunch_core::flows::refresh_stale::AgentState) -> bool
+impl core::fmt::Debug for devlaunch_core::flows::refresh_stale::AgentState
+pub fn devlaunch_core::flows::refresh_stale::AgentState::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::Copy for devlaunch_core::flows::refresh_stale::AgentState
+impl core::marker::StructuralPartialEq for devlaunch_core::flows::refresh_stale::AgentState
+pub enum devlaunch_core::flows::refresh_stale::Skip
+pub devlaunch_core::flows::refresh_stale::Skip::AgentBusy
+pub devlaunch_core::flows::refresh_stale::Skip::AgentBusy::pane_id: alloc::string::String
+pub devlaunch_core::flows::refresh_stale::Skip::AgentBusy::state: devlaunch_core::flows::refresh_stale::AgentState
+pub devlaunch_core::flows::refresh_stale::Skip::AgentRunsACommand
+pub devlaunch_core::flows::refresh_stale::Skip::AgentRunsACommand::pid: u32
+pub devlaunch_core::flows::refresh_stale::Skip::AgentRunsACommand::program: alloc::string::String
+pub devlaunch_core::flows::refresh_stale::Skip::Building
+pub devlaunch_core::flows::refresh_stale::Skip::Building::pid: u32
+pub devlaunch_core::flows::refresh_stale::Skip::Building::program: alloc::string::String
+pub devlaunch_core::flows::refresh_stale::Skip::HerdrUnanswered
+pub devlaunch_core::flows::refresh_stale::Skip::LaunchUnderWay
+pub devlaunch_core::flows::refresh_stale::Skip::LockUnreadable
+pub devlaunch_core::flows::refresh_stale::Skip::LockUnreadable::why: alloc::string::String
+pub devlaunch_core::flows::refresh_stale::Skip::ProcessesUnread
+pub devlaunch_core::flows::refresh_stale::Skip::ProcessesUnread::why: alloc::string::String
+pub devlaunch_core::flows::refresh_stale::Skip::SessionsOutsidePanes
+pub devlaunch_core::flows::refresh_stale::Skip::SessionsOutsidePanes::held: usize
+pub devlaunch_core::flows::refresh_stale::Skip::SessionsOutsidePanes::running: usize
+pub devlaunch_core::flows::refresh_stale::Skip::SessionsUnseen
+pub devlaunch_core::flows::refresh_stale::Skip::Stopped
+pub devlaunch_core::flows::refresh_stale::Skip::Unresumable
+pub devlaunch_core::flows::refresh_stale::Skip::Unresumable::pane_id: alloc::string::String
+impl core::clone::Clone for devlaunch_core::flows::refresh_stale::Skip
+pub fn devlaunch_core::flows::refresh_stale::Skip::clone(&self) -> devlaunch_core::flows::refresh_stale::Skip
+impl core::cmp::Eq for devlaunch_core::flows::refresh_stale::Skip
+impl core::cmp::PartialEq for devlaunch_core::flows::refresh_stale::Skip
+pub fn devlaunch_core::flows::refresh_stale::Skip::eq(&self, &devlaunch_core::flows::refresh_stale::Skip) -> bool
+impl core::fmt::Debug for devlaunch_core::flows::refresh_stale::Skip
+pub fn devlaunch_core::flows::refresh_stale::Skip::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::StructuralPartialEq for devlaunch_core::flows::refresh_stale::Skip
+pub enum devlaunch_core::flows::refresh_stale::Verdict
+pub devlaunch_core::flows::refresh_stale::Verdict::Refresh
+pub devlaunch_core::flows::refresh_stale::Verdict::Skip(devlaunch_core::flows::refresh_stale::Skip)
+impl core::clone::Clone for devlaunch_core::flows::refresh_stale::Verdict
+pub fn devlaunch_core::flows::refresh_stale::Verdict::clone(&self) -> devlaunch_core::flows::refresh_stale::Verdict
+impl core::cmp::Eq for devlaunch_core::flows::refresh_stale::Verdict
+impl core::cmp::PartialEq for devlaunch_core::flows::refresh_stale::Verdict
+pub fn devlaunch_core::flows::refresh_stale::Verdict::eq(&self, &devlaunch_core::flows::refresh_stale::Verdict) -> bool
+impl core::fmt::Debug for devlaunch_core::flows::refresh_stale::Verdict
+pub fn devlaunch_core::flows::refresh_stale::Verdict::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::StructuralPartialEq for devlaunch_core::flows::refresh_stale::Verdict
+pub struct devlaunch_core::flows::refresh_stale::Planned
+pub devlaunch_core::flows::refresh_stale::Planned::reference: alloc::string::String
+pub devlaunch_core::flows::refresh_stale::Planned::verdict: devlaunch_core::flows::refresh_stale::Verdict
+pub devlaunch_core::flows::refresh_stale::Planned::workspace_id: alloc::string::String
+impl core::clone::Clone for devlaunch_core::flows::refresh_stale::Planned
+pub fn devlaunch_core::flows::refresh_stale::Planned::clone(&self) -> devlaunch_core::flows::refresh_stale::Planned
+impl core::cmp::Eq for devlaunch_core::flows::refresh_stale::Planned
+impl core::cmp::PartialEq for devlaunch_core::flows::refresh_stale::Planned
+pub fn devlaunch_core::flows::refresh_stale::Planned::eq(&self, &devlaunch_core::flows::refresh_stale::Planned) -> bool
+impl core::fmt::Debug for devlaunch_core::flows::refresh_stale::Planned
+pub fn devlaunch_core::flows::refresh_stale::Planned::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::StructuralPartialEq for devlaunch_core::flows::refresh_stale::Planned
+pub struct devlaunch_core::flows::refresh_stale::Tally
+pub devlaunch_core::flows::refresh_stale::Tally::failed: usize
+pub devlaunch_core::flows::refresh_stale::Tally::refreshed: usize
+pub devlaunch_core::flows::refresh_stale::Tally::skipped: usize
+impl core::clone::Clone for devlaunch_core::flows::refresh_stale::Tally
+pub fn devlaunch_core::flows::refresh_stale::Tally::clone(&self) -> devlaunch_core::flows::refresh_stale::Tally
+impl core::cmp::Eq for devlaunch_core::flows::refresh_stale::Tally
+impl core::cmp::PartialEq for devlaunch_core::flows::refresh_stale::Tally
+pub fn devlaunch_core::flows::refresh_stale::Tally::eq(&self, &devlaunch_core::flows::refresh_stale::Tally) -> bool
+impl core::default::Default for devlaunch_core::flows::refresh_stale::Tally
+pub fn devlaunch_core::flows::refresh_stale::Tally::default() -> devlaunch_core::flows::refresh_stale::Tally
+impl core::fmt::Debug for devlaunch_core::flows::refresh_stale::Tally
+pub fn devlaunch_core::flows::refresh_stale::Tally::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::Copy for devlaunch_core::flows::refresh_stale::Tally
+impl core::marker::StructuralPartialEq for devlaunch_core::flows::refresh_stale::Tally
+pub const devlaunch_core::flows::refresh_stale::BUILD_PROGRAMS: &[&str]
+pub trait devlaunch_core::flows::refresh_stale::Refresher
+pub fn devlaunch_core::flows::refresh_stale::Refresher::left_alone(&mut self, &str, &devlaunch_core::flows::refresh_stale::Skip)
+pub fn devlaunch_core::flows::refresh_stale::Refresher::planned(&mut self, &[devlaunch_core::flows::refresh_stale::Planned])
+pub fn devlaunch_core::flows::refresh_stale::Refresher::recreate(&mut self, &str) -> bool
+pub fn devlaunch_core::flows::refresh_stale::plan<'w>(&dyn devlaunch_runner::Runner, &devlaunch_core::flows::stale_images::StaleImages, impl core::iter::traits::collect::IntoIterator<Item = &'w str>, core::option::Option<&devlaunch_core::flows::agent_sessions::HerdrPanes>, &devlaunch_core::flows::launch_locks::LaunchLocks, &dyn core::ops::function::Fn(&std::path::Path) -> core::option::Option<alloc::string::String>) -> alloc::vec::Vec<devlaunch_core::flows::refresh_stale::Planned>
+pub fn devlaunch_core::flows::refresh_stale::run<'w>(&dyn devlaunch_runner::Runner, &devlaunch_core::flows::stale_images::StaleImages, impl core::iter::traits::collect::IntoIterator<Item = &'w str>, core::option::Option<&devlaunch_core::flows::agent_sessions::HerdrPanes>, &devlaunch_core::flows::launch_locks::LaunchLocks, &dyn core::ops::function::Fn(&std::path::Path) -> core::option::Option<alloc::string::String>, &mut dyn devlaunch_core::flows::refresh_stale::Refresher) -> devlaunch_core::flows::refresh_stale::Tally
 pub mod devlaunch_core::flows::repo_manager
 pub enum devlaunch_core::flows::repo_manager::CacheNotice
 pub devlaunch_core::flows::repo_manager::CacheNotice::AdoptedBareClone
@@ -2769,7 +3398,52 @@ pub fn devlaunch_core::flows::session_manager::PaneDestination::eq(&self, &devla
 impl core::fmt::Debug for devlaunch_core::flows::session_manager::PaneDestination
 pub fn devlaunch_core::flows::session_manager::PaneDestination::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 impl core::marker::StructuralPartialEq for devlaunch_core::flows::session_manager::PaneDestination
+pub enum devlaunch_core::flows::session_manager::ThisTab
+pub devlaunch_core::flows::session_manager::ThisTab::Named
+pub devlaunch_core::flows::session_manager::ThisTab::Named::label: alloc::string::String
+pub devlaunch_core::flows::session_manager::ThisTab::Named::tab_id: alloc::string::String
+pub devlaunch_core::flows::session_manager::ThisTab::NotInHerdr
+pub devlaunch_core::flows::session_manager::ThisTab::Unanswered
+pub devlaunch_core::flows::session_manager::ThisTab::Unanswered::tab_id: alloc::string::String
+impl core::clone::Clone for devlaunch_core::flows::session_manager::ThisTab
+pub fn devlaunch_core::flows::session_manager::ThisTab::clone(&self) -> devlaunch_core::flows::session_manager::ThisTab
+impl core::cmp::Eq for devlaunch_core::flows::session_manager::ThisTab
+impl core::cmp::PartialEq for devlaunch_core::flows::session_manager::ThisTab
+pub fn devlaunch_core::flows::session_manager::ThisTab::eq(&self, &devlaunch_core::flows::session_manager::ThisTab) -> bool
+impl core::fmt::Debug for devlaunch_core::flows::session_manager::ThisTab
+pub fn devlaunch_core::flows::session_manager::ThisTab::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::StructuralPartialEq for devlaunch_core::flows::session_manager::ThisTab
 pub fn devlaunch_core::flows::session_manager::pane_destination(&dyn devlaunch_runner::Runner) -> devlaunch_core::flows::session_manager::PaneDestination
+pub fn devlaunch_core::flows::session_manager::this_tab(&dyn devlaunch_runner::Runner) -> devlaunch_core::flows::session_manager::ThisTab
+pub mod devlaunch_core::flows::stale_images
+pub struct devlaunch_core::flows::stale_images::StaleImage
+impl devlaunch_core::flows::stale_images::StaleImage
+pub fn devlaunch_core::flows::stale_images::StaleImage::container(&self) -> &str
+pub fn devlaunch_core::flows::stale_images::StaleImage::derived_image(&self) -> core::option::Option<&str>
+pub fn devlaunch_core::flows::stale_images::StaleImage::reference(&self) -> &str
+impl core::clone::Clone for devlaunch_core::flows::stale_images::StaleImage
+pub fn devlaunch_core::flows::stale_images::StaleImage::clone(&self) -> devlaunch_core::flows::stale_images::StaleImage
+impl core::cmp::Eq for devlaunch_core::flows::stale_images::StaleImage
+impl core::cmp::PartialEq for devlaunch_core::flows::stale_images::StaleImage
+pub fn devlaunch_core::flows::stale_images::StaleImage::eq(&self, &devlaunch_core::flows::stale_images::StaleImage) -> bool
+impl core::fmt::Debug for devlaunch_core::flows::stale_images::StaleImage
+pub fn devlaunch_core::flows::stale_images::StaleImage::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::StructuralPartialEq for devlaunch_core::flows::stale_images::StaleImage
+pub struct devlaunch_core::flows::stale_images::StaleImages
+impl devlaunch_core::flows::stale_images::StaleImages
+pub fn devlaunch_core::flows::stale_images::StaleImages::is_empty(&self) -> bool
+pub fn devlaunch_core::flows::stale_images::StaleImages::of(&self, &str) -> core::option::Option<&devlaunch_core::flows::stale_images::StaleImage>
+impl core::clone::Clone for devlaunch_core::flows::stale_images::StaleImages
+pub fn devlaunch_core::flows::stale_images::StaleImages::clone(&self) -> devlaunch_core::flows::stale_images::StaleImages
+impl core::cmp::Eq for devlaunch_core::flows::stale_images::StaleImages
+impl core::cmp::PartialEq for devlaunch_core::flows::stale_images::StaleImages
+pub fn devlaunch_core::flows::stale_images::StaleImages::eq(&self, &devlaunch_core::flows::stale_images::StaleImages) -> bool
+impl core::default::Default for devlaunch_core::flows::stale_images::StaleImages
+pub fn devlaunch_core::flows::stale_images::StaleImages::default() -> devlaunch_core::flows::stale_images::StaleImages
+impl core::fmt::Debug for devlaunch_core::flows::stale_images::StaleImages
+pub fn devlaunch_core::flows::stale_images::StaleImages::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::StructuralPartialEq for devlaunch_core::flows::stale_images::StaleImages
+pub fn devlaunch_core::flows::stale_images::stale_images<'w>(&dyn devlaunch_runner::Runner, core::option::Option<&devlaunch_core::clients::devpod_home::DevpodHome>, impl core::iter::traits::collect::IntoIterator<Item = &'w str>) -> devlaunch_core::flows::stale_images::StaleImages
 pub mod devlaunch_core::flows::workspace_clone
 pub enum devlaunch_core::flows::workspace_clone::EnsureBranchError
 pub devlaunch_core::flows::workspace_clone::EnsureBranchError::Branch(devlaunch_core::flows::branch_manager::BranchError)
@@ -2890,5 +3564,18 @@ pub fn devlaunch_core::timing::Report::eq(&self, &devlaunch_core::timing::Report
 impl core::fmt::Debug for devlaunch_core::timing::Report
 pub fn devlaunch_core::timing::Report::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 impl core::marker::StructuralPartialEq for devlaunch_core::timing::Report
-pub fn devlaunch_core::timing::begin()
+pub struct devlaunch_core::timing::Ready
+pub devlaunch_core::timing::Ready::cold: bool
+pub devlaunch_core::timing::Ready::seconds: f64
+pub devlaunch_core::timing::Ready::stages: alloc::vec::Vec<(&'static str, f64)>
+pub devlaunch_core::timing::Ready::workspace_id: core::option::Option<alloc::string::String>
+impl core::clone::Clone for devlaunch_core::timing::Ready
+pub fn devlaunch_core::timing::Ready::clone(&self) -> devlaunch_core::timing::Ready
+impl core::cmp::PartialEq for devlaunch_core::timing::Ready
+pub fn devlaunch_core::timing::Ready::eq(&self, &devlaunch_core::timing::Ready) -> bool
+impl core::fmt::Debug for devlaunch_core::timing::Ready
+pub fn devlaunch_core::timing::Ready::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::StructuralPartialEq for devlaunch_core::timing::Ready
+pub fn devlaunch_core::timing::begin(core::option::Option<fn(&devlaunch_core::timing::Ready)>)
 pub fn devlaunch_core::timing::emit() -> core::option::Option<devlaunch_core::timing::Report>
+pub fn devlaunch_core::timing::ready(core::option::Option<&str>)

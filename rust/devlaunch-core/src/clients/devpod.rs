@@ -105,10 +105,17 @@ pub(crate) struct Call {
     env: EnvSpec,
     stdin: StdinPlan,
     timeout: Option<Duration>,
-    /// Whether a passthrough of this call leads a process group of its own, so
+    /// Whether the child running this call leads a process group of its own, so
     /// `dl`'s interrupt handler can tear it down independently. Only `devpod up`
-    /// sets it; see [`SpawnSpec::own_group`].
+    /// sets it, and it runs through [`run_watching`]; see [`SpawnSpec::own_group`].
     own_group: bool,
+    /// Whether everything this call writes is progress rather than a payload, so
+    /// that a [`run_watching`] of it leaves on stderr. Only the launch's
+    /// `devpod up` sets it; see [`SpawnSpec::stdout_is_log`].
+    stdout_is_log: bool,
+    /// devpod's warnings about records dl has already named as damaged, which
+    /// [`run_watching`] does not echo and [`session`] does not forward.
+    quiet: LoadWarnings,
 }
 
 impl Call {
@@ -150,12 +157,32 @@ impl Call {
         self
     }
 
-    /// A passthrough of this call should lead a process group of its own, so
-    /// `dl`'s interrupt handler can `killpg` it — for the long `devpod up` build.
-    /// See [`SpawnSpec::own_group`].
+    /// The child running this call should lead a process group of its own, so
+    /// `dl`'s interrupt handler can `killpg` it — for the long `devpod up` build,
+    /// whichever of [`run`] and [`run_watching`] spawns it. See
+    /// [`SpawnSpec::own_group`].
     #[must_use]
     pub(crate) fn leading_its_own_group(mut self) -> Self {
         self.own_group = true;
+        self
+    }
+
+    /// Everything this call writes is devpod's own progress log, so a
+    /// [`run_watching`] of it puts both streams on stderr and leaves stdout to
+    /// whatever the caller asked `dl` for. The launch's `up` is the one call that
+    /// says so: `dl <ws> rm`'s report is its own stdout and stays there.
+    #[must_use]
+    pub(crate) fn whose_output_is_progress(mut self) -> Self {
+        self.stdout_is_log = true;
+        self
+    }
+
+    /// Keep devpod's warnings about these damaged records off the terminal: dl
+    /// has said once, in its own words, which records they are. See
+    /// [`LoadWarnings`].
+    #[must_use]
+    pub(crate) fn quieting(mut self, warnings: LoadWarnings) -> Self {
+        self.quiet = warnings;
         self
     }
 
@@ -186,6 +213,8 @@ impl Call {
             stdin: self.stdin.clone(),
             timeout: self.timeout,
             own_group: self.own_group,
+            stdout_is_log: self.stdout_is_log,
+            quiet_lines: self.quiet.markers.clone(),
         }
     }
 }
@@ -225,27 +254,31 @@ pub(crate) fn run(runner: &dyn Runner, call: &Call) -> Result<Exit, NotRun> {
     ran(runner.passthrough(&call.spec())).map(|(exit, ())| exit)
 }
 
-/// The same call, with devpod's stderr read a line at a time as it arrives.
+/// The same call, with every line devpod prints read on its way past.
 ///
-/// stdin and stdout are still this process's, so a caller that was a passthrough
-/// stays one from the outside: every line handed over is written straight back to
-/// stderr, in order, and the only thing that changed is that dl has seen it.
+/// stdin is still this process's, and every line is written back out on
+/// **stderr** before `on_line` sees it. devpod's log is never anybody's payload,
+/// and echoing its `info` lines to stdout put a whole build transcript in front
+/// of the output of the command a caller asked for; [`Runner::watched`] carries
+/// the measurement and the reasoning.
 ///
 /// For the calls where a line devpod prints is worth *acting* on rather than only
 /// showing. That is a narrow set and deliberately so: it is the lines that mean
 /// the call is not going to finish, which nothing downstream of it can report,
 /// because there is no downstream.
-pub(crate) fn run_watching_stderr(
+///
+/// **Both streams, not stderr.** devpod's logger splits by level -- `info` to
+/// stdout, `error` and `fatal` to stderr -- and the line this exists for is an
+/// `info`. The first cut of devlaunch#600 read stderr alone, on the model of the
+/// session filter, and said nothing when run against the very orphan that ticket
+/// reports. See `dl/tests/up_blocked.rs`.
+pub(crate) fn run_watching(
     runner: &dyn Runner,
     call: &Call,
     on_line: &mut dyn FnMut(&str),
 ) -> Result<Exit, NotRun> {
     let _span = timing::span(call.round_trip());
-    let mut forward = |line: &str| {
-        eprintln!("{line}");
-        on_line(line);
-    };
-    ran(runner.session(&call.spec(), &mut forward)).map(|(exit, ())| exit)
+    ran(runner.watched(&call.spec(), on_line)).map(|(exit, ())| exit)
 }
 
 /// Whether this is devpod saying it is blocked on a workspace's lock.
@@ -304,6 +337,93 @@ pub fn reads_as_arm(container_name: &str) -> bool {
     DEVPOD_ARM_GLOBS
         .iter()
         .any(|glob| container_name.contains(glob))
+}
+
+/// How many of devpod's lock lines pass between one sweep of the lock and the
+/// next: twelve, which is a minute at devpod's five-second timer.
+///
+/// A sweep that ran once could find nothing to take and then never look again,
+/// while the holder it spared lost its parent a minute later. An attended `devpod
+/// up` whose `dl` dies mid-wait is exactly that holder. Not every line, because a
+/// sweep reads the process table and spends a grace period whenever it signals.
+pub(crate) const SWEEP_AGAIN_EVERY: u32 = 12;
+
+/// What one of devpod's lines means to a call that is watching for its lock wait.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LockLine {
+    /// The first lock line: say the call is blocked, and sweep.
+    First,
+    /// Another [`SWEEP_AGAIN_EVERY`] lines have passed: sweep again.
+    SweepAgain,
+    /// A lock line between sweeps, or any other line: nothing to do.
+    Nothing,
+}
+
+/// The count of devpod's lock lines one call has seen, which decides when the
+/// call sweeps the lock. One per `devpod up` or `devpod delete`.
+#[derive(Debug, Default)]
+pub(crate) struct LockWait {
+    seen: u32,
+}
+
+impl LockWait {
+    pub(crate) fn read(&mut self, line: &str) -> LockLine {
+        if !says_it_is_blocked(line) {
+            return LockLine::Nothing;
+        }
+        self.seen = self.seen.saturating_add(1);
+        if self.seen == 1 {
+            LockLine::First
+        } else if (self.seen - 1).is_multiple_of(SWEEP_AGAIN_EVERY) {
+            LockLine::SweepAgain
+        } else {
+            LockLine::Nothing
+        }
+    }
+}
+
+/// The host path a devcontainer asked for and this machine does not have, if that
+/// is what this line is about.
+///
+/// Two failures, one cause, and dl watches for them because devpod's own words
+/// arrive in the middle of its build log and name no remedy. A manifest that
+/// mounts `${localEnv:HOME}/.config/gh` on a host that has never run
+/// `gh auth login` refuses the whole create before any container exists, and the
+/// reader is left with a line about a bind mount in a tool they asked to open a
+/// repo.
+///
+/// dl does not create the path. A repo's devcontainer.json is the repo's to
+/// satisfy, and `$HOME` is not dl's to write into on its behalf -- so what is
+/// added here is the sentence that turns devpod's line into something actionable,
+/// and nothing else.
+///
+/// Matched on the stable half of each message. devpod names the path it could not
+/// find, which is the whole value of this arm; docker's own refusal for an empty
+/// source names nothing, so that one is [`says_a_mount_source_was_empty`].
+pub(crate) fn names_a_missing_mount_source(line: &str) -> Option<&str> {
+    let at = line.find(MISSING_MOUNT_SOURCE)? + MISSING_MOUNT_SOURCE.len();
+    let named = line[at..].trim();
+    // The log line carries devpod's own trailing `source.go:NN` marker, and a path
+    // with a space in it is a path devpod printed with a space in it. Everything up
+    // to the marker, or all of it when there is none.
+    let path = named
+        .rsplit_once(" \u{1b}[")
+        .map_or(named, |(path, _)| path)
+        .trim();
+    (!path.is_empty()).then_some(path)
+}
+
+const MISSING_MOUNT_SOURCE: &str = "bind mount source path does not exist";
+
+/// Whether this line is docker refusing a mount whose source expanded to nothing.
+///
+/// `${localEnv:NOT_SET}` in a manifest's `mounts` becomes an empty string rather
+/// than being skipped -- devcontainer.json has no conditional mounts -- and docker
+/// refuses the run. dl already keeps `SSH_AUTH_SOCK` from being that variable
+/// (devlaunch#612); every other variable a manifest names is still the manifest's
+/// business, and this is how the reader finds out which kind of failure they have.
+pub(crate) fn says_a_mount_source_was_empty(line: &str) -> bool {
+    line.contains("field Source must not be empty")
 }
 
 /// An outcome, split into "it ran, this is what came back" and "it did not".
@@ -373,7 +493,124 @@ const REMOTE_EXIT_MARKER: &str = "ssh session: Process exited with status ";
 /// devpod's own level tag, which the report has to be anchored on as well: a
 /// remote program printing the same sentence on its own stderr (which reaches
 /// devlaunch only when there is no pty) must not be mistaken for devpod's report.
+///
+/// The same word is devpod's `level` field in json, which is why one constant
+/// serves both readings in [`StderrFilter::push`].
 const FATAL_TAG: &str = "fatal";
+
+/// Ask devpod's logger for json instead of its decorated plain lines.
+///
+/// A global flag of devpod's, taking `plain` (the default), `raw` or `json`, and
+/// it belongs *here* rather than at the call site because the flag and
+/// [`StderrFilter`]'s parsing are one fact: devpod's stderr is in the shape this
+/// asked for, and the reader is two screens away from the ask.
+///
+/// Why this exists at all: without a pty, the command's own stderr comes back
+/// through devpod's stream logger rather than as itself. Measured against
+/// devpod 0.26.1, `echo ERR >&2` in a container arrives as
+///
+/// ```text
+/// <esc>[0;1;37m19:54:56<esc>[0m <esc>[0;1;36minfo<esc>[0m ERR <esc>[0;90mstream_logger.go:492<esc>[0m
+/// ```
+///
+/// -- timestamped, level-tagged, coloured, with a Go source location appended.
+/// That is unparsable as a compiler's or a test runner's diagnostics, which is
+/// what `docs/agents-using-dl.md` promises a caller gets. In json the same line
+/// is `{"time":"...","message":"ERR","level":"info"}`, and the message is the
+/// command's bytes, so the decoration can be taken back off.
+///
+/// **`raw` was measured and rejected**, though it is the obvious choice: it emits
+/// the bare message and nothing else, including no level. devpod's report of a
+/// remote exit status is then
+/// `tunnel to container: run in container: ssh session: Process exited with
+/// status 42` with no `fatal` in it, [`recovered_status`] returns `None`, and
+/// `dl ws -- 'exit 42'` stops exiting 42 -- the *first* clause of the same
+/// contract, silently traded for the last one. json keeps the level as a field,
+/// which is both a stronger anchor than a coloured tag and a thing the remote
+/// program cannot forge: devpod wraps whatever the container writes in a record
+/// of its own at `info`, escaping it, so a container printing a whole fatal
+/// record verbatim arrives as that record's `message` (measured).
+///
+/// `--silent` is the other neighbour and is wrong for a different reason: it
+/// suppresses everything below a fatal, which includes the command's stderr.
+pub(crate) const JSON_LOG_ARGS: [&str; 2] = ["--log-output", "json"];
+
+/// One line of devpod's stderr under [`JSON_LOG_ARGS`].
+///
+/// Both fields are required, which is the whole of what keeps a JSON *document*
+/// on the stream from being read as a log record: a container running
+/// `cat report.json 1>&2` under a devpod too old to know `--log-output` would
+/// otherwise have its lines silently relabelled. `time` is devpod's third field
+/// and is dropped -- nothing here has a use for it, and the line's arrival is
+/// already the only timing this filter reports on.
+#[derive(serde::Deserialize)]
+struct LogRecord {
+    /// devpod's own level word: `debug`, `info`, `warn`, `error`, `fatal`.
+    level: String,
+    /// What the plain formatter would have printed between the level and the Go
+    /// source location, with none of that decoration on it.
+    message: String,
+}
+
+impl LogRecord {
+    /// Read `line` as a record, or `None` if it is not one.
+    ///
+    /// A miss is the ordinary case, not a failure: it is every line from a devpod
+    /// that does not know `--log-output`, from the pty route where the flag is not
+    /// passed at all, and from the attach route's plain log. The caller falls back
+    /// to the plain-text predicates, which is the behaviour this module had before
+    /// json was asked for.
+    fn parse(line: &str) -> Option<Self> {
+        // Cheap enough to skip for a line that cannot be an object, and it keeps
+        // serde_json off every line of an ordinary plain-mode session.
+        if !line.trim_start().starts_with('{') {
+            return None;
+        }
+        serde_json::from_str(line).ok()
+    }
+}
+
+/// devpod's warnings about workspace records dl has already named as damaged.
+///
+/// devpod logs `could not load workspace: workspace=<id>, error=<reason>` from its
+/// own `list.go` each time it loads all workspaces, which `up`, `ssh` and `list`
+/// all do, so one damaged record repeats it several times per dl call. dl says
+/// once, in its own words, which record that is and how to clear it, and these
+/// are the lines it then keeps off the terminal. Only for the ids dl named: a
+/// load failure dl did not find for itself is still devpod's to report.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct LoadWarnings {
+    markers: Vec<String>,
+}
+
+impl LoadWarnings {
+    /// No warnings: what a caller that named no damaged record keeps quiet.
+    pub(crate) const NONE: Self = Self {
+        markers: Vec::new(),
+    };
+
+    /// The warnings about these workspace ids.
+    ///
+    /// Matched on the stable half of devpod's sentence, up to the comma after
+    /// the id: the comma is what keeps `broken-ws` from also matching
+    /// `broken-ws-2`, and the tail after it is devpod's error text and a Go
+    /// source location, both of which move between releases.
+    pub(crate) fn about<'a>(workspace_ids: impl IntoIterator<Item = &'a str>) -> Self {
+        Self {
+            markers: workspace_ids
+                .into_iter()
+                .map(|id| format!("could not load workspace: workspace={id},"))
+                .collect(),
+        }
+    }
+
+    /// Whether `line` is one of these warnings, in any of devpod's shapes.
+    pub(crate) fn covers(&self, line: &str) -> bool {
+        self.markers
+            .iter()
+            .any(|marker| line.contains(marker.as_str()))
+    }
+}
 
 /// Forward devpod's stderr, holding back its report of a remote exit status.
 ///
@@ -384,33 +621,66 @@ const FATAL_TAG: &str = "fatal";
 pub(crate) struct StderrFilter {
     held_hint: Option<String>,
     remote_status: Option<i32>,
+    quiet: LoadWarnings,
 }
 
 impl StderrFilter {
-    pub(crate) fn new() -> Self {
-        Self::default()
+    /// A filter that also drops devpod's warnings about these damaged records.
+    pub(crate) fn quieting(warnings: LoadWarnings) -> Self {
+        Self {
+            quiet: warnings,
+            ..Self::default()
+        }
     }
 
     /// Feed one line, forwarding whatever the user should see.
     ///
-    /// Lines arrive without their newline — the runner strips it — and are
-    /// forwarded exactly as they came, because everything devpod says for its own
-    /// sake must read as it does today.
+    /// Lines arrive without their newline — the runner strips it.
+    ///
+    /// Two readings, tried in that order. Under [`JSON_LOG_ARGS`] the line is a
+    /// record, and then the level is devpod's own field rather than a coloured
+    /// tag to be regexed, and what gets forwarded is the bare `message` — which
+    /// for a command's stderr is the command's bytes and nothing else, and for
+    /// devpod's own warnings is the sentence without its timestamp and Go source
+    /// location. A line that is not a record is read exactly as this module read
+    /// every line before json was asked for, so a devpod too old to know the flag,
+    /// the pty route that is not given it, and anything on the stream that is not
+    /// a log line at all all behave as they did.
     pub(crate) fn push(&mut self, line: &str, forward: &mut dyn FnMut(&str)) {
-        if let Some(status) = recovered_status(line) {
+        let record = LogRecord::parse(line);
+        // What the user should see of this line: the message alone when devpod
+        // told us which part of it that is.
+        let text = record
+            .as_ref()
+            .map_or(line, |record| record.message.as_str());
+        let status = match &record {
+            // No word-boundary dance on this path: `level` is a field devpod
+            // filled in, and the container's own stderr arrives as the `message`
+            // of a record at `info`, so it cannot reach here claiming `fatal`.
+            Some(record) if record.level == FATAL_TAG => remote_status_in(text),
+            Some(_) => None,
+            None => recovered_status(line),
+        };
+        if let Some(status) = status {
             self.remote_status = Some(status);
             // The hint introduced this fatal, so it goes with it.
             self.held_hint = None;
             return;
         }
-        if line.contains(DEBUG_HINT) {
-            self.held_hint = Some(line.to_owned());
+        // dl has already said which record this is and how to clear it.
+        if self.quiet.covers(text) {
+            return;
+        }
+        // Matched against `text` rather than the raw line so the hold-back keeps
+        // working in json, where the hint is a record like any other.
+        if text.contains(DEBUG_HINT) {
+            self.held_hint = Some(text.to_owned());
             return;
         }
         if let Some(hint) = self.held_hint.take() {
             forward(&hint);
         }
-        forward(line);
+        forward(text);
     }
 
     /// The stream ended: release a hint nothing followed, and report the status
@@ -436,20 +706,32 @@ fn recovered_status(line: &str) -> Option<i32> {
         if !boundary_before(&line[after_tag..]) {
             continue;
         }
-        let rest = &line[after_tag..];
-        for (marker_at, _) in rest.match_indices(REMOTE_EXIT_MARKER) {
-            if !boundary_after(&rest[..marker_at]) {
-                continue;
-            }
-            let digits: String = rest[marker_at + REMOTE_EXIT_MARKER.len()..]
-                .chars()
-                .take_while(char::is_ascii_digit)
-                .collect();
-            // A count too large for an exit status is not a status anything
-            // could have exited with, so it is not devpod reporting one.
-            if let Ok(status) = digits.parse::<i32>() {
-                return Some(status);
-            }
+        if let Some(status) = remote_status_in(&line[after_tag..]) {
+            return Some(status);
+        }
+    }
+    None
+}
+
+/// The remote exit status the x/crypto sentence reports somewhere in `text`.
+///
+/// Split out of [`recovered_status`] because json needs this half and not the
+/// other: the `fatal` the plain reading has to find in the text is a field there,
+/// already read, and searching the message for the word again would let a command
+/// whose own stderr says "fatal" back into a decision devpod had already made.
+fn remote_status_in(text: &str) -> Option<i32> {
+    for (marker_at, _) in text.match_indices(REMOTE_EXIT_MARKER) {
+        if !boundary_after(&text[..marker_at]) {
+            continue;
+        }
+        let digits: String = text[marker_at + REMOTE_EXIT_MARKER.len()..]
+            .chars()
+            .take_while(char::is_ascii_digit)
+            .collect();
+        // A count too large for an exit status is not a status anything
+        // could have exited with, so it is not devpod reporting one.
+        if let Ok(status) = digits.parse::<i32>() {
+            return Some(status);
         }
     }
     None
@@ -491,9 +773,14 @@ pub(crate) fn interpret(devpod_exit: Exit, remote_status: Option<i32>) -> SshOut
 ///
 /// stdin and stdout are inherited untouched — devpod puts the real terminal into
 /// raw mode through them and requests a pty on that basis, so a pipe on either
-/// changes what devpod does. Only stderr is read, which under a pty carries
-/// devpod's own warnings and nothing else, so its report of how the session
-/// ended can be interpreted rather than dumped on the user.
+/// changes what devpod does. Only stderr is read, so devpod's report of how the
+/// session ended can be interpreted rather than dumped on the user.
+///
+/// What else is on that stream depends on the pty. Under one, devpod's own
+/// warnings and nothing else: the container's stderr goes down the pty with
+/// everything else. Without one — `devpod ssh --command`, which is every
+/// scripted call — the container's stderr is on it too, wrapped by devpod's
+/// logger, and [`JSON_LOG_ARGS`] is what lets [`StderrFilter`] unwrap it.
 ///
 /// `forward` is where the lines that *should* be seen go. Python writes them to
 /// `sys.stderr` from inside the filter; core writes to nobody's stream, so the
@@ -506,7 +793,7 @@ pub(crate) fn session(
     // The span covers the whole session, as Python's does: what the summary names
     // is the round trip the user waited on, not just the process spawn.
     let _span = timing::span(call.round_trip());
-    let mut filter = StderrFilter::new();
+    let mut filter = StderrFilter::quieting(call.quiet.clone());
     let outcome = runner.session(&call.spec(), &mut |line| filter.push(line, forward));
     let remote_status = filter.finish(forward);
     let (exit, ()) = ran(outcome)?;
@@ -903,21 +1190,15 @@ fn named(value: Option<&serde_json::Value>) -> String {
 /// devpod's colourised table, and output it could not read came back as an empty
 /// set of providers — and an empty set means "go add one", so an unreadable
 /// answer turned into an action.
-// The provider guard is complete and tested here; the flow that registers a
-// provider is not wired yet.
-#[cfg_attr(not(test), allow(dead_code))]
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum NotAProviderListing {
+pub enum NotAProviderListing {
     NotJson { output: String, reason: String },
     NotKeyedByName { kind: JsonKind },
 }
 
 /// Why asking devpod which providers are registered produced no answer.
-// The provider guard is complete and tested here; the flow that registers a
-// provider is not wired yet.
-#[cfg_attr(not(test), allow(dead_code))]
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum ProviderListUnreadable {
+pub enum ProviderListUnreadable {
     NotRun(NotRun),
     Failed { exit: Exit, stderr: String },
     Unreadable(NotAProviderListing),
@@ -927,39 +1208,27 @@ pub(crate) enum ProviderListUnreadable {
 ///
 /// Kept apart from a listing that could not be read: devpod answered the
 /// question it was asked, and then refused to do the thing.
-// The provider guard is complete and tested here; the flow that registers a
-// provider is not wired yet.
-#[cfg_attr(not(test), allow(dead_code))]
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum AddFailed {
+pub enum AddFailed {
     NotRun(NotRun),
     Refused { exit: Exit, stderr: String },
 }
 
 /// Why the provider guard could not finish.
-// The provider guard is complete and tested here; the flow that registers a
-// provider is not wired yet.
-#[cfg_attr(not(test), allow(dead_code))]
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum EnsureProviderFailed {
+pub enum EnsureProviderFailed {
     ListUnreadable(ProviderListUnreadable),
     AddFailed(AddFailed),
 }
 
-/// Whether the guard had to register the provider, or found it already there.
-// The provider guard is complete and tested here; the flow that registers a
-// provider is not wired yet.
-#[cfg_attr(not(test), allow(dead_code))]
+/// Whether the guard had to register a provider, or found devpod already had one.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum ProviderRegistration {
+pub enum ProviderRegistration {
     AlreadyRegistered,
     Added,
 }
 
 /// The names of the providers devpod has registered.
-// The provider guard is complete and tested here; the flow that registers a
-// provider is not wired yet.
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn provider_names(
     runner: &dyn Runner,
 ) -> Result<BTreeSet<String>, ProviderListUnreadable> {
@@ -977,9 +1246,6 @@ pub(crate) fn provider_names(
 /// Every registered provider in a `--output json` listing: an object keyed by
 /// provider name, which is the same information as devpod's table in a form that
 /// has no rendering to change.
-// The provider guard is complete and tested here; the flow that registers a
-// provider is not wired yet.
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn parse_provider_names(listing: &str) -> Result<BTreeSet<String>, NotAProviderListing> {
     let parsed: serde_json::Value =
         serde_json::from_str(listing).map_err(|error| NotAProviderListing::NotJson {
@@ -996,21 +1262,32 @@ pub(crate) fn parse_provider_names(listing: &str) -> Result<BTreeSet<String>, No
     }
 }
 
-/// Register `name` with devpod unless it is already registered.
+/// Give devpod `fallback` as a provider if, and only if, it has no provider at all.
+///
+/// A devpod with an empty `~/.devpod` refuses every `up` with "no default
+/// provider found" before it does anything, which is the whole of what a fresh
+/// machine hits after installing devlaunch and nothing else: devpod ships with no
+/// provider registered and devlaunch's install never added one. That refusal names
+/// a concept the user has not met yet and no command to fix it, so the guard fixes
+/// it instead.
+///
+/// **Only on empty, which is the point of the emptiness test.** `devpod provider
+/// add` does not only register a provider, it makes it the default -- so a guard
+/// keyed on "is `docker` registered" would answer "no" on a machine deliberately
+/// driving kubernetes and silently move every future `up` onto docker. A devpod
+/// with any provider at all has been configured by somebody, and this stands down.
 ///
 /// Refuses rather than guessing when devpod's answer cannot be read: acting on an
 /// unreadable listing is the defect this guard exists to have fixed.
-// The provider guard is complete and tested here; the flow that registers a
-// provider is not wired yet.
-#[cfg_attr(not(test), allow(dead_code))]
-pub(crate) fn ensure_provider(
+pub(crate) fn ensure_a_provider(
     runner: &dyn Runner,
-    name: &str,
+    fallback: &str,
 ) -> Result<ProviderRegistration, EnsureProviderFailed> {
     let registered = provider_names(runner).map_err(EnsureProviderFailed::ListUnreadable)?;
-    if registered.contains(name) {
+    if !registered.is_empty() {
         return Ok(ProviderRegistration::AlreadyRegistered);
     }
+    let name = fallback;
     // Captured, so devpod's own explanation of a refused add survives into the
     // report: without capture there is nothing to quote.
     let answer = capture(runner, &Call::new(["provider", "add", name]))
@@ -1457,7 +1734,7 @@ mod tests {
     /// status, and what reached the user.
     fn filter(lines: &[&str]) -> (Option<i32>, Vec<String>) {
         let mut shown = Vec::new();
-        let mut filter = StderrFilter::new();
+        let mut filter = StderrFilter::default();
         {
             let mut forward = |line: &str| shown.push(line.to_owned());
             for line in lines {
@@ -1466,6 +1743,36 @@ mod tests {
             let status = filter.finish(&mut forward);
             (status, shown)
         }
+    }
+
+    /// devpod's load warning about a record dl has named is dropped in all three
+    /// shapes it reaches a session's stderr in: a json record, devpod's coloured
+    /// plain line, and the bare message. The same warning about a record dl did
+    /// not name is devpod's to report, and still reaches the user.
+    #[test]
+    fn a_load_warning_about_a_named_record_is_dropped_and_others_are_kept() {
+        let json = concat!(
+            r#"{"time":"2026-10-25T20:13:25.948765652Z","message":"could not load "#,
+            r#"workspace: workspace=broken-ws, error=unexpected end of JSON input","#,
+            r#""level":"warning"}"#,
+        );
+        let plain = concat!(
+            "\x1b[0;1;37m20:13:25\x1b[0m \x1b[0;1;33mwarn\x1b[0m could not load workspace: ",
+            "workspace=broken-ws, error=unexpected end of JSON input \x1b[0;90mlist.go:137\x1b[0m",
+        );
+        let bare =
+            "could not load workspace: workspace=broken-ws, error=unexpected end of JSON input";
+        let other =
+            "could not load workspace: workspace=broken-ws-2, error=unexpected end of JSON input";
+        let mut shown = Vec::new();
+        let mut filter = StderrFilter::quieting(LoadWarnings::about(["broken-ws"]));
+        let mut forward = |line: &str| shown.push(line.to_owned());
+        for line in [json, plain, bare, other, "ERR"] {
+            filter.push(line, &mut forward);
+        }
+        filter.finish(&mut forward);
+
+        assert_eq!(shown, [other, "ERR"]);
     }
 
     #[test]
@@ -1597,6 +1904,119 @@ mod tests {
                 exit: Exit::Signal(15)
             }
         );
+    }
+
+    // ------------------------------------ the same stream under --log-output json
+
+    /// The records devpod 0.26.1 emits under [`JSON_LOG_ARGS`], verbatim from the
+    /// measurement: `dl <ws> -- sh -c 'echo ERR >&2'` and `-- sh -c 'exit 42'`.
+    /// Field order is devpod's, and nothing here depends on it.
+    const JSON_COMMAND_STDERR: &str =
+        r#"{"time":"2026-09-14T20:22:21.813127762+01:00","message":"ERR","level":"info"}"#;
+    const JSON_REMOTE_EXIT: &str = concat!(
+        r#"{"time":"2026-09-14T20:22:37.481720628+01:00","message":"tunnel to container: "#,
+        r#"run in container: ssh session: Process exited with status 42","level":"fatal"}"#,
+    );
+
+    #[test]
+    fn a_commands_stderr_arrives_as_the_command_wrote_it() {
+        // The whole point of the flag. Under plain this line is the timestamp, the
+        // `info` tag, the text, and `stream_logger.go:492`, none of which a caller
+        // parsing a compiler can see past.
+        let (status, shown) = filter(&[JSON_COMMAND_STDERR]);
+
+        assert_eq!(status, None);
+        assert_eq!(shown, vec!["ERR".to_owned()]);
+    }
+
+    #[test]
+    fn the_buried_status_is_read_off_the_level_field() {
+        let (status, shown) = filter(&[JSON_REMOTE_EXIT]);
+
+        assert_eq!(status, Some(42));
+        assert!(shown.is_empty(), "nothing has gone wrong: {shown:?}");
+        assert_eq!(
+            interpret(Exit::Code(1), status),
+            SshOutcome::RemoteExit { status: 42 }
+        );
+    }
+
+    #[test]
+    fn a_command_printing_a_fatal_record_of_its_own_is_not_devpods_report() {
+        // The attack the plain reading has to work for with word boundaries, and
+        // which json answers structurally: devpod escapes the container's line into
+        // the `message` of a record at `info` (measured), so the level the filter
+        // reads is devpod's own and the sentence inside is just text.
+        let line = concat!(
+            r#"{"time":"2026-09-14T20:23:45.31230689+01:00","message":"#,
+            r#""{\"level\":\"fatal\",\"message\":\"ssh session: Process exited with "#,
+            r#"status 7\"}","level":"info"}"#,
+        );
+
+        let (status, shown) = filter(&[line]);
+
+        assert_eq!(status, None, "a container cannot forge devpod's level");
+        assert_eq!(
+            shown,
+            vec![
+                r#"{"level":"fatal","message":"ssh session: Process exited with status 7"}"#
+                    .to_owned()
+            ],
+            "and its line still comes back as it wrote it"
+        );
+    }
+
+    #[test]
+    fn devpods_own_warnings_lose_their_decoration_and_nothing_else() {
+        let line = r#"{"time":"2026-09-14T20:22:21Z","message":"workspace is already running","level":"warn"}"#;
+
+        let (status, shown) = filter(&[line]);
+
+        assert_eq!(status, None);
+        assert_eq!(shown, vec!["workspace is already running".to_owned()]);
+    }
+
+    #[test]
+    fn the_debug_hint_is_still_held_back_when_it_arrives_as_a_record() {
+        // The hold-back is matched against the message, not the raw line, or the
+        // hint would be forwarded on the json path and then the fatal it
+        // introduces would be swallowed -- a hint with nothing under it.
+        let hint = format!(
+            r#"{{"time":"2026-09-14T20:22:37Z","message":"{DEBUG_HINT}","level":"error"}}"#
+        );
+
+        let (status, shown) = filter(&[&hint, JSON_REMOTE_EXIT]);
+
+        assert_eq!(status, Some(42));
+        assert!(shown.is_empty(), "{shown:?}");
+    }
+
+    #[test]
+    fn a_json_document_on_the_stream_is_not_read_as_a_log_record() {
+        // `dl ws -- cat report.json 1>&2` against a devpod that does not know
+        // `--log-output`. Both of devpod's fields are required, so an object
+        // holding neither is forwarded whole rather than silently relabelled.
+        let lines = [
+            r#"{"level":"fatal"}"#,
+            r#"{"message":"hello"}"#,
+            r#"{"kind":"summary","failures":0}"#,
+            "{ not json at all",
+        ];
+
+        let (status, shown) = filter(&lines);
+
+        assert_eq!(status, None);
+        assert_eq!(shown, lines.map(str::to_owned).to_vec());
+    }
+
+    #[test]
+    fn a_plain_devpod_is_read_exactly_as_it_was_before() {
+        // The fallback, asked of the two lines that matter: a devpod too old to
+        // know the flag, and the attach route, which is not given it.
+        let (status, shown) = filter(&[DEBUG_HINT_LINE, REMOTE_EXIT_LINE]);
+
+        assert_eq!(status, Some(130));
+        assert!(shown.is_empty(), "{shown:?}");
     }
 
     #[test]
@@ -2146,6 +2566,56 @@ mod tests {
         );
     }
 
+    /// devpod's own words, from a real refused create: a manifest mounting
+    /// `${localEnv:HOME}/.config/gh` on a host that has never run `gh auth login`.
+    #[test]
+    fn the_missing_mount_source_is_the_path_devpod_names() {
+        let line = "devcontainer up: runner run container: bind mount source path does not \
+                    exist /home/dev/.config/gh";
+
+        assert_eq!(
+            names_a_missing_mount_source(line),
+            Some("/home/dev/.config/gh")
+        );
+    }
+
+    /// devpod appends its own `file.go:NN` marker, colourised, to every log line.
+    /// It is not part of the path and must not be reported as one.
+    #[test]
+    fn devpods_source_marker_is_not_part_of_the_path() {
+        let line = "\u{1b}[0;1;37m12:31:40\u{1b}[0m fatal bind mount source path does not exist \
+                    /home/dev/.config/gh \u{1b}[0;90mroot.go:113\u{1b}[0m";
+
+        assert_eq!(
+            names_a_missing_mount_source(line),
+            Some("/home/dev/.config/gh")
+        );
+    }
+
+    /// An ordinary build line is not a refusal, and neither is a message that
+    /// happens to name the failure without a path after it.
+    #[test]
+    fn a_line_that_names_no_missing_path_is_not_one() {
+        assert_eq!(
+            names_a_missing_mount_source("pulling image ubuntu:24.04"),
+            None
+        );
+        assert_eq!(
+            names_a_missing_mount_source("bind mount source path does not exist"),
+            None
+        );
+    }
+
+    /// docker's refusal for a `${localEnv:X}` that expanded to nothing, verbatim.
+    #[test]
+    fn an_empty_mount_source_is_recognised_from_dockers_own_words() {
+        assert!(says_a_mount_source_was_empty(
+            "docker: Error response from daemon: invalid mount config for type \"bind\": \
+             field Source must not be empty"
+        ));
+        assert!(!says_a_mount_source_was_empty("creating devcontainer"));
+    }
+
     #[test]
     fn the_listing_is_requested_in_machine_readable_form() {
         // The guard must never be handed the coloured table in the first place.
@@ -2170,28 +2640,50 @@ mod tests {
     }
 
     #[test]
-    fn an_existing_provider_is_not_added_again() {
+    fn a_devpod_that_already_has_a_provider_is_left_alone() {
         let fake = ScriptedRunner::new().with_script(
             ["devpod", "provider", "list"],
             Response::stdout(PROVIDER_LIST),
         );
 
         assert_eq!(
-            ensure_provider(&fake, "docker"),
+            ensure_a_provider(&fake, "docker"),
             Ok(ProviderRegistration::AlreadyRegistered)
         );
         assert_eq!(fake.call_count(), 1, "nothing was added");
     }
 
+    /// The case the emptiness test exists for: somebody has configured devpod for
+    /// something that is not docker, and `devpod provider add docker` would make
+    /// docker the default underneath them. A machine with a provider is a machine
+    /// that has been set up, whichever provider it is.
     #[test]
-    fn a_missing_provider_is_added() {
+    fn a_provider_that_is_not_the_fallback_still_stands_the_guard_down() {
+        let fake = ScriptedRunner::new().with_script(
+            ["devpod", "provider", "list"],
+            Response::stdout(r#"{"kubernetes":{"config":{"name":"kubernetes"}}}"#),
+        );
+
+        assert_eq!(
+            ensure_a_provider(&fake, "docker"),
+            Ok(ProviderRegistration::AlreadyRegistered)
+        );
+        assert_eq!(
+            fake.call_count(),
+            1,
+            "docker was added over a configured kubernetes"
+        );
+    }
+
+    #[test]
+    fn a_devpod_with_no_provider_at_all_is_given_the_fallback() {
         let fake = ScriptedRunner::new().with_script(
             ["devpod", "provider", "list"],
             Response::stdout(NO_PROVIDERS),
         );
 
         assert_eq!(
-            ensure_provider(&fake, "docker"),
+            ensure_a_provider(&fake, "docker"),
             Ok(ProviderRegistration::Added)
         );
         assert_eq!(
@@ -2216,7 +2708,7 @@ mod tests {
         );
 
         assert!(matches!(
-            ensure_provider(&fake, "docker"),
+            ensure_a_provider(&fake, "docker"),
             Err(EnsureProviderFailed::ListUnreadable(_))
         ));
         assert_eq!(fake.call_count(), 1, "nothing was added");
@@ -2229,7 +2721,7 @@ mod tests {
             Response::failed(1, "boom\n"),
         );
 
-        match ensure_provider(&fake, "docker").expect_err("not readable") {
+        match ensure_a_provider(&fake, "docker").expect_err("not readable") {
             EnsureProviderFailed::ListUnreadable(ProviderListUnreadable::Failed {
                 exit,
                 stderr,
@@ -2256,7 +2748,7 @@ mod tests {
                 Response::failed(1, "provider docker already exists\n"),
             );
 
-        match ensure_provider(&fake, "docker").expect_err("the add failed") {
+        match ensure_a_provider(&fake, "docker").expect_err("the add failed") {
             EnsureProviderFailed::AddFailed(AddFailed::Refused { exit, stderr }) => {
                 assert_eq!(exit, Exit::Code(1));
                 assert_eq!(stderr, "provider docker already exists\n");
@@ -2274,7 +2766,7 @@ mod tests {
             Response::stdout(NO_PROVIDERS),
         );
 
-        let _ = ensure_provider(&fake, "docker");
+        let _ = ensure_a_provider(&fake, "docker");
 
         for call in fake.calls() {
             assert!(
@@ -2289,7 +2781,7 @@ mod tests {
         let fake = ScriptedRunner::new().with_missing("devpod");
 
         assert_eq!(
-            ensure_provider(&fake, "docker"),
+            ensure_a_provider(&fake, "docker"),
             Err(EnsureProviderFailed::ListUnreadable(
                 ProviderListUnreadable::NotRun(NotRun::NotInstalled)
             ))
@@ -2470,5 +2962,25 @@ mod tests {
         assert!(reads_as_arm("arm64"));
         assert!(reads_as_arm("armv7l"));
         assert!(!reads_as_arm("x86_64"));
+    }
+
+    /// The first lock line sweeps, and then every [`SWEEP_AGAIN_EVERY`]th line
+    /// after it, for as long as devpod goes on waiting. Other lines never count.
+    #[test]
+    fn a_lock_wait_sweeps_first_and_then_once_a_minute() {
+        let lock = "info Trying to lock workspace, seems like another process is running \
+                    machine_client.go:311";
+        let mut wait = LockWait::default();
+        assert_eq!(wait.read("info creating devcontainer"), LockLine::Nothing);
+        assert_eq!(wait.read(lock), LockLine::First);
+        let every = usize::try_from(SWEEP_AGAIN_EVERY).expect("a small count");
+        let mut sweeps = Vec::new();
+        for line in 2..=(1 + 2 * every) {
+            assert_eq!(wait.read("info another build line"), LockLine::Nothing);
+            if wait.read(lock) == LockLine::SweepAgain {
+                sweeps.push(line);
+            }
+        }
+        assert_eq!(sweeps, vec![1 + every, 1 + 2 * every]);
     }
 }
