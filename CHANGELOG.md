@@ -16,6 +16,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   that check fell from 146 `git` spawns and 20 s to 8 spawns and 0.5 s
   ([#720](https://github.com/blooop/devlaunch/pull/720)).
 
+## [0.65.0] - 2026-11-21
+
+### Added
+
+- **`dl` and `dla` keep an event log.** Each launch, session end, `stop`, `kill`, `rm`
+  and `prune` appends one JSON line to `$XDG_STATE_HOME/devlaunch/events.jsonl`
+  (`~/.local/state/devlaunch/events.jsonl` by default), with the start's seconds,
+  whether it was cold, and its stages. `dla` adds `aid_start` and `aid_end` lines.
+  `DEVLAUNCH_EVENTS=0` turns it off. A line that cannot be written never fails the
+  command. See [The event log](docs/performance.md#the-event-log)
+  ([#723](https://github.com/blooop/devlaunch/pull/723)).
+
 ## [0.64.3] - 2026-11-18
 
 ### Fixed
