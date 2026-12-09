@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796822775551,
+  "lastUpdate": 1796823161516,
   "repoUrl": "https://github.com/blooop/devlaunch",
   "entries": {
     "devlaunch launch stages": [
@@ -21653,6 +21653,93 @@ window.BENCHMARK_DATA = {
             "range": "± 0.445726",
             "unit": "s",
             "extra": "runs=5/5 wall=8.755697s v0.26.1, Linux-X64"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "blooop@gmail.com",
+            "name": "Austin Gregg-Smith",
+            "username": "blooop"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "47ad9204c4afd6852fe37e6dadb8b86913600e6e",
+          "message": "Merge pull request #720 from blooop/fix/ls-unpushed-check-quadratic\n\nperf(unsaved): Ask the copy rule once per branch, not once per remote ref",
+          "timestamp": "2026-12-09T13:30:01Z",
+          "tree_id": "e89de514298ee681803cc1fd9e24d21231dd58f7",
+          "url": "https://github.com/blooop/devlaunch/commit/47ad9204c4afd6852fe37e6dadb8b86913600e6e"
+        },
+        "date": 1796823160657,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "warm / attach",
+            "value": 1.080543,
+            "range": "± 0.132718",
+            "unit": "s",
+            "extra": "runs=5/5 v0.26.1, Linux-X64"
+          },
+          {
+            "name": "warm / devpod-up",
+            "value": 0.271268,
+            "range": "± 0.011028",
+            "unit": "s",
+            "extra": "runs=5/5 v0.26.1, Linux-X64"
+          },
+          {
+            "name": "warm / host-prep",
+            "value": 0.000037,
+            "range": "± 0.000002",
+            "unit": "s",
+            "extra": "runs=5/5 v0.26.1, Linux-X64"
+          },
+          {
+            "name": "warm / total",
+            "value": 1.377989,
+            "range": "± 0.130537",
+            "unit": "s",
+            "extra": "runs=5/5 wall=1.3798s v0.26.1, Linux-X64"
+          },
+          {
+            "name": "cold-recreate / attach",
+            "value": 0.990564,
+            "range": "± 0.030878",
+            "unit": "s",
+            "extra": "runs=5/5 v0.26.1, Linux-X64"
+          },
+          {
+            "name": "cold-recreate / devpod-up",
+            "value": 3.482178,
+            "range": "± 0.077386",
+            "unit": "s",
+            "extra": "runs=5/5 v0.26.1, Linux-X64"
+          },
+          {
+            "name": "cold-recreate / host-prep",
+            "value": 0.252088,
+            "range": "± 0.010816",
+            "unit": "s",
+            "extra": "runs=5/5 v0.26.1, Linux-X64"
+          },
+          {
+            "name": "cold-recreate / tools",
+            "value": 2.272175,
+            "range": "± 0.061519",
+            "unit": "s",
+            "extra": "runs=5/5 v0.26.1, Linux-X64"
+          },
+          {
+            "name": "cold-recreate / total",
+            "value": 7.042015,
+            "range": "± 0.106002",
+            "unit": "s",
+            "extra": "runs=5/5 wall=7.043838s v0.26.1, Linux-X64"
           }
         ]
       }
