@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796824375309,
+  "lastUpdate": 1796836168092,
   "repoUrl": "https://github.com/blooop/devlaunch",
   "entries": {
     "devlaunch launch stages": [
@@ -22001,6 +22001,93 @@ window.BENCHMARK_DATA = {
             "range": "± 0.228728",
             "unit": "s",
             "extra": "runs=5/5 wall=7.551415s v0.26.1, Linux-X64"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "blooop@gmail.com",
+            "name": "Austin Gregg-Smith",
+            "username": "blooop"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "70c79a97678c43cbf671c650dc9185ee085e4815",
+          "message": "Merge pull request #562 from blooop/fix/560-name-the-arm-agent-126\n\nfix: name the agent binary devpod picked from a hostname (#560 section 3)",
+          "timestamp": "2026-12-09T17:06:17Z",
+          "tree_id": "eafb76f1f7664f4a6dba98d94f72c7baf427802c",
+          "url": "https://github.com/blooop/devlaunch/commit/70c79a97678c43cbf671c650dc9185ee085e4815"
+        },
+        "date": 1796836167359,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "warm / attach",
+            "value": 1.17548,
+            "range": "± 0.078345",
+            "unit": "s",
+            "extra": "runs=5/5 v0.26.1, Linux-X64"
+          },
+          {
+            "name": "warm / devpod-up",
+            "value": 0.284601,
+            "range": "± 0.007712",
+            "unit": "s",
+            "extra": "runs=5/5 v0.26.1, Linux-X64"
+          },
+          {
+            "name": "warm / host-prep",
+            "value": 0.000029,
+            "range": "± 0.000003",
+            "unit": "s",
+            "extra": "runs=5/5 v0.26.1, Linux-X64"
+          },
+          {
+            "name": "warm / total",
+            "value": 1.479139,
+            "range": "± 0.083057",
+            "unit": "s",
+            "extra": "runs=5/5 wall=1.48116s v0.26.1, Linux-X64"
+          },
+          {
+            "name": "cold-recreate / attach",
+            "value": 1.17428,
+            "range": "± 0.081213",
+            "unit": "s",
+            "extra": "runs=5/5 v0.26.1, Linux-X64"
+          },
+          {
+            "name": "cold-recreate / devpod-up",
+            "value": 3.59938,
+            "range": "± 0.518205",
+            "unit": "s",
+            "extra": "runs=5/5 v0.26.1, Linux-X64"
+          },
+          {
+            "name": "cold-recreate / host-prep",
+            "value": 0.204509,
+            "range": "± 0.097443",
+            "unit": "s",
+            "extra": "runs=5/5 v0.26.1, Linux-X64"
+          },
+          {
+            "name": "cold-recreate / tools",
+            "value": 2.488613,
+            "range": "± 0.067768",
+            "unit": "s",
+            "extra": "runs=5/5 v0.26.1, Linux-X64"
+          },
+          {
+            "name": "cold-recreate / total",
+            "value": 7.668913,
+            "range": "± 0.476992",
+            "unit": "s",
+            "extra": "runs=5/5 wall=7.67136s v0.26.1, Linux-X64"
           }
         ]
       }
