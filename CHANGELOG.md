@@ -7,8 +7,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.66.0] - 2026-12-09
+
+### Added
+
+- **`dl --claude-profiles --json` prints the profiles as JSON.** Each profile has its
+  `name`, whether it is the `default`, its `state` (`authed` or `not-logged-in`), its
+  `account`, the profiles it `sharesAccountWith`, and its `usageSnapshot`, so a tool can
+  read what a machine has without parsing the table
+  ([#650](https://github.com/blooop/devlaunch/pull/650)).
+
 ### Fixed
 
+- **The placeholder agent socket gets a directory of its own.** On a host with no ssh
+  agent, `dl` put the placeholder `SSH_AUTH_SOCK` straight in its cache root, and
+  devpod chowns the whole directory of that socket after each `up`. An entry in the
+  cache that the container user could not chown failed the launch. The placeholder
+  now sits in a private directory that holds only the socket
+  ([#648](https://github.com/blooop/devlaunch/pull/648)).
 - **The check for unpushed work no longer asks git once per branch and remote ref.**
   The check for unpushed work compared each local branch with each remote ref in a
   separate `git rev-list`, so its cost grew with the square of the branches. It now
