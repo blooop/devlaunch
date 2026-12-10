@@ -397,6 +397,8 @@ precedence order and what a profile does not change.
 dl blooop/devlaunch@fix/123 --from develop
 ```
 
+The ref is a branch on the remote: `dl` fetches it fresh first, and refuses, cutting nothing, when that
+fetch fails or the remote has no such branch. A tag or a commit hash is refused the same way.
 It only means something when the branch does not exist yet. Given a branch that is already there,
 `dl` refuses rather than ignoring the flag, since silently opening the existing branch would look
 like the base had been honoured. Like `--claude-profile`, and unlike `--devcontainer`, it is per
