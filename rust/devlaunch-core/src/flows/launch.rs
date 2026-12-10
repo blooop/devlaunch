@@ -100,7 +100,9 @@ use crate::flows::records::{self, Records, RecordsNotice, StartupError};
 use crate::flows::repo_manager::CacheNotice;
 use crate::flows::repo_manager::EnsureRepoError;
 use crate::flows::session_manager;
-use crate::flows::workspace_clone::{self, PrepareColdError, WorkspaceCloneManager};
+use crate::flows::workspace_clone::{
+    self, EnsureBranchError, PrepareColdError, WorkspaceCloneManager,
+};
 use crate::notices::{Notices, Wrapped};
 use crate::runner::{EnvSpec, Exit, Heard, Runner};
 use crate::shell;
@@ -5542,9 +5544,9 @@ impl<'a, 'r, 'l> Launch<'a, 'r, 'l> {
     /// Per launch, like [`Host::with_claude_profile`] and unlike
     /// `--devcontainer`: a base describes an event that happened once, not what
     /// the workspace *is*, so it rides this one call and is never read back off
-    /// a record. Reaches only [`Launch::place_triple`]'s cold arm -- a launch
-    /// that resolves warm, or a bare workspace name, has no branch left to cut
-    /// and this is not consulted.
+    /// a record. Cuts a branch only on [`Launch::place_triple`]'s cold arm; a
+    /// launch that resolves warm has no branch left to cut and is refused, the
+    /// same refusal the cold arm gives a branch that already exists.
     #[must_use]
     pub fn from_ref(mut self, base: Option<String>) -> Self {
         self.from = base;
@@ -5679,6 +5681,20 @@ impl<'a, 'r, 'l> Launch<'a, 'r, 'l> {
         )
         .map_err(LaunchAborted::DevpodNotRun)?;
         match resolved {
+            // A workspace that exists has its branch already: `--from` has no
+            // branch left to cut, and opening it anyway would look as if the base
+            // had been honoured. The same refusal the cold arm gives a branch that
+            // already exists.
+            Resolution::Warm { .. } if self.from.is_some() => Ok(Err(LaunchRefusal::NotPrepared {
+                owner,
+                repo,
+                error: NotPrepared::Preparation(PrepareColdError::Branch(
+                    EnsureBranchError::BranchAlreadyExists {
+                        branch: branch.clone(),
+                    },
+                )),
+                branch,
+            })),
             Resolution::Warm { placement } => {
                 self.say_how_the_checkout_stands(&placement, &workspace);
                 Ok(Ok(placement))
@@ -15703,6 +15719,42 @@ mod tests {
         let mut found = Vec::new();
         walk(repos_dir, &mut found);
         found
+    }
+
+    #[test]
+    fn a_warm_launch_with_from_is_refused_and_opens_nothing() {
+        // A workspace that exists already has its branch, so `--from` has
+        // nothing to cut. Opening it anyway would look as if the base had been
+        // honoured; the refusal is the one the cold arm gives an existing branch.
+        let workspace = WorkspaceId::new("owner", "repo", "feature/x").expect("a safe triple");
+        let scene = Scene::new().with_running(workspace.value());
+        let updater = SelfInvocation::new("dl");
+        let completion = scene.cache_dir().join("completion.json");
+        let mut parts = launching(&scene.runner, &updater, &completion);
+        let mut cold = NeverCold;
+        let mut launch = Launch::new(
+            &mut parts.context,
+            &mut parts.refresh,
+            &mut cold,
+            &parts.provision,
+            &scene.host,
+            &mut parts.chatter,
+            &mut parts.said,
+        )
+        .from_ref(Some("develop".to_owned()));
+        let launched = launch.run(
+            "owner/repo@feature/x",
+            &LaunchVerb::Attach {
+                command: Some(RemoteCommand::argv(&["echo", "hi"])),
+            },
+            None,
+        );
+
+        let refusal = format!("{launched:?}");
+        assert!(
+            refusal.contains("BranchAlreadyExists") && refusal.contains("feature/x"),
+            "a warm launch with --from was not refused: {refusal}"
+        );
     }
 
     #[test]
