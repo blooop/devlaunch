@@ -2215,6 +2215,59 @@ mod tests {
     }
 
     #[test]
+    fn a_from_base_whose_fetch_failed_is_reported_and_refused_not_cut_from_the_cache() {
+        // The opposite of `a_base_fetch_that_failed_is_reported_and_still_cut_from`
+        // on purpose: with no flag a failed fetch falls back to the cached default,
+        // but a base the operator named is never swapped for a stale copy of it.
+        let mut cache = a_cache();
+        given_cached_repo(&mut cache);
+        let fake = FakeGit::new()
+            .with_script(
+                [
+                    "git",
+                    "fetch",
+                    "origin",
+                    "+refs/heads/newbranch:refs/heads/newbranch",
+                ],
+                Response::failed(
+                    128,
+                    "fatal: couldn't find remote ref refs/heads/newbranch\n",
+                ),
+            )
+            .with_script(
+                ["git", "fetch"],
+                Response::failed(128, "fatal: no such host\n"),
+            );
+        let manager = a_clone_manager(&cache, Git::new(&fake), GitLfs::NotInstalled);
+
+        let (base, notices) = ensure_branch_from_with(&manager, &mut cache, "newbranch", "develop");
+
+        assert_eq!(
+            base,
+            Err(EnsureBranchError::BaseNotResolved {
+                base: "develop".to_owned()
+            })
+        );
+        assert!(
+            notices.contains(&CacheNotice::RefNotFetched {
+                owner: "owner".to_owned(),
+                repo: "repo".to_owned(),
+                branch: "develop".to_owned(),
+                reason: NotRefreshed::FetchFailed {
+                    reason: "fatal: no such host".to_owned()
+                },
+            }),
+            "the fetch failure is said, not swallowed: {notices:?}"
+        );
+        let argvs = fake.argvs();
+        let issued = as_strs(&argvs);
+        assert!(
+            !issued.iter().any(|argv| argv.contains(&"branch")),
+            "a branch was cut from the cache despite the failed base fetch: {issued:?}"
+        );
+    }
+
+    #[test]
     fn from_against_a_branch_that_already_exists_names_the_branch_not_the_base() {
         let mut cache = a_cache();
         given_cached_repo(&mut cache);
