@@ -1374,9 +1374,10 @@ pub(crate) enum ClaudeProfileMount {
         /// catches it without this.
         home: Option<PathBuf>,
     },
-    /// A named profile resolved a `source` that would be catastrophic to bind
-    /// whole: `/`, `$HOME` itself, or the profiles root itself (a profile
-    /// directory that is a symlink can reach any of them). See
+    /// A named profile resolved a `source` that cannot be bound: `/`, `$HOME`
+    /// itself, or the profiles root itself (a profile directory that is a
+    /// symlink can reach any of them), or a path devpod's `--mount` spec cannot
+    /// carry (not UTF-8, or holding a `,` or `=`). See
     /// [`LaunchNotice::ClaudeProfileSourceUnsafe`].
     UnsafeSource { name: String, source: PathBuf },
 }
@@ -1433,11 +1434,14 @@ impl ClaudeProfileMount {
         }
         // A profile directory can itself be a symlink; `profile_dir` stops a name
         // from leaving the root, but not a link from pointing at `$HOME` or `/`.
+        // And `up_args` writes the source into devpod's comma-separated
+        // `--mount` spec, where a `,` or `=` in it would add or rewrite a field.
         if source_is_catastrophic(
             &source,
             host.home.as_deref(),
             host.claude_profiles_root.as_deref(),
-        ) {
+        ) || !fits_a_mount_spec(&source)
+        {
             return Self::UnsafeSource {
                 name: named.to_owned(),
                 source,
@@ -1517,18 +1521,20 @@ impl ClaudeProfileMount {
     }
 }
 
-/// Whether `source` -- the directory `--claude-profile default` is about to
-/// bind whole into a container -- is one this launch must refuse rather than
-/// bind.
+/// Whether `path` can sit in a `--mount type=bind,source=...` spec as one
+/// field: UTF-8, with no `,` or `=` to split it or start another key.
+fn fits_a_mount_spec(path: &Path) -> bool {
+    path.to_str()
+        .is_some_and(|text| !text.contains(',') && !text.contains('='))
+}
+
+/// Whether `source` -- the profile directory a named `--claude-profile` is
+/// about to bind whole into a container -- is one this launch must refuse.
 ///
-/// A named profile's source is always `<profiles_root>/<ProfileName>`
-/// ([`claude::profile_dir`]), so nothing past the leaf is operator-controlled
-/// and no check like this one is needed for it. `default`'s source is
-/// [`Host::claude_config_dir`] taken verbatim -- `$CLAUDE_CONFIG_DIR`, or
-/// `$HOME/.claude` -- and the only gate upstream of [`ClaudeProfileMount::Bound`]
-/// is [`claude::has_credential`], which asks nothing about *which* directory
-/// this is. `CLAUDE_CONFIG_DIR=$HOME` with a `~/.credentials.json` present
-/// passes that gate and would otherwise bind the whole of `$HOME` read-write.
+/// [`claude::profile_dir`] keeps a name inside the profiles root, but the
+/// directory it names can be a symlink, and `has_credential` follows it. So a
+/// profile linked to `$HOME` with a `.credentials.json` there passes that gate
+/// and would otherwise bind the whole of `$HOME` read-write.
 ///
 /// Exact-equality only, after canonicalizing both sides (falling back to the
 /// path as given when canonicalization fails, so a target that does not exist
@@ -10456,6 +10462,26 @@ mod tests {
         std::os::unix::fs::symlink(&home, root.join("work")).expect("the link");
         scene.host.home = Some(home);
         scene.host.claude_profiles_root = Some(root.clone());
+        scene.host.claude.profile = Some("work".to_owned());
+
+        let mount = ClaudeProfileMount::ensure(&scene.host);
+        assert!(
+            matches!(mount, ClaudeProfileMount::UnsafeSource { ref name, .. } if name == "work"),
+            "{mount:?}"
+        );
+        assert_eq!(mount.up_args(true), Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_profile_path_with_a_comma_is_refused_not_split_into_mount_options() {
+        // `up_args` writes the source into `type=bind,source=...,target=...`. A
+        // `,` in it would end the field there and let the rest set an option.
+        let mut scene = Scene::new();
+        let root = scene.dir.path().join("profiles,readonly=false");
+        let work = root.join("work");
+        std::fs::create_dir_all(&work).expect("the profile");
+        std::fs::write(work.join(".credentials.json"), "{}").expect("a credential");
+        scene.host.claude_profiles_root = Some(root);
         scene.host.claude.profile = Some("work".to_owned());
 
         let mount = ClaudeProfileMount::ensure(&scene.host);

@@ -3547,10 +3547,10 @@ pub(crate) fn launch_notice(notice: &LaunchNotice) -> Option<String> {
             python_repr(name)
         ),
         LaunchNotice::ClaudeProfileSourceUnsafe { name, source } => format!(
-            "--claude-profile {} was not bound: {} is `/`, your home directory, or the Claude \
-             profiles root itself, and binding any of those whole into the container would \
-             expose far more than Claude configuration. This workspace still opens with your \
-             ordinary forwarded Claude login.",
+            "--claude-profile {} was not bound: {} is `/`, your home directory, the Claude \
+             profiles root itself, or a path with a `,` or `=` that a `--mount` cannot carry. \
+             Binding the first three whole would expose far more than Claude configuration. \
+             This workspace still opens, with the login forwarded rather than bound.",
             python_repr(name),
             source.display()
         ),
