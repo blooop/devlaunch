@@ -151,7 +151,7 @@ pub(crate) fn dispatch(
         // workspace is a `dl <ws>`, and the whole point is that it is
         // indistinguishable from one typed by hand -- same launch, same terminal
         // title, same agent reporting, same everything a manager reads.
-        Command::HerdrSetup => crate::herdr_environment::setup(),
+        Command::HerdrSetup(options) => crate::herdr_kit::setup(options),
         // `rme`'s ending: the tab this is typed in was for this workspace, so once
         // the workspace has gone the shell is hung up and the tab closes with it.
         // Only after a removal that worked; see [`crate::hangup`].

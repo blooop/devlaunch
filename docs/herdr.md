@@ -18,11 +18,15 @@ herdr server reload-config
 ```
 
 `--herdr-setup` installs `~/.local/bin/dl-herdr-shell` and points herdr's
-`[terminal] default_shell` at it, keeping the rest of the config file and its comments. If
-chezmoi manages the config file, setup refuses the edit and names the source file to change
-instead. `dl --install` installs the same script and prints the config line, for a config you
-edit by hand. A `default_shell` that already names some other program is refused too, with
-the line to change by hand, rather than replaced.
+`[terminal] default_shell` at it. It also installs the rest of the Herdr kit: the tab-bar
+segment, the agent-queue plugin, devlaunch's keymap and theme merged into the config, the
+Claude Code hooks, herdr's skill and kitty's F-key fix. A key you set in the config is kept,
+and so are its comments. A second run writes nothing, and `--dry-run` prints the plan only.
+If chezmoi manages the config file, setup skips the config step, names the source file to
+change, and runs the other steps. `dl --install` installs the same script and prints the
+config line, for a config you edit by hand. A `default_shell` that already names some other
+program fails the config step, with the line to change by hand, rather than being replaced.
+[workspace-tools.md](workspace-tools.md#setting-up-herdr-on-a-new-machine) lists each step.
 
 Without this step everything below still works except the pane shell, the editor split and
 the per-workspace environments, which all go through `dl-herdr-shell`.

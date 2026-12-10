@@ -7,6 +7,97 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **A `devpod up` that has gone quiet says so, every 30 seconds, with the number
+  going up.** A cold launch spends minutes on a single `postCreateCommand` step
+  and said nothing while it did. Measured on one host: two consecutive lines
+  **5m01s apart**, with nothing in between to say the launch was alive, which
+  step it was on, or how long that step had been running (#576).
+
+  ```
+  11:42:52  Pixi task (ui-install-locked): npm --prefix frontend ci
+  Still working: devpod has printed nothing for 30s.
+  Still working: devpod has printed nothing for 1m00s.
+  ...
+  11:47:53  added 585 packages in 5m
+  ```
+
+  **The measurement restarts at every line devpod writes, on either stream**, so
+  it is the age of the step devpod is on and not the age of the launch. Its
+  restarting is what tells a long step from a wedged one. devpod logs its
+  progress at `info`, which goes to stdout, so a timer on stderr alone would never
+  restart; the launch already reads both streams for the lock line (#600), and the
+  timer sits on that read. The five minutes above are the repository's own
+  `postCreateCommand`, not devlaunch's work.
+
+  Written as whole lines rather than one refreshed in place, because `dl` echoes
+  devpod's output but does not compose it, and a whole line also survives stderr
+  being a file (CI, and the log `dla`'s background boot replays).
+
+  `devlaunch_runner::Runner` gains a defaulted method, `watched_for_silence`, and
+  the type it reports through, `Heard`. A `Runner` written out of tree needs no
+  change: the default hands every line over and never reports a silence.
+
+- **`dl --herdr-setup` sets up a whole machine for Herdr, with no dotfiles.** Besides the
+  pane shell, it now installs a CPU, memory and disk segment for the tab bar and the
+  agent-queue plugin (linked, with its startup hook run once), merges devlaunch's keymap,
+  theme and sidebar into Herdr's config, installs herdr's Claude Code integration when it
+  is missing or outdated, adds a Stop hook that names a one-pane tab after Claude's
+  session title, writes herdr's skill, writes kitty's F-key fix, and links
+  `~/.local/bin/herdr` to `~/.pixi/bin/herdr`. Every file is compiled into `dl`, so the
+  conda package and the wheel carry it. Each step prints `changed`, `current`, `skipped`
+  or `failed`, and a second run writes nothing. `--dry-run` prints the plan and writes
+  nothing; `--no-claude` and `--no-kitty` leave those two alone.
+
+### Changed
+
+- **The Herdr config is merged, not only pointed at the pane shell.** A key you set is
+  never changed. Four keys that point at files setup installs are kept current:
+  `terminal.default_shell`, the `prefix+a` agent-queue binding, the `status.sh` tab-bar
+  segment, and the ` · herdr` end of `ui.window_title`. A missing or empty config gets
+  devlaunch's packaged config.
+- **A Herdr config that chezmoi manages no longer stops `dl --herdr-setup`.** The config
+  step is skipped with the source file named, and the other steps run. A chezmoi that
+  cannot answer still fails the command.
+
+### Fixed
+
+- **`dl <path>` opens a folder whose name has capitals, `_`, `.` or other characters
+  devpod does not take in an id.** `dl ./FIC_Interface` sent `--id FIC_Interface`, and
+  devpod refused it at once (`workspace name can only include lower case letters, numbers
+  or dashes`). dl now sends the id devpod itself gives that folder when no `--id` is
+  passed (its `ToID` rule): lowercased, `.` and other characters turned into dashes, `_`
+  dropped, cut to 48 characters. `FIC_Interface` is `ficinterface` and `My_Proj.v2` is
+  `myproj-v2`. A folder name devpod already accepted keeps the same id, except that a
+  leading or trailing dash is now dropped (`-odd` is `odd`), as devpod drops it. A folder
+  whose name leaves no letter or digit, such as `___`, is refused before devpod runs.
+
+- **A failed `up` of a workspace whose id contains `arm` names the agent binary
+  devpod picked.** devpod chooses which agent to inject by globbing `uname -a` for
+  `arm`, and `uname -a` carries the container's hostname, so a workspace whose
+  branch contains `alarm`, `warm`, `charm`, `swarm`, `harm` or `armature` gets the
+  arm64 agent on an x86 host and a launch that dies saying only `exit status 126`,
+  which means "not executable" and names neither the architecture nor the word that
+  chose it. `dl` writes the workspace id into that hostname itself, so it is one of
+  the ways the name gets there.
+
+  **The line is a conditional, and deliberately.** `devpod up` runs with `dl`'s own
+  terminal, because an image build's progress belongs on your screen rather than
+  through a pipe, so `dl` never reads devpod's message: what it holds when the
+  build fails is an exit code and a name. That is enough to know the trap is set
+  and not enough to know it fired, so the sentence says what to look for in
+  devpod's own output above it instead of asserting what happened. An `up` that
+  failed on an image pull for a workspace called `alarm-clock` gets one sentence it
+  can ignore, and a host whose own architecture is ARM gets none, because there
+  devpod's guess is the right one.
+
+  `docs/cli.md` carries the whole diagnosis: the one-line check for any running
+  container, the `docker cp` that unblocks one already in that state, and why a
+  recreate undoes it. The match itself is devpod's, upstream, and is not fixed
+  here
+  ([#562](https://github.com/blooop/devlaunch/pull/562)).
+
 ## [0.66.0] - 2026-12-09
 
 ### Added

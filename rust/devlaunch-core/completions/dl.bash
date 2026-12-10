@@ -69,7 +69,7 @@ _dl_completion() {
     # The retired spellings (--stop, --autorm) are absent by rule rather than by
     # hand: the grammar marks them `hide = true`, and the test drops every hidden
     # flag, so a spelling this build only still answers for is never offered.
-    local global_opts="--ls --install --refresh --refresh-stale --prune --reconcile --purge --herdr-shell --herdr-setup --herdr-env --herdr-workspace --rm --devcontainer --claude-profile --from --claude-profiles --help -h --version"
+    local global_opts="--ls --install --refresh --refresh-stale --prune --reconcile --purge --herdr-shell --herdr-setup --dry-run --no-claude --no-kitty --herdr-env --herdr-workspace --rm --devcontainer --claude-profile --from --claude-profiles --help -h --version"
     if [[ "$cmd" == dla ]]; then
         global_opts="--claude --codex --gemini --model --effort --devcontainer --claude-profile --from --help -h --version"
     fi
