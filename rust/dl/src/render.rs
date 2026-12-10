@@ -3468,6 +3468,20 @@ pub(crate) fn launch_notice(notice: &LaunchNotice) -> Option<String> {
             python_repr(name),
             target.display()
         ),
+        // warning: root can write anywhere, so the bind works until the first
+        // refresh hands the host's credential to root.
+        LaunchNotice::ClaudeProfileMountWrittenAsRoot {
+            name,
+            target,
+            dir_uid,
+        } => format!(
+            "Claude profile {}: {} is bound in, but this container runs as root and the \
+             directory belongs to uid {dir_uid}. A refreshed Claude login would be saved as \
+             root, and your host could then no longer read that profile. Set remoteUser in \
+             this repo's devcontainer.json to a non-root user, or do not bind a profile here.",
+            python_repr(name),
+            target.display()
+        ),
         // warning: the bind landed, but a different profile's directory is actually
         // mounted there -- a container created with one profile, later launched with
         // a different name, and a `--mount` that only lands at creation.
@@ -6793,6 +6807,18 @@ mod tests {
                     .to_owned()
             )
         );
+    }
+
+    #[test]
+    fn a_root_container_over_a_bound_profile_says_root_would_take_the_credential() {
+        let line = launch_notice(&LaunchNotice::ClaudeProfileMountWrittenAsRoot {
+            name: "bear".to_owned(),
+            target: std::path::PathBuf::from("/var/tmp/devlaunch-claude"),
+            dir_uid: 1000,
+        })
+        .expect("a sentence");
+        assert!(line.contains("runs as root"), "{line}");
+        assert!(line.contains("uid 1000"), "{line}");
     }
 
     #[test]

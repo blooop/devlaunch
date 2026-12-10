@@ -682,6 +682,18 @@ pub enum LaunchNotice {
         container_uid: u32,
         dir_uid: u32,
     },
+    /// A named profile was bound in, and the container runs as root over a
+    /// directory that root does not own.
+    ///
+    /// `[ -w ]` is always true for root, so [`Self::ClaudeProfileMountUidMismatch`]
+    /// never fires here. But the first refresh rewrites the credential as
+    /// `root:root 0600` on the host, and the host's own `claude` can then no
+    /// longer read that profile.
+    ClaudeProfileMountWrittenAsRoot {
+        name: String,
+        target: PathBuf,
+        dir_uid: u32,
+    },
     /// A named profile was bound in, but the probe found a *different* source
     /// mounted at the target than the one this launch asked to bind.
     ///
@@ -4405,6 +4417,15 @@ fn claude_profile_mount_notice(
             name: name.to_owned(),
             target: PathBuf::from(provision::CLAUDE_CONFIG_TARGET),
             container_uid,
+            dir_uid,
+        });
+    }
+    if let (Some(0), Some(dir_uid)) = (mount.container_uid(), mount.dir_uid())
+        && dir_uid != 0
+    {
+        return Some(LaunchNotice::ClaudeProfileMountWrittenAsRoot {
+            name: name.to_owned(),
+            target: PathBuf::from(provision::CLAUDE_CONFIG_TARGET),
             dir_uid,
         });
     }
@@ -12907,6 +12928,7 @@ mod tests {
                     notice,
                     LaunchNotice::ClaudeProfileNotForwarded { .. }
                         | LaunchNotice::ClaudeProfileMountUidMismatch { .. }
+                        | LaunchNotice::ClaudeProfileMountWrittenAsRoot { .. }
                         | LaunchNotice::ClaudeProfileMountSwitched { .. }
                 )
             })
@@ -12975,6 +12997,41 @@ mod tests {
                 target: PathBuf::from(provision::CLAUDE_CONFIG_TARGET),
                 container_uid: 1000,
                 dir_uid: 1001,
+            }],
+            "{notices:?}"
+        );
+    }
+
+    #[test]
+    fn a_bound_mount_in_a_root_container_says_a_refresh_would_take_the_file_from_the_host() {
+        // Root passes `[ -w ]` on any directory, so the uid-mismatch notice stays
+        // silent, but a refresh would leave the host credential `root:root 0600`.
+        let scene = Scene::new()
+            .on_a_terminal(&["myws"])
+            .with_running("myws")
+            .naming_a_claude_profile("work", true);
+        let source = scene
+            .host
+            .claude_profiles_root
+            .clone()
+            .unwrap()
+            .join("work");
+        let mount = ClaudeMountFacts::synthetic(
+            Some(true),
+            Some(source.to_str().expect("a utf-8 fixture path")),
+            Some(true),
+            Some(0),
+            Some(1000),
+        );
+        let (opened, notices) =
+            a_session_on_someone_elses_claude(&scene, Some(ClaudeConfig::Bound), mount);
+        assert!(opened.is_ok(), "{opened:?}");
+        assert_eq!(
+            claude_profile_mount_notices(&notices),
+            vec![LaunchNotice::ClaudeProfileMountWrittenAsRoot {
+                name: "work".to_owned(),
+                target: PathBuf::from(provision::CLAUDE_CONFIG_TARGET),
+                dir_uid: 1000,
             }],
             "{notices:?}"
         );

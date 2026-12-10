@@ -86,6 +86,10 @@ pub devlaunch_core::api::LaunchNotice::ClaudeProfileMountUidMismatch::name: allo
 pub devlaunch_core::api::LaunchNotice::ClaudeProfileMountUidMismatch::target: std::path::PathBuf
 pub devlaunch_core::api::LaunchNotice::ClaudeProfileMountUnappliable
 pub devlaunch_core::api::LaunchNotice::ClaudeProfileMountUnappliable::name: alloc::string::String
+pub devlaunch_core::api::LaunchNotice::ClaudeProfileMountWrittenAsRoot
+pub devlaunch_core::api::LaunchNotice::ClaudeProfileMountWrittenAsRoot::dir_uid: u32
+pub devlaunch_core::api::LaunchNotice::ClaudeProfileMountWrittenAsRoot::name: alloc::string::String
+pub devlaunch_core::api::LaunchNotice::ClaudeProfileMountWrittenAsRoot::target: std::path::PathBuf
 pub devlaunch_core::api::LaunchNotice::ClaudeProfileNotForwarded
 pub devlaunch_core::api::LaunchNotice::ClaudeProfileNotForwarded::name: alloc::string::String
 pub devlaunch_core::api::LaunchNotice::ClaudeProfileSourceUnsafe
@@ -729,6 +733,10 @@ pub devlaunch_core::flows::launch::LaunchNotice::ClaudeProfileMountUidMismatch::
 pub devlaunch_core::flows::launch::LaunchNotice::ClaudeProfileMountUidMismatch::target: std::path::PathBuf
 pub devlaunch_core::flows::launch::LaunchNotice::ClaudeProfileMountUnappliable
 pub devlaunch_core::flows::launch::LaunchNotice::ClaudeProfileMountUnappliable::name: alloc::string::String
+pub devlaunch_core::flows::launch::LaunchNotice::ClaudeProfileMountWrittenAsRoot
+pub devlaunch_core::flows::launch::LaunchNotice::ClaudeProfileMountWrittenAsRoot::dir_uid: u32
+pub devlaunch_core::flows::launch::LaunchNotice::ClaudeProfileMountWrittenAsRoot::name: alloc::string::String
+pub devlaunch_core::flows::launch::LaunchNotice::ClaudeProfileMountWrittenAsRoot::target: std::path::PathBuf
 pub devlaunch_core::flows::launch::LaunchNotice::ClaudeProfileNotForwarded
 pub devlaunch_core::flows::launch::LaunchNotice::ClaudeProfileNotForwarded::name: alloc::string::String
 pub devlaunch_core::flows::launch::LaunchNotice::ClaudeProfileSourceUnsafe
