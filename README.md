@@ -410,6 +410,20 @@ no credential stops the launch and says so rather than falling back to your defa
 the whole point of naming one. [docs/workspace-tools.md](docs/workspace-tools.md) has the
 precedence order and what a profile does not change.
 
+`--from <branch>` cuts a new branch from that branch instead of from the repository's default branch:
+
+```bash
+dl blooop/devlaunch@fix/123 --from develop
+```
+
+The base must be a branch on the remote: `dl` fetches it fresh first, and refuses, cutting nothing, when that
+fetch fails or the remote has no such branch. A tag or a commit hash is refused the same way.
+It only means something when the branch does not exist yet. Given a branch that is already there,
+`dl` refuses rather than ignoring the flag, since silently opening the existing branch would look
+like the base had been honoured. Like `--claude-profile`, and unlike `--devcontainer`, it is per
+launch and is **not** stored with the workspace: a base names a one-time event, not something
+every later launch should redo.
+
 `dl --help` is the complete reference and is kept in step with the binary by a test.
 
 ## dla: an agent instead of a shell
