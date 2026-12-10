@@ -391,13 +391,13 @@ credential stops the launch and says so rather than falling back to your default
 the whole point of naming one. [docs/workspace-tools.md](docs/workspace-tools.md) has the
 precedence order and what a profile does not change.
 
-`--from <ref>` cuts a new branch from that ref instead of from the repository's default branch:
+`--from <branch>` cuts a new branch from that branch instead of from the repository's default branch:
 
 ```bash
 dl blooop/devlaunch@fix/123 --from develop
 ```
 
-The ref is a branch on the remote: `dl` fetches it fresh first, and refuses, cutting nothing, when that
+The base must be a branch on the remote: `dl` fetches it fresh first, and refuses, cutting nothing, when that
 fetch fails or the remote has no such branch. A tag or a commit hash is refused the same way.
 It only means something when the branch does not exist yet. Given a branch that is already there,
 `dl` refuses rather than ignoring the flag, since silently opening the existing branch would look

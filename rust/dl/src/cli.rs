@@ -795,13 +795,13 @@ pub(crate) struct Cli {
     /// with the workspace, so a workspace never forwards an account chosen weeks ago.
     #[arg(long = "claude-profile", value_name = "NAME")]
     claude_profile: Option<String>,
-    /// Cut a new branch from this ref instead of the default branch. Only means
+    /// Cut a new branch from this remote branch instead of the default branch. Only means
     /// something when the branch does not exist yet -- a branch that is already
     /// there refuses rather than ignoring the flag. Per launch, like
     /// `--claude-profile`: unlike `--devcontainer` it is not stored with the
     /// workspace, since a base describes an event that happened once rather than
     /// what the workspace is.
-    #[arg(long, value_name = "REF")]
+    #[arg(long, value_name = "BRANCH")]
     from: Option<String>,
     /// Delete the workspace once the session ends, like `docker run --rm`. Only
     /// for the two forms that hand one over: `dl <ws>` and `dl <ws> -- <command>`.
