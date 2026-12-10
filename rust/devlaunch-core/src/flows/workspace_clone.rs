@@ -795,12 +795,12 @@ impl<'r> WorkspaceCloneManager<'r> {
         let branch_outcome = self.repo_manager.fetch_ref(owner, repo, branch, notices);
         let already_exists = match &branch_outcome {
             Ok(FetchOutcome::Updated) => true,
-            Ok(FetchOutcome::RefMissingOnRemote) => false,
-            // The remote could not be asked, so the only fact left to decide
-            // this from is whatever the cache already holds locally — the same
-            // fact the no-`--from` path reads for this exact bare cache when a
-            // fetch fails.
-            Ok(FetchOutcome::Failed { .. }) | Err(_) => {
+            // The remote has no such branch, or could not be asked. Either way
+            // the cache is read too: a branch an earlier launch cut is local
+            // until someone pushes it (`in_cache` never creates the remote one),
+            // and `dl --rm` keeps it. The remote alone would call that branch new
+            // and the cut would quietly reopen it on its old base.
+            Ok(FetchOutcome::RefMissingOnRemote | FetchOutcome::Failed { .. }) | Err(_) => {
                 self.branch_manager.local_branch_exists(bare, branch)
             }
         };
@@ -2195,6 +2195,10 @@ mod tests {
                     "+refs/heads/ghost:refs/heads/ghost",
                 ],
                 Response::failed(128, "fatal: couldn't find remote ref refs/heads/ghost\n"),
+            )
+            .with_script(
+                ["git", "show-ref", "--verify", "refs/heads/newbranch"],
+                Response::exited(1),
             );
         let manager = a_clone_manager(&cache, Git::new(&fake), GitLfs::NotInstalled);
 
@@ -2237,6 +2241,10 @@ mod tests {
             .with_script(
                 ["git", "fetch"],
                 Response::failed(128, "fatal: no such host\n"),
+            )
+            .with_script(
+                ["git", "show-ref", "--verify", "refs/heads/newbranch"],
+                Response::exited(1),
             );
         let manager = a_clone_manager(&cache, Git::new(&fake), GitLfs::NotInstalled);
 
@@ -2290,6 +2298,37 @@ mod tests {
             !issued.iter().any(|argv| argv.contains(&"otherbase")),
             "the base was fetched even though the branch already exists, so a refusal \
              here would wrongly look like the base's fault: {issued:?}"
+        );
+    }
+
+    #[test]
+    fn from_against_a_branch_only_the_cache_holds_names_the_branch_not_the_base() {
+        // `dl o/r@feat`, then `dl --rm o/r@feat`, then `dl o/r@feat --from develop`:
+        // the first launch cut `feat` in the cache and never pushed it, and the
+        // removal kept it. The remote calls it new; the cache knows better, and a
+        // cut that asked only the remote would reopen `feat` on its old base.
+        let mut cache = a_cache();
+        given_cached_repo(&mut cache);
+        // `show-ref` is left unscripted: it answers "there", the local branch.
+        let fake = FakeGit::new().with_script(
+            ["git", "fetch", "origin", "+refs/heads/feat:refs/heads/feat"],
+            Response::failed(128, "fatal: couldn't find remote ref refs/heads/feat\n"),
+        );
+        let manager = a_clone_manager(&cache, Git::new(&fake), GitLfs::NotInstalled);
+
+        let (base, _) = ensure_branch_from_with(&manager, &mut cache, "feat", "develop");
+
+        assert_eq!(
+            base,
+            Err(EnsureBranchError::BranchAlreadyExists {
+                branch: "feat".to_owned()
+            })
+        );
+        let argvs = fake.argvs();
+        let issued = as_strs(&argvs);
+        assert!(
+            !issued.iter().any(|argv| argv.contains(&"develop")),
+            "the base was fetched for a branch the cache already holds: {issued:?}"
         );
     }
 
