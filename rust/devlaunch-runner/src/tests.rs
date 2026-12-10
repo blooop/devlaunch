@@ -863,3 +863,91 @@ fn a_drain_treats_an_interrupted_read_as_a_retry_not_an_ending() {
         "an interrupted read ended the drain and truncated the output"
     );
 }
+
+/// What a [`Runner::watched_for_silence`] run reported, in order. The order is the
+/// point: a silence reported after the line that ended it is about a step that is
+/// already over.
+fn heard_in_order(spec: &SpawnSpec, every: Duration) -> (Outcome, Vec<String>) {
+    let mut events = Vec::new();
+    let outcome = ProcessRunner.watched_for_silence(spec, every, &mut |heard| {
+        events.push(match heard {
+            Heard::Line(line) => format!("line {line}"),
+            Heard::Quiet(_) => "quiet".to_owned(),
+        });
+    });
+    (outcome, events)
+}
+
+#[test]
+fn a_silence_between_two_lines_is_reported_between_them() {
+    // devlaunch#576 in miniature: two lines with a gap, and a caller that could
+    // not tell a live gap from a hung one, because a line callback that is not
+    // being called says nothing.
+    let (outcome, events) = heard_in_order(
+        &sh("echo one >&2; sleep 0.4; echo two >&2").into(),
+        Duration::from_millis(60),
+    );
+    assert_eq!(exit_of(outcome), Exit::Code(0));
+    assert_eq!(events.first().map(String::as_str), Some("line one"));
+    assert_eq!(events.last().map(String::as_str), Some("line two"));
+    assert!(
+        events.iter().any(|it| it == "quiet"),
+        "no silence was reported: {events:?}"
+    );
+}
+
+#[test]
+fn a_line_on_stdout_restarts_the_silence_as_a_line_on_stderr_does() {
+    // devpod logs its progress at `info`, which goes to **stdout**. A timer that
+    // only stderr restarted counted the whole `up` and printed a rising number
+    // under a launch that was talking all along. 0.6s of stdout chatter then 0.3s
+    // of silence must report about 0.3s, never the 0.9s since the start.
+    let mut reported = Vec::new();
+    let spec = SpawnSpec::from(sh(
+        "for i in 1 2 3 4 5 6; do echo tick; sleep 0.1; done; sleep 0.3",
+    ))
+    .with_stdout_as_log();
+    let outcome =
+        ProcessRunner.watched_for_silence(&spec, Duration::from_millis(100), &mut |heard| {
+            if let Heard::Quiet(quiet) = heard {
+                reported.push(quiet);
+            }
+        });
+    assert_eq!(exit_of(outcome), Exit::Code(0));
+    assert!(!reported.is_empty(), "the closing silence was not reported");
+    let longest = reported.iter().copied().max().unwrap_or_default();
+    assert!(
+        longest < Duration::from_millis(700),
+        "a silence was measured from the start of the call, not the last line: {reported:?}"
+    );
+}
+
+#[test]
+fn plain_watched_never_reports_a_silence() {
+    // What every other `watched` caller keeps: the read blocks on the lines alone.
+    let mut lines = Vec::new();
+    let outcome = ProcessRunner.watched(
+        &sh("echo one >&2; sleep 0.3; echo two >&2").into(),
+        &mut |line| lines.push(line.to_owned()),
+    );
+    assert_eq!(exit_of(outcome), Exit::Code(0));
+    assert_eq!(lines, ["one", "two"]);
+}
+
+#[test]
+fn a_timeout_still_kills_a_child_that_is_watched_for_silence() {
+    // The two clocks against each other: the reports fire several times before
+    // the deadline, each leaves the child running, and the deadline still kills it.
+    let spec = SpawnSpec::from(sh("exec sleep 30")).with_timeout(Duration::from_millis(300));
+    let started = Instant::now();
+    let (outcome, events) = heard_in_order(&spec, Duration::from_millis(40));
+    assert_eq!(outcome, Outcome::TimedOut);
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "the reports pushed the deadline back"
+    );
+    assert!(
+        events.iter().any(|it| it == "quiet"),
+        "no report fired while the deadline was pending"
+    );
+}

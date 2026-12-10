@@ -79,7 +79,7 @@ use crate::domain::metadata::{MetadataStorage, stored_as};
 use crate::domain::model::WorktreeInfo;
 use crate::domain::spec::{self, DevcontainerPath, SpecIdentity, WorkspaceSpec};
 use crate::domain::workspace_id::{
-    NamePart, UnsafeName, WorkspaceId, identity_of, validate_ref_name,
+    NamePart, UnsafeName, WorkspaceId, identity_of, path_workspace_id, validate_ref_name,
 };
 use crate::domain::workspace_state::NonEmpty;
 use crate::flows::agent_sessions;
@@ -102,7 +102,7 @@ use crate::flows::repo_manager::EnsureRepoError;
 use crate::flows::session_manager;
 use crate::flows::workspace_clone::{self, PrepareColdError, WorkspaceCloneManager};
 use crate::notices::{Notices, Wrapped};
-use crate::runner::{EnvSpec, Exit, Runner};
+use crate::runner::{EnvSpec, Exit, Heard, Runner};
 use crate::shell;
 use crate::timing;
 
@@ -167,6 +167,13 @@ pub(crate) const WORKSPACE_ID_VAR: &str = "DEVLAUNCH_WORKSPACE_ID";
 /// rather than a hang. Not a knob: the failure it guards is already survivable —
 /// the refresh is best-effort and the shell arrives either way.
 pub(crate) const DOTFILES_ATTACH_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// How often a `devpod up` that has printed nothing is reported as still running.
+///
+/// Long enough that a launch which is talking never reaches it -- devpod's own
+/// steps are seconds apart -- and short enough that the five minutes
+/// devlaunch#576 measured read as ten lines rather than as none.
+pub(crate) const UP_QUIET_REPORT: Duration = Duration::from_secs(30);
 
 /// How long a cached copy of devpod's context options is believed.
 pub(crate) const CONTEXT_OPTIONS_TTL: Duration = Duration::from_secs(3600);
@@ -536,6 +543,14 @@ pub enum LaunchNotice {
     /// wait. Handed over *before* the blocking acquisition, which is the only
     /// moment at which "this run is now waiting" can be reported at all.
     WaitingForSiblingLaunch { workspace_id: String },
+    /// `devpod up` has printed nothing for this long and is still running.
+    ///
+    /// Said every [`UP_QUIET_REPORT`] while the silence lasts. The duration is
+    /// measured from the last line devpod wrote on either stream, so it is the
+    /// age of the step devpod is on and restarts when devpod moves to the next
+    /// one. That restart is what tells a long step from a wedged one
+    /// (devlaunch#576).
+    UpHasGoneQuiet { quiet: Duration },
     /// The launch lock could not be taken, so this `up` is unserialized. Nothing
     /// worth failing a launch over: serialization guards a race that may not even
     /// be happening.
@@ -3217,14 +3232,22 @@ fn up_under_stage(
         .unwrap_or(request.source)
         .to_owned();
     let mut lock_wait = devpod::LockWait::default();
-    let exit = devpod::run_watching(
+    let exit = devpod::run_watching_for_silence(
         runner,
         &Call::new(args)
             .leading_its_own_group()
             .whose_output_is_progress()
             .with_env(env)
             .quieting(context.load_warnings().clone()),
-        &mut |line| {
+        UP_QUIET_REPORT,
+        &mut |heard| {
+            let line = match heard {
+                Heard::Line(line) => line,
+                Heard::Quiet(quiet) => {
+                    notices.say(LaunchNotice::UpHasGoneQuiet { quiet });
+                    return;
+                }
+            };
             // Before the lock arm, and not behind `said`: these are the failure
             // being watched for, where the lock line is a wait that may resolve.
             if let Some(path) = devpod::names_a_missing_mount_source(line) {
@@ -5177,10 +5200,11 @@ impl TerminalTitle {
 /// dashes and nothing else, which excludes `$`, a backtick and a backslash
 /// outright; the one control it lets through is a trailing newline, and
 /// `as_typed` drops that beside the cut. So nothing legitimate is lost here. The
-/// filter is for the two arms that title without deriving an id --
-/// `Plan::Existing`'s raw spec and `Plan::Creatable`'s path leaf -- which this
-/// crate never validated. devpod's own name rules would refuse most of what is
-/// dangerous here, but that is a guarantee borrowed from another program's
+/// filter is for the one arm that titles without deriving an id --
+/// `Plan::Existing`'s raw spec -- which this crate never validated. (A path
+/// leaf was the second, until it went through devpod's `ToID` rule.) devpod's
+/// own name rules would refuse most of what is dangerous here, but that is a
+/// guarantee borrowed from another program's
 /// validation, which is the difference between a safe title and a title that is
 /// safe until devpod loosens a rule. Dropping rather than escaping keeps both
 /// sinks with nothing to decide, and there is no escaping that would work for
@@ -5518,7 +5542,7 @@ pub fn plan(raw_spec: &str) -> Result<Plan, UnsafeName> {
         let workspace_id = match spec::identity(raw_spec)? {
             SpecIdentity::Workspace(id) => id,
             SpecIdentity::RepoLabel(label) => label,
-            SpecIdentity::PathLeaf(path) => path_leaf(path),
+            SpecIdentity::PathLeaf(path) => path_spec_id(path),
             SpecIdentity::ExistingName(name) => name.to_owned(),
         };
         return Ok(Plan::Creatable {
@@ -5531,15 +5555,20 @@ pub fn plan(raw_spec: &str) -> Result<Plan, UnsafeName> {
     })
 }
 
-/// The name devpod gives a path spec: the resolved directory's final component.
+/// The name devpod gives a path spec: the resolved directory's final component,
+/// made into the id devpod's own `ToID` makes of it
+/// ([`path_workspace_id`]).
 ///
-/// Python spells this `Path(spec).expanduser().resolve().name`, and `resolve()`
+/// The leaf alone is not an id: devpod refuses an explicit `--id` like
+/// `FIC_Interface` before it does anything else.
+///
+/// Python spells the leaf `Path(spec).expanduser().resolve().name`, and `resolve()`
 /// there is non-strict — a directory that is not there yet still yields a name.
 /// [`std::fs::canonicalize`] is strict and follows symlinks, so this normalises
 /// lexically after expanding `~` and absolutizing: for every path that exists and
 /// holds no symlinked component the two agree, and for one that does not exist
 /// Python's answer is the lexical one too.
-fn path_leaf(path: &str) -> String {
+fn path_spec_id(path: &str) -> String {
     let expanded = match path.strip_prefix('~') {
         Some(rest) => match crate::osext::home_dir() {
             Some(home) => home.join(rest.trim_start_matches('/')),
@@ -5569,7 +5598,7 @@ fn path_leaf(path: &str) -> String {
         .last()
         // The filesystem root has no name, which is what Python's `.name` answers
         // for it: the empty string.
-        .map(|name| name.to_string_lossy().into_owned())
+        .map(|name| path_workspace_id(&name.to_string_lossy()))
         .unwrap_or_default()
 }
 
@@ -6476,7 +6505,14 @@ pub enum LaunchRefusal {
         error: NotPrepared,
     },
     /// `devpod up` refused. devpod has already said why on the user's stderr.
-    UpRefused { exit: Exit },
+    ///
+    /// `workspace_id` is carried for the renderer's sake and not for the exit
+    /// code, which is `exit` alone. dl runs the `up` as a passthrough, so devpod's
+    /// own sentence is the whole of what a reader gets and dl never sees its text;
+    /// the id is the one thing dl knows about the failure that devpod's sentence
+    /// does not spell out, and one failure mode is decided by it -- see
+    /// [`devpod::reads_as_arm`].
+    UpRefused { workspace_id: String, exit: Exit },
     /// The stop half of a `restart` refused, so nothing was started.
     StopRefused { exit: Exit },
     /// No session could be composed or handed over.
@@ -7221,7 +7257,10 @@ impl<'a, 'r, 'l> Launch<'a, 'r, 'l> {
             )
             .map_err(LaunchAborted::DevpodNotRun)?;
             if let UpOutcome::Refused { exit } = outcome {
-                return Ok(Launched::Refused(LaunchRefusal::UpRefused { exit }));
+                return Ok(Launched::Refused(LaunchRefusal::UpRefused {
+                    workspace_id: placement.workspace_id().to_owned(),
+                    exit,
+                }));
             }
         }
         let session = SessionContext::new(
@@ -7268,7 +7307,10 @@ impl<'a, 'r, 'l> Launch<'a, 'r, 'l> {
         .map_err(LaunchAborted::DevpodNotRun)?;
         let refused = match outcome {
             UpOutcome::Started | UpOutcome::SkippedSiblingWon => None,
-            UpOutcome::Refused { exit } => Some(LaunchRefusal::UpRefused { exit }),
+            UpOutcome::Refused { exit } => Some(LaunchRefusal::UpRefused {
+                workspace_id: placement.workspace_id().to_owned(),
+                exit,
+            }),
         };
         // Asked here rather than by whoever renders the refusal, because *when* it is
         // asked is Python's control flow rather than a rendering decision: for `up`
@@ -12133,9 +12175,9 @@ mod tests {
     fn a_label_starting_with_a_dash_is_sent_bare_because_the_separator_would_be_named() {
         // `sanitize_title` keeps a leading dash. It takes out the controls the
         // escape fears and the three characters `PS1` would re-expand, and a dash
-        // is none of them -- and the two arms that title without deriving an id,
-        // `Plan::Existing`'s raw spec and `Plan::Creatable`'s path leaf, are
-        // exactly where one arrives from. So `dl ./-odd` reaches here as `-odd`.
+        // is none of them -- and the arm that titles without deriving an id,
+        // `Plan::Existing`'s raw spec, is exactly where one arrives from. (A path
+        // leaf no longer does: `dl ./-odd` is named `odd`, as devpod names it.)
         //
         // The reflex is to guard it with `--`, and that is the bug rather than the
         // fix. herdr's `<LABEL>...` is variadic and joins everything it collects,
@@ -14762,6 +14804,40 @@ mod tests {
                 workspace_id: "a-project".to_owned(),
             }
         );
+    }
+
+    #[test]
+    fn a_path_spec_is_named_what_devpod_itself_would_name_its_directory() {
+        // Expected ids are devpod's own `ToID` (pkg/workspace/id.go) run over the
+        // same absolute paths. An explicit `--id` outside `[a-z0-9-]`, or past 48
+        // characters, is refused by devpod before it does anything.
+        let cases = [
+            ("/tmp/FIC_Interface", "ficinterface"),
+            ("/tmp/My_Proj.v2", "myproj-v2"),
+            ("/tmp/fic-interface", "fic-interface"),
+            ("/tmp/a--b", "a--b"),
+            ("/tmp/Repo.GIT", "repo"),
+            ("/tmp/café Ünï", "caf---n"),
+            ("/tmp/\u{130}\u{212A}", "ik"),
+            ("/tmp/-lead_", "lead"),
+            ("/tmp/__", ""),
+            (
+                "/tmp/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa__________bbbbbbbbbbbbbbbbbbbb",
+                "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaabbbbbbbbbbbbbbbbbb",
+            ),
+            (
+                "/tmp/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-b",
+                "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            ),
+        ];
+        for (spec, id) in cases {
+            match plan(spec).expect("a plan") {
+                Plan::Creatable { workspace_id, .. } => {
+                    assert_eq!(workspace_id, id, "for {spec:?}");
+                }
+                other => panic!("expected a creatable plan for {spec:?}, got {other:?}"),
+            }
+        }
     }
 
     // -------------------------------- the cold path's refusal, as a reason
@@ -17669,6 +17745,7 @@ mod tests {
         assert_eq!(
             launched,
             Ok(Launched::Refused(LaunchRefusal::UpRefused {
+                workspace_id: "myws".to_owned(),
                 exit: Exit::Code(7)
             }))
         );
@@ -18157,6 +18234,7 @@ mod tests {
             assert_eq!(
                 launched,
                 Ok(Launched::Refused(LaunchRefusal::UpRefused {
+                    workspace_id: "myws".to_owned(),
                     exit: Exit::Code(7)
                 })),
                 "{verb:?}"

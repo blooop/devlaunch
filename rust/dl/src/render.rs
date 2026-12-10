@@ -11,8 +11,8 @@ use std::path::Path;
 use std::process;
 
 use devlaunch_core::clients::devpod::{
-    AddFailed, EnsureProviderFailed, ListingUnreadable, NotAListing, NotAProviderListing, NotRun,
-    ProviderListUnreadable, Workspace,
+    self, AddFailed, EnsureProviderFailed, ListingUnreadable, NotAListing, NotAProviderListing,
+    NotRun, ProviderListUnreadable, Workspace,
 };
 use devlaunch_core::clients::devpod_home::{Damage, DamagedRecord, RepointFailure};
 use devlaunch_core::clients::gh::{
@@ -2674,6 +2674,22 @@ pub(crate) fn report_refusals<'a>(
     lines
 }
 
+/// A short wall-clock span, for a reader watching one go by.
+///
+/// Minutes and seconds, because that is the range this is asked about: a launch
+/// step that has been quiet for four seconds is not reported at all and one that
+/// has been quiet for two hours has the same advice as one that has been quiet
+/// for ten minutes. Zero-padded seconds past the minute so a column of these
+/// lines reads as a clock going forwards rather than as numbers that get
+/// shorter.
+fn elapsed(span: std::time::Duration) -> String {
+    let seconds = span.as_secs();
+    match seconds / 60 {
+        0 => format!("{seconds}s"),
+        minutes => format!("{minutes}m{:02}s", seconds % 60),
+    }
+}
+
 fn refusal_reason(reason: &RefusalReason) -> String {
     match reason {
         RefusalReason::System(words) => words.clone(),
@@ -3312,6 +3328,20 @@ pub(crate) fn launch_notice(notice: &LaunchNotice) -> Option<String> {
         // debug: a lock that could not be taken costs this `up` its serialization
         // and nothing a user acts on.
         LaunchNotice::LaunchLockUnavailable { .. } => return None,
+
+        // --- a build that has stopped saying anything (info; devlaunch#576)
+        //
+        // A whole line rather than one refreshed in place, and that is a decision
+        // rather than a shortcut. devpod owns the stream this is interleaved with:
+        // dl echoes devpod's lines but does not compose them, so a line rewritten
+        // with a carriage return could not be relied on to be the last thing
+        // written and would be overtyped by devpod's next. A whole line is also the
+        // only shape that survives stderr being a file, which is what it is in CI
+        // and in the log `dla`'s background boot replays from.
+        LaunchNotice::UpHasGoneQuiet { quiet } => format!(
+            "Still working: devpod has printed nothing for {}.",
+            elapsed(*quiet)
+        ),
         // info
         LaunchNotice::BroughtUpBySibling { workspace_id } => {
             format!("Workspace {workspace_id} was brought up by another dl run.")
@@ -4018,6 +4048,50 @@ pub(crate) fn launch_refusal(refused: &LaunchRefusal) -> Option<String> {
     }
 }
 
+/// The second line a `devpod up` refused over the wrong agent binary deserves, or
+/// nothing to add.
+///
+/// **What it can and cannot claim, which is the whole design of the sentence**
+/// (devlaunch#560 §3). devpod picks its injected agent by globbing `uname -a` for
+/// `arm`, and `uname -a` carries the container's hostname, so a container named
+/// after a branch holding `arm` gets the arm64 agent and the launch dies with
+/// devpod's `inject agent: … exit status 126`. dl walks into this by name: its
+/// setup pass sets the container's hostname to the workspace id.
+///
+/// dl does not see that sentence. `devpod up` runs as a passthrough, because an
+/// image build's progress belongs on the user's terminal and not through a pipe,
+/// so what dl holds is a nonzero exit and the workspace id. That is enough to
+/// predict the trap and not enough to confirm it fired, and the line says so in
+/// those words: it tells the reader what to look for in devpod's own output above
+/// it rather than asserting what happened. An `up` that failed on an image pull
+/// for a workspace that happens to be called `alarm-clock` gets one conditional
+/// sentence it can discard on sight, which is the price of not piping the build.
+///
+/// Silent on every other refusal, and silent on a host whose *own* architecture
+/// reads as ARM -- there devpod's guess is right and the failure is something
+/// else. Both questions go through [`devpod::reads_as_arm`], since "would that
+/// glob match" is one predicate whether it is asked of a hostname or of a machine.
+///
+/// Pure like everything else here: the architecture is read by the caller and
+/// passed in.
+pub(crate) fn arm_agent_hint(refused: &LaunchRefusal, host_arch: &str) -> Option<String> {
+    let LaunchRefusal::UpRefused { workspace_id, .. } = refused else {
+        return None;
+    };
+    if !devpod::reads_as_arm(workspace_id) || devpod::reads_as_arm(host_arch) {
+        return None;
+    }
+    Some(format!(
+        "If devpod said 'inject agent' and 'exit status 126' above, this is why: the workspace id \
+         {workspace_id} contains 'arm', devpod picks its agent binary by matching 'uname -a' \
+         against '*arm*', and 'uname -a' includes the container's hostname — which dl sets to \
+         that id. So devpod fetched the arm64 agent for a container on a host reporting \
+         {host_arch}, and could not execute it. Rename the branch, or copy the right binary in \
+         with 'docker cp \"$(command -v devpod)\" <container>:/usr/local/bin/devpod' and \
+         reconnect; a recreate wipes that."
+    ))
+}
+
 /// The second line a wrong-owner spec deserves, or nothing to add.
 ///
 /// The case it answers is a mistyped or half-remembered *owner* —
@@ -4590,6 +4664,7 @@ fn pull_request_unavailable(why: &PullRequestUnavailable) -> String {
 #[cfg(test)]
 mod tests {
     use std::path::PathBuf;
+    use std::time::Duration;
 
     use devlaunch_core::flows::agent_worktrees::WorktreeReport;
     use devlaunch_core::flows::kill::{Release, Signalled};
@@ -5379,6 +5454,92 @@ mod tests {
         assert_eq!(or_list(&three), "'a/r', 'b/r' or 'c/r'");
     }
 
+    // ------------------------------- the agent binary devpod picked by hostname
+
+    fn up_refused(workspace_id: &str) -> LaunchRefusal {
+        LaunchRefusal::UpRefused {
+            workspace_id: workspace_id.to_owned(),
+            exit: Exit::Code(1),
+        }
+    }
+
+    #[test]
+    fn a_failed_up_of_an_arm_named_workspace_names_the_trap_as_a_possibility() {
+        // devlaunch#560 §3. The sentence has to be conditional and has to say what
+        // to look for, because dl runs the `up` as a passthrough and never reads
+        // devpod's message: what it holds is a nonzero exit and a name. Asserting
+        // that the failure *was* the 126 would be dl claiming to have read
+        // something it did not.
+        let line = arm_agent_hint(&up_refused("devlaunch-feature-armature-17uu"), "x86_64")
+            .expect("a hint");
+
+        assert!(line.starts_with("If devpod said"), "{line}");
+        assert!(line.contains("exit status 126"), "{line}");
+        assert!(
+            line.contains("devlaunch-feature-armature-17uu"),
+            "the name that chose the binary: {line}"
+        );
+        assert!(
+            line.contains("uname -a") && line.contains("hostname"),
+            "the mechanism, so the reader can check it: {line}"
+        );
+        assert!(
+            line.contains("docker cp"),
+            "the way out that does not rebuild: {line}"
+        );
+        assert!(
+            line.contains("a recreate wipes that"),
+            "and why not to reach for recreate: {line}"
+        );
+        assert!(
+            line.contains("a host reporting x86_64"),
+            "the architecture is the caller's to supply, and it reaches the line: {line}"
+        );
+    }
+
+    #[test]
+    fn a_host_that_is_itself_arm_gets_no_hint_because_devpods_guess_was_right() {
+        // On aarch64 the arm64 agent is the correct one, so a failed `up` here is
+        // some other failure and this line would send the reader after nothing.
+        for arch in ["aarch64", "arm64", "armv7l"] {
+            assert_eq!(
+                arm_agent_hint(&up_refused("devlaunch-feature-armature-17uu"), arch),
+                None,
+                "{arch}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_failed_up_of_an_ordinary_workspace_keeps_devpods_own_wording_alone() {
+        // The refusal renders nothing of dl's own (devpod's diagnostics are already
+        // on this process's stderr), and this must not become the exception.
+        assert_eq!(
+            arm_agent_hint(&up_refused("devlaunch-main-3j1t"), "x86_64"),
+            None
+        );
+        assert_eq!(launch_refusal(&up_refused("devlaunch-main-3j1t")), None);
+    }
+
+    #[test]
+    fn no_other_refusal_gains_the_hint_however_the_workspace_is_named() {
+        // Only a refused `up` injects an agent on the way to failing. A stop that
+        // refused, or a session that could not be opened, is a different failure
+        // and an explanation of devpod's arch detection would be a wrong answer
+        // rather than an unhelpful one.
+        let refusals = [
+            LaunchRefusal::StopRefused {
+                exit: Exit::Code(9),
+            },
+            LaunchRefusal::UnknownWorkspace {
+                name: "devlaunch-alarm-1".to_owned(),
+            },
+        ];
+        for refused in refusals {
+            assert_eq!(arm_agent_hint(&refused, "x86_64"), None, "{refused:?}");
+        }
+    }
+
     fn table(rows: Vec<TableRow>) -> WorkspaceTable {
         WorkspaceTable::Rows(NonEmpty::of(rows).expect("at least one row"))
     }
@@ -5646,6 +5807,7 @@ mod tests {
         // branch at the call site.
         assert_eq!(
             launch_refusal(&LaunchRefusal::UpRefused {
+                workspace_id: "myws".to_owned(),
                 exit: Exit::Code(7)
             }),
             None
@@ -8037,5 +8199,40 @@ mod tests {
             }),
             "Refreshed 1 stale workspace, skipped 0, and 0 failed."
         );
+    }
+
+    #[test]
+    fn a_build_that_has_gone_quiet_says_how_long_for() {
+        // The line devlaunch#576 is about, and the whole of what it claims: not
+        // that anything is wrong, only that the launch is alive and this is how
+        // long the step has been running.
+        assert_eq!(
+            launch_notice(&LaunchNotice::UpHasGoneQuiet {
+                quiet: Duration::from_secs(30)
+            }),
+            Some("Still working: devpod has printed nothing for 30s.".to_owned())
+        );
+        assert_eq!(
+            launch_notice(&LaunchNotice::UpHasGoneQuiet {
+                quiet: Duration::from_secs(301)
+            }),
+            Some("Still working: devpod has printed nothing for 5m01s.".to_owned())
+        );
+    }
+
+    #[test]
+    fn a_span_reads_as_a_clock_going_forwards() {
+        // Zero-padded past the minute, because these arrive one under another and
+        // a column of them is read as a clock. `5m1s` beside `5m31s` reads as the
+        // number getting shorter.
+        assert_eq!(elapsed(Duration::from_secs(0)), "0s");
+        assert_eq!(elapsed(Duration::from_secs(59)), "59s");
+        assert_eq!(elapsed(Duration::from_secs(60)), "1m00s");
+        assert_eq!(elapsed(Duration::from_secs(61)), "1m01s");
+        assert_eq!(elapsed(Duration::from_secs(3600)), "60m00s");
+        // Sub-second remainders are dropped rather than rounded up: the number is
+        // the age of a step, and a step reported as a second older than it is
+        // would be a report that ran ahead of the clock it is quoting.
+        assert_eq!(elapsed(Duration::from_millis(1900)), "1s");
     }
 }
