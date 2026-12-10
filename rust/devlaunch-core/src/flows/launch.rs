@@ -707,6 +707,15 @@ pub enum LaunchNotice {
         requested: PathBuf,
         bound: PathBuf,
     },
+    /// This launch named no `--claude-profile`, but the container still holds the
+    /// profile bind of the launch that created it.
+    ///
+    /// A `--mount` lands only at creation and stays until `recreate`, so `claude`
+    /// there still runs as the bound account. Without this notice a plain
+    /// `dl <ws>` says nothing, and the user believes the flag no longer applies.
+    /// `bound` is the source the probe found mounted, or `None` when the probe
+    /// did not name it.
+    ClaudeProfileStillBound { bound: Option<PathBuf> },
     /// A named profile was bound in as the container's Claude configuration.
     ///
     /// Said because attribution is the failure profiles exist to prevent: this is
@@ -4256,6 +4265,12 @@ impl<'a> SessionContext<'a> {
                     {
                         notices.say(notice);
                     }
+                } else {
+                    // The bind of an earlier launch stays until `recreate`; a
+                    // plain launch cannot drop it, so it says it is there.
+                    notices.say(LaunchNotice::ClaudeProfileStillBound {
+                        bound: seen.mount().target_source().map(PathBuf::from),
+                    });
                 }
                 return Ok(None);
             }
@@ -12930,10 +12945,48 @@ mod tests {
                         | LaunchNotice::ClaudeProfileMountUidMismatch { .. }
                         | LaunchNotice::ClaudeProfileMountWrittenAsRoot { .. }
                         | LaunchNotice::ClaudeProfileMountSwitched { .. }
+                        | LaunchNotice::ClaudeProfileStillBound { .. }
                 )
             })
             .cloned()
             .collect()
+    }
+
+    #[test]
+    fn a_launch_that_named_no_profile_says_which_profile_is_still_bound() {
+        // A `--mount` lands only at creation, so a container created with
+        // `--claude-profile bear` keeps that bind on every later plain `dl <ws>`.
+        // Saying nothing there lets the user believe the flag no longer applies.
+        let scene = Scene::new().on_a_terminal(&["myws"]).with_running("myws");
+        let bear = PathBuf::from("/home/someone/.claude-profiles/bear");
+        let mount = ClaudeMountFacts::synthetic(
+            Some(true),
+            Some(bear.to_str().expect("a utf-8 fixture path")),
+            Some(true),
+            Some(1000),
+            Some(1000),
+        );
+        let (opened, notices) =
+            a_session_on_someone_elses_claude(&scene, Some(ClaudeConfig::Bound), mount);
+        assert!(opened.is_ok(), "{opened:?}");
+        assert_eq!(
+            claude_profile_mount_notices(&notices),
+            vec![LaunchNotice::ClaudeProfileStillBound { bound: Some(bear) }],
+            "{notices:?}"
+        );
+
+        // The probe may not name the source (a memoized verdict carries only
+        // `Bound`). The notice still goes out, without a path.
+        let (_, notices) = a_session_on_someone_elses_claude(
+            &scene,
+            Some(ClaudeConfig::Bound),
+            ClaudeMountFacts::default(),
+        );
+        assert_eq!(
+            claude_profile_mount_notices(&notices),
+            vec![LaunchNotice::ClaudeProfileStillBound { bound: None }],
+            "{notices:?}"
+        );
     }
 
     #[test]

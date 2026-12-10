@@ -387,7 +387,8 @@ The whole directory is bound in, not just the credential: any `CLAUDE.md`, agent
 hooks living beside it reach the container too, and a token refresh in there lands back in
 the profile on disk. A bind lands only when the container is created, so switching profiles on a
 workspace that already exists needs a `recreate`; a plain `restart` keeps whichever profile the
-container was created with.
+container was created with. A later launch without `--claude-profile` keeps the bind too, and
+says which profile is still bound.
 
 `--claude-profile default` means the login you would get anyway, so a recalled line has a way to
 say "not the profile I used last time". It binds nothing: your host's own Claude configuration

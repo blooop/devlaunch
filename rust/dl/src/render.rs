@@ -3497,6 +3497,19 @@ pub(crate) fn launch_notice(notice: &LaunchNotice) -> Option<String> {
             bound.display(),
             requested.display()
         ),
+        // warning: a plain launch over a container created with a profile. The
+        // bind stays until `recreate`, so say which account `claude` runs as.
+        LaunchNotice::ClaudeProfileStillBound { bound } => {
+            let what = match bound {
+                Some(bound) => format!("the Claude profile {}", bound.display()),
+                None => "a Claude profile".to_owned(),
+            };
+            format!(
+                "This container still has {what} bound in from when it was created, so \
+                 `claude` there runs as that account although this launch named no \
+                 --claude-profile. `recreate` drops the bind."
+            )
+        }
         LaunchNotice::ClaudeProfileBound {
             name,
             source,
@@ -6819,6 +6832,19 @@ mod tests {
         .expect("a sentence");
         assert!(line.contains("runs as root"), "{line}");
         assert!(line.contains("uid 1000"), "{line}");
+    }
+
+    #[test]
+    fn a_profile_still_bound_names_it_and_the_way_to_drop_it() {
+        let line = launch_notice(&LaunchNotice::ClaudeProfileStillBound {
+            bound: Some(std::path::PathBuf::from("/home/me/.claude-profiles/bear")),
+        })
+        .expect("a sentence");
+        assert!(line.contains("/home/me/.claude-profiles/bear"), "{line}");
+        assert!(line.contains("`recreate`"), "{line}");
+        let line = launch_notice(&LaunchNotice::ClaudeProfileStillBound { bound: None })
+            .expect("a sentence");
+        assert!(line.contains("a Claude profile bound in"), "{line}");
     }
 
     #[test]
