@@ -361,8 +361,9 @@ dl 0.66.0
 Projects with several variants, compose sidecars, or a host-side `initializeCommand` are covered
 in [docs/devcontainer-projects.md](docs/devcontainer-projects.md).
 
-`--claude-profile <name>` forwards a named Claude login instead of the default one, for
-workspaces where you want a different account than the one `claude` on your host is signed in to:
+`--claude-profile <name>` binds a Claude configuration directory into the container. For a named
+profile that replaces forwarding your host's login, for workspaces where you want a different
+account than the one `claude` on your host is signed in to:
 
 ```bash
 dl blooop/devlaunch --claude-profile work
@@ -382,12 +383,30 @@ always present, even when its value is `null`, because a missing key and a `null
 different things: missing says this `dl` predates the field, `null` says it looked and found
 nothing.
 
-`--claude-profile default` means the login you would get anyway, so a recalled line has a way to
-say "not the profile I used last time".
+The whole directory is bound in, not just the credential: any `CLAUDE.md`, agents, skills or
+hooks living beside it reach the container too, and a token refresh in there lands back in
+the profile on disk. A bind lands only when the container is created, so switching profiles on a
+workspace that already exists needs a `recreate`; a plain `restart` keeps whichever profile the
+container was created with. A later launch without `--claude-profile` keeps the bind too, and
+says which profile is still bound.
 
-Unlike `--devcontainer` it is **not** stored with the workspace, so it applies to the launch you
-typed it on and no workspace ever forwards an account chosen weeks ago. A name that holds no
-credential stops the launch and says so rather than falling back to your default login, which is
+`--claude-profile default` means the login you would get anyway, so a recalled line has a way to
+say "not the profile I used last time". It binds nothing: your host's own Claude configuration
+directory (`$CLAUDE_CONFIG_DIR`, or `~/.claude`) never goes into a container, and the login is
+forwarded as before. `dl` can pick `default` without you typing it (a Herdr workspace, an
+inherited pane, the picker's first row), so binding it would hand the host's live configuration
+to containers nobody asked to trust.
+
+**What a bound profile hands the container.** The bind is read-write. The container can read the
+profile's refresh token, which does not expire the way a forwarded access token does. It can also
+write the profile's `settings.json`, hooks and `CLAUDE.md`, and the host runs those the next time
+you use that profile there. Bind a profile only into a container you trust with that account.
+
+Unlike `--devcontainer` the flag is **not** stored with the workspace. But a bind is part of the
+container: once a launch creates the container with a profile bound, every later launch of that
+workspace keeps the bind, with or without the flag, and says nothing about it. Only a `recreate`
+takes it out. A named profile that holds
+no credential stops the launch and says so rather than falling back to your default login, which is
 the whole point of naming one. [docs/workspace-tools.md](docs/workspace-tools.md) has the
 precedence order and what a profile does not change.
 

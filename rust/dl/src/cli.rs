@@ -789,10 +789,15 @@ pub(crate) struct Cli {
     /// pass it once.
     #[arg(long, value_name = "VARIANT|PATH")]
     devcontainer: Option<String>,
-    /// Forward a named Claude login instead of the default one. Profiles live in
+    /// Bind a Claude configuration directory into the container. A named profile
+    /// replaces forwarding the host's login; profiles live in
     /// `~/.claude-profiles/<name>/`, or under `CLAUDE_PROFILES_DIR`; dl reads them
-    /// and never creates one. Per launch: unlike `--devcontainer` it is not stored
-    /// with the workspace, so a workspace never forwards an account chosen weeks ago.
+    /// and never creates one. The bind is read-write: the container can read the
+    /// profile's refresh token and write its settings and hooks. `default`
+    /// binds nothing and forwards the host's login as before. The flag is not
+    /// stored with the workspace, but the bind is part of the container: it
+    /// stays, for every later launch with or without the flag, until a
+    /// `recreate`.
     #[arg(long = "claude-profile", value_name = "NAME")]
     claude_profile: Option<String>,
     /// Cut a new branch from this remote branch instead of the default branch. Only means
