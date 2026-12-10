@@ -9,6 +9,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **`--from <branch>` cuts a new branch from a base you name**, instead of from
+  the repository's default branch: `dl owner/repo@fix/123 --from develop`. The
+  base is fetched fresh first. When that fetch fails, or the remote has no such
+  branch, `dl` refuses and cuts nothing: unlike a launch with no flag, it does not
+  fall back to the cached copy, because a branch cut from a stale base cannot be
+  told apart later. Given a branch that already exists (on the remote, in the
+  cache, or as a workspace), `dl` refuses rather than ignore the flag, and
+  `--from` with no workspace spec is refused before the picker opens. The base is not stored with the workspace. Taken over from
+  #649 by JSmithRobotics.
+
 - **A `devpod up` that has gone quiet says so, every 30 seconds, with the number
   going up.** A cold launch spends minutes on a single `postCreateCommand` step
   and said nothing while it did. Measured on one host: two consecutive lines
