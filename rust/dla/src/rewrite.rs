@@ -330,8 +330,8 @@ const REMOTE_CONTROL_NO: &[&str] = &["0", "false", "off", "no"];
 /// container is signed in to. Two credentials, and this one is the token forwarded
 /// into the session.
 ///
-/// **`--from` is listed for the same reason and no other: `aid` has no `--from`
-/// of its own** (that is a separate change), but a line typed as `aid --from
+/// **`--from` is listed for the same reason and no other: `dla` has no `--from`
+/// of its own** (that is a separate change), but a line typed as `dla --from
 /// develop owner/repo fix it` still has to read "develop" as the base rather
 /// than as the first word of the prompt, so dl's own grammar is recognised here
 /// exactly as `--claude-profile`'s is.
