@@ -401,8 +401,10 @@ profile's refresh token, which does not expire the way a forwarded access token 
 write the profile's `settings.json`, hooks and `CLAUDE.md`, and the host runs those the next time
 you use that profile there. Bind a profile only into a container you trust with that account.
 
-Unlike `--devcontainer` it is **not** stored with the workspace, so it applies to the launch you
-typed it on and no workspace ever forwards an account chosen weeks ago. A named profile that holds
+Unlike `--devcontainer` the flag is **not** stored with the workspace. But a bind is part of the
+container: once a launch creates the container with a profile bound, every later launch of that
+workspace keeps the bind, with or without the flag, and says nothing about it. Only a `recreate`
+takes it out. A named profile that holds
 no credential stops the launch and says so rather than falling back to your default login, which is
 the whole point of naming one. [docs/workspace-tools.md](docs/workspace-tools.md) has the
 precedence order and what a profile does not change.

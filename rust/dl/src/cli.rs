@@ -777,9 +777,10 @@ pub(crate) struct Cli {
     /// `~/.claude-profiles/<name>/`, or under `CLAUDE_PROFILES_DIR`; dl reads them
     /// and never creates one. The bind is read-write: the container can read the
     /// profile's refresh token and write its settings and hooks. `default`
-    /// binds nothing and forwards the host's login as before. Per launch: unlike
-    /// `--devcontainer` it is not stored with the workspace, so a workspace never
-    /// forwards an account chosen weeks ago.
+    /// binds nothing and forwards the host's login as before. The flag is not
+    /// stored with the workspace, but the bind is part of the container: it
+    /// stays, for every later launch with or without the flag, until a
+    /// `recreate`.
     #[arg(long = "claude-profile", value_name = "NAME")]
     claude_profile: Option<String>,
     /// Delete the workspace once the session ends, like `docker run --rm`. Only
