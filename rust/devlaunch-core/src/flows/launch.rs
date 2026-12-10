@@ -1374,8 +1374,9 @@ pub(crate) enum ClaudeProfileMount {
         /// catches it without this.
         home: Option<PathBuf>,
     },
-    /// `default` resolved a `source` that would be catastrophic to bind whole:
-    /// `/`, `$HOME` itself, or the profiles root itself. See
+    /// A named profile resolved a `source` that would be catastrophic to bind
+    /// whole: `/`, `$HOME` itself, or the profiles root itself (a profile
+    /// directory that is a symlink can reach any of them). See
     /// [`LaunchNotice::ClaudeProfileSourceUnsafe`].
     UnsafeSource { name: String, source: PathBuf },
 }
@@ -1390,48 +1391,26 @@ impl ClaudeProfileMount {
     /// [`crate::clients::claude::resolve_token`] already builds for exactly that.
     ///
     /// `default` is handled before [`claude::profile_dir`] is even asked, and
-    /// binds a different directory entirely: [`Host::claude_config_dir`], the
-    /// unnamed login's own configuration, never `<root>/default/`. That is the
-    /// same rule [`claude::resolve_token`] applies (its own filter answers
-    /// `default` without consulting a directory) and [`claude::profile_name_is_offerable`]
-    /// applies for the listing -- one word, read here rather than re-spelled,
-    /// naming the fact all three must agree on: a directory called `default`
-    /// under the profiles root is not a profile.
-    ///
-    /// The fallback to [`Self::NotAsked`] when there is nothing under
-    /// `claude_config_dir` worth binding (no directory, or no credential in it)
-    /// is what keeps this additive: a host whose unnamed login keeps its
-    /// credential somewhere this cannot see -- an API key in the environment, a
-    /// credential store -- still launches exactly as it always did, token
-    /// forwarded and nothing mounted, rather than either refusing or handing the
-    /// container a logged-out configuration and calling it success.
+    /// binds nothing: it names the login this host uses anyway, so the token is
+    /// forwarded as before. That is the same rule [`claude::resolve_token`]
+    /// applies (its own filter answers `default` without consulting a
+    /// directory) and [`claude::profile_name_is_offerable`] applies for the
+    /// listing: a directory called `default` under the profiles root is not a
+    /// profile, and the host's own configuration directory is never bound.
     pub(crate) fn ensure(host: &Host) -> Self {
         let Some(named) = host.claude.profile.as_deref() else {
             return Self::NotAsked;
         };
         if named == claude::DEFAULT_PROFILE {
-            return match host.claude_config_dir.as_deref() {
-                Some(source) if claude::has_credential(source) => {
-                    if source_is_catastrophic(
-                        source,
-                        host.home.as_deref(),
-                        host.claude_profiles_root.as_deref(),
-                    ) {
-                        Self::UnsafeSource {
-                            name: named.to_owned(),
-                            source: source.to_path_buf(),
-                        }
-                    } else {
-                        Self::Bound {
-                            name: named.to_owned(),
-                            source: source.to_path_buf(),
-                            profiles_root: host.claude_profiles_root.clone(),
-                            home: host.home.clone(),
-                        }
-                    }
-                }
-                _ => Self::NotAsked,
-            };
+            // `default` names the login this host uses anyway, and it reaches this
+            // without a typed flag: a stored Herdr `ServerDefault`, a pane that
+            // inherits its neighbour's profile, the first row of the agent picker.
+            // Binding it would mount the host's live configuration -- its
+            // `settings.json` hooks, `.claude.json` MCP servers, transcripts --
+            // read-write into every such container, so the container could plant
+            // code the host then runs. So `default` keeps the forwarded token, and
+            // only a profile someone named binds.
+            return Self::NotAsked;
         }
         let source = match claude::profile_dir(host.claude_profiles_root.as_deref(), named) {
             Ok(source) => source,
@@ -1448,6 +1427,18 @@ impl ClaudeProfileMount {
         };
         if !claude::has_credential(&source) {
             return Self::Missing {
+                name: named.to_owned(),
+                source,
+            };
+        }
+        // A profile directory can itself be a symlink; `profile_dir` stops a name
+        // from leaving the root, but not a link from pointing at `$HOME` or `/`.
+        if source_is_catastrophic(
+            &source,
+            host.home.as_deref(),
+            host.claude_profiles_root.as_deref(),
+        ) {
+            return Self::UnsafeSource {
                 name: named.to_owned(),
                 source,
             };
@@ -10428,20 +10419,13 @@ mod tests {
     }
 
     #[test]
-    fn claude_profile_default_never_binds_a_directory_of_that_name_under_the_root() {
-        // devlaunch's D1: `--claude-profile default` used to pass `ProfileName::parse`
-        // unfiltered, so on a host with `~/.claude-profiles/default/.credentials.json`
-        // it bound that directory and the container ran as whatever account was in
-        // it -- silently, since `ClaudeConfig::Bound` forwards no token and warns of
-        // nothing. `default` means the login this host uses anyway
-        // (`claude::resolve_token`'s own filter), and this pins `ensure` to the same
-        // rule `profile_name_is_offerable` already applies.
-        //
-        // The host here also names a real `claude_config_dir` with its own
-        // credential, so this is now a positive test of the distinction rather than
-        // a test of "binds nothing": `default` still binds *something* (see
-        // `the_default_profile_binds_the_unnamed_config_directory` below), just
-        // never the directory of that name sitting under the profiles root.
+    fn claude_profile_default_binds_nothing_and_keeps_forwarding() {
+        // `default` reaches `ensure` without a typed flag (a stored Herdr
+        // `ServerDefault`, an inherited pane profile, the picker's first row).
+        // Binding it would mount the host's live configuration read-write, so
+        // the container could write hooks the host then runs. It binds nothing,
+        // whether the credential sits in the host's config directory or in a
+        // `<root>/default/` that is not a profile.
         let mut scene = Scene::new();
         scene.host.claude_profiles_root = Some(scene.dir.path().join("claude-profiles"));
         let trap = scene.dir.path().join("claude-profiles").join("default");
@@ -10450,143 +10434,36 @@ mod tests {
         let config = scene.dir.path().join("unnamed-config");
         std::fs::create_dir_all(&config).expect("the config directory");
         std::fs::write(config.join(".credentials.json"), "{}").expect("a credential");
-        scene.host.claude_config_dir = Some(config.clone());
-        scene.host.claude.profile = Some("default".to_owned());
-
-        let source = match ClaudeProfileMount::ensure(&scene.host) {
-            ClaudeProfileMount::Bound { source, .. } => source,
-            other => panic!("expected a bind, got {other:?}"),
-        };
-        assert_eq!(
-            source, config,
-            "a credential sitting in <root>/default/ is still not what default names"
-        );
-    }
-
-    #[test]
-    fn the_default_profile_binds_the_unnamed_config_directory() {
-        // The point is that the two behave alike. Without a bind there is no
-        // `CLAUDE_CONFIG_DIR` in the container, so Claude Code looks for the user's
-        // `CLAUDE.md`, agents, skills, hooks and commands under a container `$HOME`
-        // that has none of them: a workspace opened on `default` ran with no
-        // instructions at all and said nothing about it.
-        let mut scene = Scene::new();
-        let config = scene.dir.path().join("unnamed-config");
-        std::fs::create_dir_all(&config).expect("the config directory");
-        std::fs::write(config.join(".credentials.json"), "{}").expect("a credential");
-        std::fs::write(config.join("CLAUDE.md"), "# instructions").expect("memory");
-        scene.host.claude_config_dir = Some(config.clone());
+        scene.host.claude_config_dir = Some(config);
         scene.host.claude.profile = Some("default".to_owned());
 
         let mount = ClaudeProfileMount::ensure(&scene.host);
-        assert_eq!(
-            mount,
-            ClaudeProfileMount::Bound {
-                name: "default".to_owned(),
-                source: config,
-                profiles_root: scene.host.claude_profiles_root.clone(),
-                home: scene.host.home.clone(),
-            },
-            "default must bind like any other profile"
-        );
-
-        // The half that actually reaches Claude Code: the same two flags a named
-        // profile produces, so `CLAUDE.md` and everything beside it is found.
-        let args = mount.up_args(true);
-        assert!(
-            args.windows(2).any(|pair| pair[0] == "--workspace-env"
-                && pair[1] == format!("CLAUDE_CONFIG_DIR={}", provision::CLAUDE_CONFIG_TARGET)),
-            "default must point CLAUDE_CONFIG_DIR at the bind: {args:?}"
-        );
+        assert_eq!(mount, ClaudeProfileMount::NotAsked);
+        assert_eq!(mount.up_args(true), Vec::<String>::new());
     }
 
+    #[cfg(unix)]
     #[test]
-    fn default_refuses_to_bind_the_whole_home_directory() {
-        // The asymmetry a named profile cannot have: `claude::profile_dir` joins a
-        // parsed `ProfileName` under the root, so its source can never be an
-        // arbitrary operator-supplied path. `default`'s source is
-        // `Host::claude_config_dir` taken verbatim, so nothing upstream of
-        // `source_is_catastrophic` stops `CLAUDE_CONFIG_DIR=$HOME` (with a
-        // `.credentials.json` sitting right in `$HOME`) from reaching `Bound` and
-        // mounting the whole home directory read-write.
+    fn a_named_profile_that_links_to_home_is_refused_not_bound() {
+        // `profile_dir` keeps a name inside the root, but the directory it names
+        // can be a symlink to `$HOME`, which would bind the whole home read-write.
         let mut scene = Scene::new();
         let home = scene.dir.path().join("home");
         std::fs::create_dir_all(&home).expect("the home directory");
         std::fs::write(home.join(".credentials.json"), "{}").expect("a credential in $HOME");
-        scene.host.home = Some(home.clone());
-        scene.host.claude_config_dir = Some(home.clone());
-        scene.host.claude.profile = Some("default".to_owned());
+        let root = scene.dir.path().join("claude-profiles");
+        std::fs::create_dir_all(&root).expect("the profiles root");
+        std::os::unix::fs::symlink(&home, root.join("work")).expect("the link");
+        scene.host.home = Some(home);
+        scene.host.claude_profiles_root = Some(root.clone());
+        scene.host.claude.profile = Some("work".to_owned());
 
         let mount = ClaudeProfileMount::ensure(&scene.host);
-
-        assert_eq!(
-            mount,
-            ClaudeProfileMount::UnsafeSource {
-                name: "default".to_owned(),
-                source: home,
-            },
-            "a source that is the whole of $HOME must be refused, not bound"
+        assert!(
+            matches!(mount, ClaudeProfileMount::UnsafeSource { ref name, .. } if name == "work"),
+            "{mount:?}"
         );
-        assert_eq!(
-            mount.up_args(true),
-            Vec::<String>::new(),
-            "a refused source must never produce a mount"
-        );
-    }
-
-    #[test]
-    fn default_refuses_to_bind_the_profiles_root_itself() {
-        let mut scene = Scene::new();
-        let profiles_root = scene.dir.path().join("claude-profiles");
-        std::fs::create_dir_all(&profiles_root).expect("the profiles root");
-        std::fs::write(profiles_root.join(".credentials.json"), "{}")
-            .expect("a credential sitting in the profiles root itself");
-        scene.host.claude_profiles_root = Some(profiles_root.clone());
-        scene.host.claude_config_dir = Some(profiles_root.clone());
-        scene.host.claude.profile = Some("default".to_owned());
-
-        let mount = ClaudeProfileMount::ensure(&scene.host);
-
-        assert_eq!(
-            mount,
-            ClaudeProfileMount::UnsafeSource {
-                name: "default".to_owned(),
-                source: profiles_root,
-            },
-            "a source that is the profiles root itself must be refused, not bound"
-        );
-    }
-
-    #[test]
-    fn the_default_profile_falls_back_to_binding_nothing_when_there_is_nothing_to_bind() {
-        // What keeps the change additive. An unnamed login whose credential lives
-        // somewhere this cannot see -- an API key in the environment, a credential
-        // store -- must not start refusing, or begin mounting a directory with no
-        // login in it.
-        let mut scene = Scene::new();
-        scene.host.claude.profile = Some("default".to_owned());
-
-        // No config directory at all.
-        scene.host.claude_config_dir = None;
-        assert_eq!(
-            ClaudeProfileMount::ensure(&scene.host),
-            ClaudeProfileMount::NotAsked
-        );
-
-        // A directory, but no credential in it: binding it would hand the
-        // container a logged-out configuration and call it success.
-        let empty = scene.dir.path().join("empty-config");
-        std::fs::create_dir_all(&empty).expect("the config directory");
-        scene.host.claude_config_dir = Some(empty);
-        assert_eq!(
-            ClaudeProfileMount::ensure(&scene.host),
-            ClaudeProfileMount::NotAsked,
-            "a config directory with no login is not worth binding"
-        );
-        assert_eq!(
-            ClaudeProfileMount::ensure(&scene.host).up_args(true),
-            Vec::<String>::new()
-        );
+        assert_eq!(mount.up_args(true), Vec::<String>::new());
     }
 
     #[test]

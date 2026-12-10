@@ -215,11 +215,14 @@ next.
 `--claude-profile default` resolves the login you would get anyway and never consults
 a `default/` directory. It exists as a word because a picker needs something to
 select, and a recalled line needs a way to say "not the profile I used last time".
-It still binds that login's own configuration directory into the container,
-read-write, the same as a named profile does, whenever a credential file sits
-in it; a host whose Claude login is not a credential file in that directory
-falls back to forwarding the login with nothing mounted, silently, since
-there is no name here for a launch to refuse over.
+It binds nothing: the host's own configuration directory never goes into a
+container, and the login is forwarded as before. `dl` can choose `default`
+without a typed flag (a Herdr `ServerDefault`, an inherited pane profile, the
+picker's first row), so a bind there would hand the host's live `settings.json`
+hooks, MCP servers and transcripts, read-write, to containers nobody chose to
+trust. A named profile binds read-write: the container can read its refresh
+token and write its `settings.json`, hooks and `CLAUDE.md`, which the host runs
+the next time that profile is used there.
 
 ### Seeing which account a profile actually holds
 

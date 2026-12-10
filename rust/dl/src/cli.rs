@@ -775,9 +775,9 @@ pub(crate) struct Cli {
     /// Bind a Claude configuration directory into the container. A named profile
     /// replaces forwarding the host's login; profiles live in
     /// `~/.claude-profiles/<name>/`, or under `CLAUDE_PROFILES_DIR`; dl reads them
-    /// and never creates one. `default` binds the host's own configuration
-    /// directory the same way, read-write, so the login reaches the container
-    /// through that bind rather than through forwarding. Per launch: unlike
+    /// and never creates one. The bind is read-write: the container can read the
+    /// profile's refresh token and write its settings and hooks. `default`
+    /// binds nothing and forwards the host's login as before. Per launch: unlike
     /// `--devcontainer` it is not stored with the workspace, so a workspace never
     /// forwards an account chosen weeks ago.
     #[arg(long = "claude-profile", value_name = "NAME")]

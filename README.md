@@ -390,18 +390,21 @@ workspace that already exists needs a `recreate`; a plain `restart` keeps whiche
 container was created with.
 
 `--claude-profile default` means the login you would get anyway, so a recalled line has a way to
-say "not the profile I used last time". It still binds: your host's own Claude configuration
-directory (`$CLAUDE_CONFIG_DIR`, or `~/.claude`) is mounted read-write into the container, the
-same as a named profile's directory, so `CLAUDE.md`, agents, skills and hooks beside it reach the
-container too, and a refresh in there lands back on the host.
+say "not the profile I used last time". It binds nothing: your host's own Claude configuration
+directory (`$CLAUDE_CONFIG_DIR`, or `~/.claude`) never goes into a container, and the login is
+forwarded as before. `dl` can pick `default` without you typing it (a Herdr workspace, an
+inherited pane, the picker's first row), so binding it would hand the host's live configuration
+to containers nobody asked to trust.
+
+**What a bound profile hands the container.** The bind is read-write. The container can read the
+profile's refresh token, which does not expire the way a forwarded access token does. It can also
+write the profile's `settings.json`, hooks and `CLAUDE.md`, and the host runs those the next time
+you use that profile there. Bind a profile only into a container you trust with that account.
 
 Unlike `--devcontainer` it is **not** stored with the workspace, so it applies to the launch you
 typed it on and no workspace ever forwards an account chosen weeks ago. A named profile that holds
 no credential stops the launch and says so rather than falling back to your default login, which is
-the whole point of naming one. `default` is the one exception: a host whose Claude login is not a
-credential file in that directory falls back to forwarding the login as before, with nothing
-mounted and nothing said, since `default` names the login you would get anyway rather than an
-account you are asking `dl` to find. [docs/workspace-tools.md](docs/workspace-tools.md) has the
+the whole point of naming one. [docs/workspace-tools.md](docs/workspace-tools.md) has the
 precedence order and what a profile does not change.
 
 `dl --help` is the complete reference and is kept in step with the binary by a test.
