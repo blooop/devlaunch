@@ -576,6 +576,13 @@ pub(crate) enum GrammarError {
     /// no branch (`stop`, `kill`, `rm`, `rme`) -- see `from_ignored` in
     /// `crate::commands`.
     FromNotAllowed { command: &'static str },
+    /// `--from` with no workspace spec, which is the picker.
+    ///
+    /// The picker lists only workspaces that exist, and a workspace that exists
+    /// has its branch already, so the pick could only ever end in the warm
+    /// launch's "already exists" refusal. Refused before the picker opens rather
+    /// than after somebody has chosen a row.
+    FromNeedsATarget,
     /// `--rm` on a command the flag is not defined for.
     ///
     /// Refused rather than ignored, and `code` is why. `dl <ws> code --rm`
@@ -1386,6 +1393,9 @@ fn workspace_command(cli: Cli, argv: &[String]) -> Result<Command, GrammarError>
         return Err(GrammarError::RmNotAllowed {
             command: verb.word(),
         });
+    }
+    if target.is_none() && from.is_some() {
+        return Err(GrammarError::FromNeedsATarget);
     }
     Ok(match target {
         None => Command::Select {
@@ -2426,14 +2436,19 @@ mod tests {
                 from: Some("develop".to_owned()),
             })
         );
+    }
+
+    #[test]
+    fn from_without_a_target_is_refused_before_the_picker_opens() {
+        // The picker lists only workspaces that exist, and those have their
+        // branch already: there is nothing a pick could cut.
         assert_eq!(
             parse(&["--from", "develop"]),
-            Ok(Command::Select {
-                verb: attach(),
-                devcontainer: None,
-                claude_profile: None,
-                from: Some("develop".to_owned()),
-            })
+            Err(GrammarError::FromNeedsATarget)
+        );
+        assert_eq!(
+            parse(&["up", "--from", "develop"]),
+            Err(GrammarError::FromNeedsATarget)
         );
     }
 

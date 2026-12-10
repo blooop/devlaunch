@@ -742,6 +742,10 @@ fn grammar_refusal(refused: &cli::GrammarError) -> String {
         cli::GrammarError::FromNotAllowed { command } => {
             format!("--from means nothing for {command}: it opens no workspace.")
         }
+        cli::GrammarError::FromNeedsATarget => "--from needs a workspace spec that names the new \
+             branch: the picker lists only workspaces that exist, and those have their branch \
+             already."
+            .to_owned(),
         // The two forms it *does* apply to are named, and so is what to type to
         // delete a workspace now: somebody who reached for `--rm` on another verb
         // wants the workspace gone at some point, and this sentence is where they
