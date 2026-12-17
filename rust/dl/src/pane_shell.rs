@@ -63,7 +63,12 @@ pub(crate) const SCRIPT: &str = "\
 command -v dl >/dev/null 2>&1 && exec dl --herdr-shell
 pixi_home=\"${PIXI_HOME:-${HOME:+$HOME/.pixi}}\"
 if [ -n \"$pixi_home\" ] && [ -f \"$pixi_home/bin/dl\" ] && [ -x \"$pixi_home/bin/dl\" ]; then
+    # dash exits on a failed exec; bash returns to the script with execfail.
+    # A successful exec replaces this shell and discards its exit trap.
+    if [ -n \"${BASH_VERSION:-}\" ]; then shopt -s execfail; fi
+    trap 'trap - 0; exec \"${SHELL:-/bin/sh}\"' 0
     exec \"$pixi_home/bin/dl\" --herdr-shell
+    trap - 0
 fi
 exec \"${SHELL:-/bin/sh}\"
 ";
@@ -302,6 +307,43 @@ mod tests {
             assert!(result.status.success(), "{result:?}");
             assert_eq!(result.stdout, b"--herdr-shell\n");
             std::fs::remove_file(bin.join("dl")).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_failed_trampoline_exec_opens_a_shell_but_a_started_session_keeps_its_status() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join(NAME);
+        install(&script);
+        let bin = dir.path().join(".pixi/bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let dl = bin.join("dl");
+        let bash_as_sh = dir.path().join("sh");
+        std::os::unix::fs::symlink("/bin/bash", &bash_as_sh).unwrap();
+        for (contents, expected) in [
+            ("#!/missing-interpreter\n", 0),
+            ("#!/bin/sh\nexit 126\n", 126),
+            ("#!/bin/sh\nexit 127\n", 127),
+        ] {
+            std::fs::write(&dl, contents).unwrap();
+            std::fs::set_permissions(&dl, std::fs::Permissions::from_mode(0o755)).unwrap();
+            for shell in [Path::new("/bin/sh"), &bash_as_sh] {
+                let result = std::process::Command::new(shell)
+                    .arg(&script)
+                    .env_clear()
+                    .env("HOME", dir.path())
+                    .env("PATH", dir.path())
+                    .env("SHELL", "/bin/true")
+                    .output()
+                    .unwrap();
+                assert_eq!(
+                    result.status.code(),
+                    Some(expected),
+                    "{shell:?}: {result:?}"
+                );
+            }
         }
     }
 

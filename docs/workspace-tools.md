@@ -1726,7 +1726,9 @@ The installed script lives in `~/.local/bin` and runs `dl --herdr-shell`.
 It looks up `dl` on `PATH` first. A remote Herdr server started through a
 non-login SSH shell may have no Pixi entry on its path. In that case the
 script tries the global trampoline in `$PIXI_HOME/bin` (normally
-`~/.pixi/bin`). The trampoline survives updates to the versioned environment.
+`~/.pixi/bin`). If you use a custom Pixi home, export `PIXI_HOME` in the environment
+that starts the remote Herdr server or add its global bin directory to that
+server's `PATH`. The trampoline survives updates to the versioned environment.
 
 It falls through to a shell itself when `dl` cannot be found, because a
 `default_shell` that will not start is the one failure that costs a pane its
