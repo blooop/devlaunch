@@ -1722,10 +1722,11 @@ and every pane on the machine stops opening. And a link placed in `~/.pixi/bin` 
 hand fails the other way: the trampoline rewrites `argv[0]`, the name is never seen,
 and every pane silently gets a host shell.
 
-So the installed thing is a two-line script that runs `dl --herdr-shell`, nothing
-reads `argv[0]`, and it goes in `~/.local/bin`, which is the user's own and which
-nothing but the user rewrites. The script resolves `dl` through `PATH` rather than by
-absolute path, for the same reason: an absolute path is what an update invalidates.
+The installed script lives in `~/.local/bin` and runs `dl --herdr-shell`.
+It looks up `dl` on `PATH` first. A remote Herdr server started through a
+non-login SSH shell may have no Pixi entry on its path. In that case the
+script tries the global trampoline in `$PIXI_HOME/bin` (normally
+`~/.pixi/bin`). The trampoline survives updates to the versioned environment.
 
 It falls through to a shell itself when `dl` cannot be found, because a
 `default_shell` that will not start is the one failure that costs a pane its
