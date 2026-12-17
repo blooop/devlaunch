@@ -73,6 +73,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Remote Herdr panes can find `dl` when the server starts without Pixi on
+  `PATH`. The pane launcher now tries the Pixi global trampoline. If you
+  installed devlaunch 0.43.0 with `pixi global`, its `dl --install`
+  predates the launcher change in 26433d7. After updating to a release with
+  this fix, rerun `dl --install` to refresh the installed launcher (#610).
+
 - **`dl <path>` opens a folder whose name has capitals, `_`, `.` or other characters
   devpod does not take in an id.** `dl ./FIC_Interface` sent `--id FIC_Interface`, and
   devpod refused it at once (`workspace name can only include lower case letters, numbers

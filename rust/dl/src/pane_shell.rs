@@ -34,10 +34,8 @@
 //! other way: the trampoline rewrites `argv[0]`, so the name is never seen and
 //! every pane silently gets a host shell.
 //!
-//! So the installed thing is a two-line script that runs `dl --herdr-shell`, and
-//! nothing reads `argv[0]` any more. It resolves `dl` through `PATH` rather than
-//! by absolute path for the same reason [`crate::session`]'s refresh does: an
-//! absolute path is exactly what a `pixi global update` invalidates.
+//! The installed script resolves `dl` through `PATH`, then through Pixi's global
+//! trampoline directory. Neither lookup pins a versioned environment path.
 
 use std::os::unix::process::CommandExt as _;
 use std::path::{Path, PathBuf};
@@ -61,10 +59,17 @@ pub(crate) const SCRIPT: &str = "\
 #!/bin/sh
 # Written by `dl --install`. Point herdr's [terminal] default_shell at this file.
 #
-# `dl` by name and not by path: `pixi global update` replaces the directory an
-# absolute path would name, and a default_shell that has gone stale is a pane that
-# will not open at all. The fallback is for the same reason -- a pane must open.
+# A non-login SSH session can omit Pixi's global bin directory from PATH.
 command -v dl >/dev/null 2>&1 && exec dl --herdr-shell
+pixi_home=\"${PIXI_HOME:-${HOME:+$HOME/.pixi}}\"
+if [ -n \"$pixi_home\" ] && [ -f \"$pixi_home/bin/dl\" ] && [ -x \"$pixi_home/bin/dl\" ]; then
+    # dash exits on a failed exec; bash returns to the script with execfail.
+    # A successful exec replaces this shell and discards its exit trap.
+    if [ -n \"${BASH_VERSION:-}\" ]; then shopt -s execfail; fi
+    trap 'trap - 0; exec \"${SHELL:-/bin/sh}\"' 0
+    exec \"$pixi_home/bin/dl\" --herdr-shell
+    trap - 0
+fi
 exec \"${SHELL:-/bin/sh}\"
 ";
 
@@ -273,10 +278,94 @@ mod tests {
             !SCRIPT.contains("$0"),
             "the script reads the name it was run under: {SCRIPT}"
         );
-        // No absolute path to dl, because that is what a pixi global update
-        // invalidates -- and a default_shell naming a path that is gone is a pane
-        // that never opens.
-        assert!(!SCRIPT.contains("/dl "), "{SCRIPT}");
+        // A versioned Pixi environment may disappear during a global update.
+        assert!(!SCRIPT.contains("/envs/"), "{SCRIPT}");
+    }
+
+    #[test]
+    fn a_pane_with_no_dl_on_path_finds_the_global_pixi_trampoline() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join(NAME);
+        install(&script);
+
+        let custom_home = dir.path().join("custom pixi");
+        for pixi_home in [dir.path().join(".pixi"), custom_home.clone()] {
+            let bin = pixi_home.join("bin");
+            std::fs::create_dir_all(&bin).unwrap();
+            std::os::unix::fs::symlink("/bin/echo", bin.join("dl")).unwrap();
+
+            let mut command = std::process::Command::new(&script);
+            command
+                .env_clear()
+                .env("HOME", dir.path())
+                .env("PATH", dir.path())
+                .env("SHELL", "/bin/false");
+            if pixi_home == custom_home {
+                command.env("PIXI_HOME", &custom_home);
+            }
+            let result = command.arg("-l").output().unwrap();
+            assert!(result.status.success(), "{result:?}");
+            assert_eq!(result.stdout, b"--herdr-shell\n");
+            std::fs::remove_file(bin.join("dl")).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_failed_trampoline_exec_opens_a_shell_but_a_started_session_keeps_its_status() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join(NAME);
+        install(&script);
+        let bin = dir.path().join(".pixi/bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let dl = bin.join("dl");
+        let bash_as_sh = dir.path().join("sh");
+        std::os::unix::fs::symlink("/bin/bash", &bash_as_sh).unwrap();
+        for (contents, expected) in [
+            ("#!/missing-interpreter\n", 0),
+            ("#!/bin/sh\nexit 126\n", 126),
+            ("#!/bin/sh\nexit 127\n", 127),
+        ] {
+            std::fs::write(&dl, contents).unwrap();
+            std::fs::set_permissions(&dl, std::fs::Permissions::from_mode(0o755)).unwrap();
+            for shell in [Path::new("/bin/sh"), &bash_as_sh] {
+                let result = std::process::Command::new(shell)
+                    .arg(&script)
+                    .env_clear()
+                    .env("HOME", dir.path())
+                    .env("PATH", dir.path())
+                    .env("SHELL", "/bin/true")
+                    .output()
+                    .unwrap();
+                assert_eq!(
+                    result.status.code(),
+                    Some(expected),
+                    "{shell:?}: {result:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn dl_on_path_takes_precedence_over_the_pixi_trampoline() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join(NAME);
+        install(&script);
+        let bin = dir.path().join(".pixi/bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::os::unix::fs::symlink("/bin/false", bin.join("dl")).unwrap();
+        std::os::unix::fs::symlink("/bin/echo", dir.path().join("dl")).unwrap();
+
+        let result = std::process::Command::new(&script)
+            .env_clear()
+            .env("HOME", dir.path())
+            .env("PATH", dir.path())
+            .env("SHELL", "/bin/false")
+            .output()
+            .unwrap();
+        assert!(result.status.success(), "{result:?}");
+        assert_eq!(result.stdout, b"--herdr-shell\n");
     }
 
     /// A pane must open. Both of the script's own failure modes end in a shell:
@@ -320,7 +409,13 @@ mod tests {
         let script = dir.path().join(NAME);
         install(&script);
 
+        let bin = dir.path().join(".pixi/bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::File::create(bin.join("dl")).unwrap();
+
         let ran = std::process::Command::new(&script)
+            .env_clear()
+            .env("HOME", dir.path())
             .env("PATH", dir.path())
             .env("SHELL", "/bin/echo")
             .output()
